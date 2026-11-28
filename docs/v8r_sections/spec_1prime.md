@@ -82,3 +82,29 @@ engine: front の出力と inst から SectionMap を作り（tempo は既存の
 - parallel_compress: スカラーと定数 env が一致。
 - section_post: fader 0・head 0 で恒等。
 - match: 区間抜粋の選び方（合成データ）、"sec" 特徴の向き。
+
+## 6. 差し替え（2026-11-28 20:30、凌さんの基本形に合わせる。上の 2・3 章の VCA・自作並列より優先）
+
+凌さん「基本的にコンプは C1 か RComp を何段か使って音を均して、語頭を立てたりちょっとアタックが欲しい時は 76 系、前にがっつり出したいときは UAD の LA-2A」。
+
+lead_tone の r5b モードのコンプ部分:
+
+1. **区間トリム**（今のまま、均す段の前）。
+2. **均す段: Waves RCompressor を 2 段直列**（VCA を置き換え。plugin_name "RCompressor Stereo"、WaveShell 14.12。モノの声は 2ch にして通し、平均に戻す）。
+   - つまみ: rcomp1_thr_rel_db・rcomp2_thr_rel_db（−24…0、その段の入力の P.56 アクティブレベル + 値 = threshold）、rcomp1_makeup_db・rcomp2_makeup_db（0…+12、`gain`）、rcomp1_attack・rcomp2_attack、rcomp1_release・rcomp2_release（実機の範囲を読み、log 尺度。ms 換算の表は vca_time_constants.py を RCompressor 用に一般化して出す）、rcomp_ratio（2…4、2 段共通）。
+   - 他の RComp のパラメータ（arc_manual・electro_opto・mix など）は既定値。mix 100%。
+3. **語頭・アタックの段: Waves CLA-76 を並列**（自作の dsp.parallel_compress を r5b では使わない）。plugin_name "CLA-76 Stereo"、ratio 4 固定。
+   - つまみ: cla76_input、cla76_attack、cla76_release（実機の範囲）、cla76_mix_other（0…0.3）、cla76_mix_chorus（cla76_mix_other … 0.3。実装は cla76_mix_other + cla76_chorus_extra(0…0.2) の形でよい）。資料 2.7 の目安 8%。
+   - 並列の作り方: wet = CLA-76 を mix 100%（または plugin の mix を wet only）で通した音を、dry とアクティブレベルで揃え（今の parallel_compress と同じ規則）、out = dry + mix_env × wet。mix_env = other + extra × chorus_env。
+4. **前に出す段: UAD LA-2A**（今の位置、均す段の後・並列の前でも後でもよいが、凌さんの説明順に「均す → 76 → LA-2A」とする）。
+   - つまみ: la2a_peak_reduct_other、la2a_peak_reduct_chorus（0…100）、la2a_gain（0…100、共通）。
+   - 区間別の Peak Reduction: 2 回レンダー（other 設定・chorus 設定）し、chorus_env で重み付けして混ぜる（区間でトラックを分けるのと同じ考え。境目は 1 拍の raised-cosine）。
+5. 戻し（restore ±1.5）は LA-2A の後、post_comp_trim の前。
+6. ダブラーのサビ別つまみ、サビ頭、区間フェーダー ±1.5（罰つき）は 2・3・4 章のまま。vca_* と par_comp_chorus_extra のつまみは r5b では使わない（作らなくてよい）。
+
+Waves の扱い:
+- 読み込みは 1 個 30 秒かかる。プロセス（match のワーカー）ごとに 1 回だけ読み込み、`chain.plugin_cache` の仕組みで使い回す。
+- **先に確かめる（テストか小さなスクリプト）:** 同じ入力を (a) 読み込み直後、(b) 別の音を 1 度通した後の使い回し、で通して出力がビット一致（または −120 dB 以下の差）か。一致しなければ、通す前に reset() を呼ぶか、無音を流して状態を流す。結果を README 用に表で出す。
+- RComp・CLA-76 は登録表（plugin_registry）に PluginSpec として足す（WaveShell 14.12 のパスと plugin_name）。
+
+探索時間: 1 曲 20 分以内が目安。段 A のつまみ（RComp 2 段 × 4 + ratio + CLA-76 5 + LA-2A 3 + pre_level ≈ 18）が多すぎて超えそうなら、attack・release を 2 段共通にする、CLA-76 の attack・release を固定する等で減らし、何を固定したかを報告する。1 評価の時間（段 A・段 B）を測って報告する。
