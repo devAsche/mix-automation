@@ -33,7 +33,11 @@ def load_report(render_dir: Path) -> dict:
 
 
 def sections(report: dict) -> list[dict]:
-    return list(report.get("sections") or [])
+    s = report.get("sections") or []
+    if isinstance(s, dict):  # v8 --r5b report: {"table": [{label, type, t0, t1, ...}], ...}
+        return [{"index": i + 1, "label": r["label"], "start_sec": r["t0"], "end_sec": r["t1"]}
+                for i, r in enumerate(s.get("table") or [])]
+    return list(s)
 
 
 def parse_time(text: str) -> float:

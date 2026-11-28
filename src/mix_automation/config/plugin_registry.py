@@ -45,6 +45,7 @@ class PluginSpec:
     path: Path
     offline_render_only: bool = False
     notes: str = ""
+    plugin_name: str | None = None  # shell files holding several plugins (Waves WaveShell): pedalboard plugin_name
 
     @property
     def exists(self) -> bool:
@@ -124,6 +125,24 @@ DEFAULT_PLUGIN_CATALOG: tuple[PluginSpec, ...] = (
         role=PluginRole.PEAK_COMPRESSOR,
         path=VST3_ROOT / "VCA Compressor.vst3",
         notes="Fast transient-catching first-stage serial compressor.",
+    ),
+    # Waves via WaveShell 14.12 (R5b 1', docs/v8r_sections/spec_1prime.md 6 章; loads verified in
+    # data/processed/waves_check/load_results.json, about 25 s per load).
+    PluginSpec(
+        key="waves_rcomp",
+        name="Waves Renaissance Compressor",
+        role=PluginRole.PEAK_COMPRESSOR,
+        path=VST3_ROOT / "WaveShell1-VST3 14.12_x64.vst3",
+        notes="R5b levelling stage, two in series (Ryo: 'C1 か RComp を何段か使って音を均して').",
+        plugin_name="RCompressor Stereo",
+    ),
+    PluginSpec(
+        key="waves_cla76",
+        name="Waves CLA-76",
+        role=PluginRole.PEAK_COMPRESSOR,
+        path=VST3_ROOT / "WaveShell1-VST3 14.12_x64.vst3",
+        notes="R5b parallel attack stage (Ryo: '語頭を立てたりちょっとアタックが欲しい時は 76 系').",
+        plugin_name="CLA-76 Stereo",
     ),
     PluginSpec(
         key="uad_la2a",
