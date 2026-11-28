@@ -22,6 +22,16 @@ already in v8r_match), evals_r5_<time>.jsonl, result_r5_<time>.json} and data/ou
 
     .venv\\Scripts\\python.exe scripts\\match\\run_match_fast.py エバ --r5 --budget-min 15
     .venv\\Scripts\\python.exe scripts\\match\\run_match_fast.py エバ --r5 --max-gens-a 1 --max-gens-b 1 --no-knobs  # smoke
+
+--r5b (R5b 1', docs/v8r_sections/spec_1prime.md): the r5b chain (section map, RCompressor x2, CLA-76 parallel,
+LA-2A per section type, chorus doubler / head, faders), stage A = STAGE_A_R5B, stage B = STAGE_B_R5B,
+distance = SongMatch(r5b=True) (+ "sec", + fader penalty; dist_sec logged). Starts: init_r5b
+(data/processed/v8r_sections/<song>/init_r5b.json from scripts/match/r5b_init.py) and R5b_default. No
+calibration of the compressors during the search. Writes data/processed/v8r_sections/<song>/
+{regions_r5b.json, scales_r5b.json, front_*.npz, evals_r5b_<time>.jsonl, result_r5b_<time>.json} and
+data/outputs_v8r5b/knobs/<song>.json.
+
+    .venv\\Scripts\\python.exe scripts\\match\\run_match_fast.py エバ --r5b --budget-min 20
 """
 
 from __future__ import annotations
@@ -44,7 +54,9 @@ from mix_automation.v8.match import (  # noqa: E402
     SONG_REFS,
     STAGE_A,
     STAGE_A_R5,
+    STAGE_A_R5B,
     STAGE_B,
+    STAGE_B_R5B,
     SongMatch,
     append_jsonl,
     from_unit,
@@ -58,6 +70,8 @@ from mix_automation.v8.match_pool import DEFAULT_WORKERS, EvalPool, finite_or, s
 KNOBS_OUT = ROOT / "data" / "outputs_v8r4b" / "knobs"
 KNOBS_R4 = ROOT / "data" / "outputs_v8r4" / "knobs"
 KNOBS_OUT_R5 = ROOT / "data" / "outputs_v8r5" / "knobs"
+KNOBS_OUT_R5B = ROOT / "data" / "outputs_v8r5b" / "knobs"
+INIT_R5B = ROOT / "data" / "processed" / "v8r_sections"  # <song>/init_r5b.json (scripts/match/r5b_init.py)
 ALIASES = {"eva": "エバ", "love": "ラブ&デストロイ", "fall": "Fall in Love"}
 CMA_SIGMA = 0.22  # as R4 (dsp/vst3_optimizer.py)
 # Time share of stage A in what is left after the starting evaluations: R4 Eva levelled off after
@@ -276,16 +290,21 @@ def main() -> None:
     ap.add_argument("--shared-a", action="store_true", help="one stage A for all songs (mean distance)")
     ap.add_argument("--r5", action="store_true",
                     help="R5: tone fixed at knobs.R5_TONE, stage A = dynamics only, WEIGHTS_R5 (dist_r4b logged)")
+    ap.add_argument("--r5b", action="store_true",
+                    help="R5b 1': r5b chain and objective (sec + fader penalty), STAGE_A_R5B / STAGE_B_R5B")
     ap.add_argument("--no-knobs", action="store_true", help="do not write the knobs JSON (smoke tests)")
     args = ap.parse_args()
+    if args.r5b:
+        args.r5 = True  # R5 tone and measurement underneath
     songs = [ALIASES.get(s.lower(), s) for s in args.songs]
     for s in songs:
         if s not in SONG_REFS:
             raise SystemExit(f"unknown song {s!r}; songs: {list(SONG_REFS)}")
     if args.shared_a and len(songs) < 2:
         raise SystemExit("--shared-a needs at least 2 songs")
-    stage_a = STAGE_A_R5 if args.r5 else STAGE_A
-    knobs_out = KNOBS_OUT_R5 if args.r5 else KNOBS_OUT
+    stage_a = STAGE_A_R5B if args.r5b else STAGE_A_R5 if args.r5 else STAGE_A
+    stage_b = STAGE_B_R5B if args.r5b else STAGE_B
+    knobs_out = KNOBS_OUT_R5B if args.r5b else KNOBS_OUT_R5 if args.r5 else KNOBS_OUT
     pop = args.popsize or args.workers * math.ceil((4 + math.floor(3 * math.log(len(stage_a)))) / args.workers)
 
     t_start = time.time()
@@ -293,7 +312,7 @@ def main() -> None:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     runs: dict[str, SongRun] = {}
     for s in songs:
-        sm = SongMatch(s, r4b=True, r5=args.r5)
+        sm = SongMatch(s, r4b=True, r5=args.r5, r5b=args.r5b)
         sm.prepare()
         info = json.loads((sm.dir / f"regions{sm.sfx}.json").read_text(encoding="utf-8"))
         n_valid = {c: int(np.sum(np.isfinite(np.asarray(sm.pro[c].get("tail_by_spot") or [], float))))
@@ -308,12 +327,21 @@ def main() -> None:
     if args.r5 and init is not None:
         init = with_r5_tone(init)
     init_label = "init+tone" if args.r5 else "init"
+    if args.r5b:
+        init_label = "init_r5b"
     r4 = V8Knobs()
     with EvalPool({s: runs[s].sm for s in songs}, args.workers) as pool:
         t_pool = time.time()
         search = Search(pool, runs, pop)
         items = []
-        for s in songs:
+        for s in (songs if args.r5b else []):
+            items.append((s, with_r5_tone(r4), "start", "R5b_default", None, True))
+            ip = INIT_R5B / s / "init_r5b.json"
+            if init is None and ip.exists():
+                items.append((s, load_knobs(ip), "start", "init_r5b", None, True))
+            elif init is not None:
+                items.append((s, init, "start", init_label, None, True))
+        for s in ([] if args.r5b else songs):
             items.append((s, r4, "start", "R4_default", None, True))
             if args.r5:
                 items.append((s, with_r5_tone(r4), "start", "R4_default+tone", None, True))
@@ -327,20 +355,25 @@ def main() -> None:
         recs = search.evaluate(items)
         for it, rec in zip(items, recs, strict=True):
             extra = f"dist_r4b={r(rec.get('dist_r4b'))}" if args.r5 else f"dist_r4={r(rec.get('dist_r4'))}"
+            if args.r5b:
+                extra = f"dist_sec={r(rec.get('dist_sec'))} pen={r(rec.get('fader_pen'))} gr={rec.get('gr_db')}"
             print(f"  [{rec['label']} {it[0]}] dist={r(rec['dist'])} {extra} "
                   f"{rec['sec']:.0f}s calib={rec.get('calib_evals')}", flush=True)
         # stage A start: --init-from, else the better of R4_default and R4_match (mean over songs);
         # R5: only the R5_TONE versions are eligible
-        if init is not None:
+        if init is not None or (args.r5b and all(any(x["label"] == "init_r5b" for x in runs[s].records) for s in songs)):
             start_label = init_label
         else:
-            starts = ("R4_default+tone", "R4_match+tone") if args.r5 else ("R4_default", "R4_match")
+            starts = (("R5b_default",) if args.r5b else ("R4_default+tone", "R4_match+tone") if args.r5
+                      else ("R4_default", "R4_match"))
             labs = [lab for lab in starts
                     if all(any(x["label"] == lab for x in runs[s].records) for s in songs)]
             start_label = min(labs, key=lambda lab: np.mean([finite_or(next(
                 x for x in runs[s].records if x["label"] == lab)["dist"]) for s in songs]))
         start_rec = {s: next(x for x in runs[s].records if x["label"] == start_label) for s in songs}
         base_a = init if init is not None else knobs_of(start_rec[songs[0]])
+        if args.r5b and len(songs) == 1:
+            base_a = knobs_of(start_rec[songs[0]])
         if args.r5 and not has_r5_tone(base_a):
             raise SystemExit("R5: stage A must start from R5_TONE")
         print(f"stage A starts from {start_label}", flush=True)
@@ -364,7 +397,7 @@ def main() -> None:
             tone = runs[s].tones.get(ba["i"])
             if tone is None:
                 tone = runs[s].sm.tone(knobs_of(ba))  # not expected: every A/start evaluation returns its tone
-            probs_b.append(Problem("B", STAGE_B, knobs_of(ba), [s], args.seed + 1, finite_or(ba["dist"]),
+            probs_b.append(Problem("B", stage_b, knobs_of(ba), [s], args.seed + 1, finite_or(ba["dist"]),
                                    {s: tone}, False, best_recs={s: ba}))
         search.cma(probs_b, deadline, args.max_gens_b)
 
@@ -387,7 +420,9 @@ def main() -> None:
         searched = [x for x in recs if x["stage"] in ("A", "B", "delay") and np.isfinite(x["dist"])]
         cand = [x for x in recs if x["stage"] in ("B", "delay") and np.isfinite(x["dist"])] + [best_a[s]]
         r4m_rec = next((x for x in recs if x["label"] == "R4_match"), None)
-        if args.r5:
+        if args.r5b:
+            cand += [x for x in recs if x["stage"] == "start" and np.isfinite(x["dist"])]
+        elif args.r5:
             # R5: R4_match+tone stays eligible; R4_match itself (other tone) is for comparison only
             r4mt = next((x for x in recs if x["label"] == "R4_match+tone"), None)
             if r4mt is not None and np.isfinite(r4mt["dist"]):
@@ -398,11 +433,13 @@ def main() -> None:
         final = min(cand, key=lambda x: x["dist"])
         search_best = min(searched, key=lambda x: x["dist"]) if searched else None
         rows = []
-        cmp_key = "dist_r4b" if args.r5 else "dist_r4"
-        start_labs = (("R4_default", "R4_default+tone", "R4_match", "R4_match+tone", init_label) if args.r5
+        cmp_key = "dist_sec" if args.r5b else "dist_r4b" if args.r5 else "dist_r4"
+        start_labs = (("R5b_default", init_label) if args.r5b
+                      else ("R4_default", "R4_default+tone", "R4_match", "R4_match+tone", init_label) if args.r5
                       else ("R4_default", "R4_match", "init"))
         for lab, rec in ([(lab, next((x for x in recs if x["label"] == lab), None)) for lab in start_labs]
-                         + [("best_A", best_a[s]), ("R5_final" if args.r5 else "R4b_final", final)]):
+                         + [("best_A", best_a[s]), ("R5b_final" if args.r5b else "R5_final" if args.r5 else "R4b_final",
+                                                     final)]):
             if rec:
                 rows.append([lab, rec["i"], r(rec["dist"]), r(rec.get(cmp_key)), r(rec["v8"].get("tail"), 2)]
                             + [r(rec["per_cover"].get(c, float("nan"))) for c in run.sm.covers])
@@ -419,7 +456,10 @@ def main() -> None:
             "jsonl": str(run.jsonl), "n_evals": len(recs), "workers": args.workers, "popsize": pop,
             "budget_min": args.budget_min, "max_gens": {"A": args.max_gens_a, "B": args.max_gens_b},
             "init_from": args.init_from, "scale_source": run.sm.scale_source,
-            "definition": "r5" if args.r5 else "r4b", "stage_a_knobs": list(stage_a),
+            "definition": "r5b" if args.r5b else "r5" if args.r5 else "r4b", "stage_a_knobs": list(stage_a),
+            "stage_b_knobs": list(stage_b),
+            "eval_sec_mean": {st: round(float(np.mean([x["sec"] for x in recs if x["stage"] == st])), 2)
+                              for st in sorted({x["stage"] for x in recs})},
             "tone_fixed": R5_TONE if args.r5 else None,
             "stages": search.stage_stats, "stop": {"A": [p.stopped for p in probs_a if s in p.songs],
                                                    "B": [p.stopped for p in probs_b if s in p.songs]},

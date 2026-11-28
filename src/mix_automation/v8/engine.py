@@ -88,11 +88,15 @@ def run_v8_automix_for_song(
     voice: str = ceq.DEFAULT_VOICE,
     correction_eq_json: Path | None = None,
     auto_correction_eq: bool = True,
+    r5b: bool = False,
     **_options: object,
 ) -> dict:
     """R5: the correction EQ is applied to the lead after the phrase ride. Source, first found:
     `correction_eq_json` > profiles/correction_eq/index.json entry for the song folder > <voice>.json >
-    auto (v8.auto_eq on lead_dry; `auto_correction_eq=False` -> flat). Flat -> skipped (no plugin loaded)."""
+    auto (v8.auto_eq on lead_dry; `auto_correction_eq=False` -> flat). Flat -> skipped (no plugin loaded).
+    r5b (R5b 1', docs/v8r_sections/spec_1prime.md): a SectionMap of the front-end output drives the section
+    trim / uncalibrated compressors / chorus parallel comp / restore, section_post and the chorus doubler;
+    False -> the R5 chain unchanged."""
     from mix_automation.pipeline import discover_song_assets
 
     t0 = time.time()
@@ -117,8 +121,18 @@ def run_v8_automix_for_song(
 
     tempo_bpm, n_beats = estimate_tempo_bpm(inst, SR)
     inst_work = chain.prepare_inst(inst, SR, log)
-    lead_dry, ride_stats = chain.process_lead(lead, inst_work, SR, knobs, log)
-    sends = chain.build_sends(lead_dry, SR, knobs, tempo_bpm, log)
+    smap = None
+    if r5b:
+        from mix_automation.v8.sections import build_section_map
+
+        x, mask = chain.lead_front(lead, SR, log)
+        smap = build_section_map(x, inst_work, SR, tempo_bpm)
+        x = chain.lead_tone(x, mask, SR, knobs, log, smap=smap)
+        lead_dry, ride_stats = chain.lead_ride(x, inst_work, SR, knobs, log)
+        lead_dry = chain.section_post(lead_dry, smap, knobs, log)
+    else:
+        lead_dry, ride_stats = chain.process_lead(lead, inst_work, SR, knobs, log)
+    sends = chain.build_sends(lead_dry, SR, knobs, tempo_bpm, log, smap=smap)
     inst_ducked, duck_stats = chain.duck_inst(inst_work, lead_dry, SR, knobs, log)
     ceq_source, ceq_cfg, ceq_auto = select_correction_eq(ceq_source, ceq_cfg, lead_dry, SR, auto_correction_eq,
                                                          raw_lead=lead, raw_inst=inst, voice=voice)
@@ -153,7 +167,8 @@ def run_v8_automix_for_song(
     metrics = dsp.mix_metrics(vocal_bus, inst_ducked, master, SR)
     report = {
         **render_provenance(ENGINE_NAME, None),
-        "stage_name": "R4",
+        "stage_name": "R5b" if r5b else "R4",
+        "r5b": r5b,
         "song": song_folder.name,
         "song_folder": str(song_folder),
         "inst_file": str(assets["inst"]),
@@ -171,6 +186,10 @@ def run_v8_automix_for_song(
         "ride": {k: v for k, v in ride_stats.items() if k != "phrases"},
         "ride_phrases": ride_stats["phrases"],
         "inst_duck": duck_stats,
+        "sections": None if smap is None else {
+            "table": smap.table(), **smap.info,
+            "gr_db": {st["stage"]: st["measured"]["gr_db"] for st in log.stages
+                      if st["stage"] in ("lead_rcomp1", "lead_rcomp2", "lead_comp2_la2a")}},
         "correction_eq": {"source": ceq_source, "voice": voice, **ceq_auto,
                           **ceq.report_entry(ceq_path if ceq_path is not None else applied_path, ceq_cfg),
                           "applied_json": str(applied_path) if applied_path.exists() else None,

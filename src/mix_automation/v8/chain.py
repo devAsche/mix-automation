@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -31,6 +31,9 @@ from mix_automation.v8 import correction_eq as ceq
 from mix_automation.v8 import dsp
 from mix_automation.v8.knobs import DELAY_TYPES, R3_DELAY_TYPE, V8Knobs, pultec_air_kcs
 from mix_automation.v8.metrics._core import band_power, stft_power
+
+if TYPE_CHECKING:
+    from mix_automation.v8.sections import SectionMap
 
 # kHs Limiter is not in the v7 catalog (adding it there could change v7 role lookups), so it is
 # described here. Same loadable_path rule as every other PluginSpec.
@@ -143,7 +146,7 @@ def load_stage_plugin(spec: PluginSpec) -> tuple[Any, dict]:
     if use_cache and spec.key in _PLUGIN_CACHE:
         plug = _PLUGIN_CACHE[spec.key]
     else:
-        plug = load_plugin(str(path))
+        plug = load_plugin(str(path)) if spec.plugin_name is None else load_plugin(str(path), plugin_name=spec.plugin_name)
         if use_cache:
             _PLUGIN_CACHE[spec.key] = plug
     return plug, {"plugin": spec.name, "key": spec.key, "path": str(path), "loaded": True, "bypassed": False}
@@ -255,8 +258,10 @@ def lead_front(lead: np.ndarray, sr: int, log: StageLog) -> tuple[np.ndarray, np
     return y, mask
 
 
-def lead_tone(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog) -> np.ndarray:
-    """EQ, pre-levelling, compressors (+ parallel), Pultec, de-ess, saturation, limiter."""
+def lead_tone(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog,
+              smap: SectionMap | None = None) -> np.ndarray:
+    """EQ, pre-levelling, compressors (+ parallel), Pultec, de-ess, saturation, limiter.
+    smap (R5b 1'): the compressor section is _comp_r5b instead of the R5 _comp_r5; everything else is the same."""
     pmap = get_plugin_map()
 
     # 2. Persistent Q: HPF = hpf_hz (R3: 140 Hz between 119 Hz Mo_qfyNdYQQ@2:38 and 159 Hz 2afvdjOpVJQ@2:40),
@@ -296,6 +301,45 @@ def lead_tone(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: Sta
     if knobs.pre_level_strength > 0.0:
         x, st = dsp.pre_level(x, sr, knobs.pre_level_strength)
         log.add({"stage": "lead_pre_level", "plugin": None, "dsp": "v8.dsp.pre_level", **st})
+
+    x = _comp_r5(x, mask, sr, knobs, log) if smap is None else _comp_r5b(x, mask, sr, knobs, log, smap)
+    x, g1 = _level_to(x, sr, LEAD_WORK_LEVEL_DB)
+    log.add({"stage": "lead_post_comp_trim", "plugin": None, "gain_db": round(g1, 3), "target_active_dbfs": LEAD_WORK_LEVEL_DB})
+
+    # 5. UAD Pultec EQP-1A: 100 CPS boost 2 / atten 3 (-c0bHeO5ISs@19:22), hf boost = brightness at
+    #    air_hz rounded to 8/10/12 KCS (R3: 8 KCS), hf_q 4.5 (existing profile).
+    hf_freq, air_used = pultec_air_kcs(knobs.air_hz)
+    plug, rec = load_stage_plugin(pmap["uad_pultec_eqp1a"])
+    before = _snapshot(plug)
+    configure_uad_pultec(plug, lf_boost=2.0, hf_boost=knobs.brightness, lf_freq="100 CPS", hf_freq=hf_freq, hf_q=4.5)
+    set_vst3_param_strict(plug, "lf_atten", 3.0)
+    rec["params"] = _changed(before, plug)
+    rec["air_hz_rounding"] = {"knob_hz": float(knobs.air_hz), "used_hz": air_used, "hf_freq": hf_freq}
+    y = run_plugin(plug, x, sr)
+    rec["measured"] = {"level_change_db": round(-dsp.gr_db(x, y, mask, sr), 3)}
+    log.add({"stage": "lead_tone_eq_pultec", **rec})
+    x = y
+
+    # 6. RX 10 De-ess (spectral), one stage; threshold calibrated so sibilant frames lose `deess_db` in 5-10 kHz.
+    x = _deess_stage(x, sr, knobs, mask, log)
+
+    # 7. Saturation Knob: NEUTRAL type, amount = saturation (OFF at 0) (2afvdjOpVJQ@8:02).
+    plug, rec = load_stage_plugin(pmap["saturation_knob"])
+    before = _snapshot(plug)
+    configure_softube_saturation(plug, amount=knobs.saturation, sat_type="NEUTRAL")
+    rec["params"] = _changed(before, plug) | {"saturation": str(plug.saturation)}
+    y = run_plugin(plug, x, sr)
+    rec["measured"] = {"level_change_db": round(-dsp.gr_db(x, y, mask, sr), 3)}
+    log.add({"stage": "lead_saturation", **rec})
+    x = y
+
+    # 8. kHs Limiter last in the lead chain, peak GR about 4 dB (RTVPdDmWrwo@21:41); target 3.5 = middle of 3-4.
+    return _limiter_stage(x, sr, log)
+
+
+def _comp_r5(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog) -> np.ndarray:
+    """R5 compressors: VCA and LA-2A calibrated to comp_total_gr_db, then the parallel copy."""
+    pmap = get_plugin_map()
 
     # 3. Softube VCA, fast: ratio 4, attack 0.4 (fast end), release 0.85 (plugin default, mid); target GR = 45 % of total.
     plug, rec = load_stage_plugin(pmap["vca_compressor"])
@@ -339,38 +383,112 @@ def lead_tone(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: Sta
     if knobs.par_comp_mix > 0.0:
         x, st = dsp.parallel_compress(x, sr, knobs.par_comp_mix)
         log.add({"stage": "lead_parallel_comp", "plugin": None, "dsp": "v8.dsp.parallel_compress", **st})
-    x, g1 = _level_to(x, sr, LEAD_WORK_LEVEL_DB)
-    log.add({"stage": "lead_post_comp_trim", "plugin": None, "gain_db": round(g1, 3), "target_active_dbfs": LEAD_WORK_LEVEL_DB})
+    return x
 
-    # 5. UAD Pultec EQP-1A: 100 CPS boost 2 / atten 3 (-c0bHeO5ISs@19:22), hf boost = brightness at
-    #    air_hz rounded to 8/10/12 KCS (R3: 8 KCS), hf_q 4.5 (existing profile).
-    hf_freq, air_used = pultec_air_kcs(knobs.air_hz)
-    plug, rec = load_stage_plugin(pmap["uad_pultec_eqp1a"])
-    before = _snapshot(plug)
-    configure_uad_pultec(plug, lf_boost=2.0, hf_boost=knobs.brightness, lf_freq="100 CPS", hf_freq=hf_freq, hf_q=4.5)
-    set_vst3_param_strict(plug, "lf_atten", 3.0)
-    rec["params"] = _changed(before, plug)
-    rec["air_hz_rounding"] = {"knob_hz": float(knobs.air_hz), "used_hz": air_used, "hf_freq": hf_freq}
+
+# R5b RCompressor: threshold of the no-compression reference render (plugin maximum, 0 dBFS).
+RCOMP_NEUTRAL_THR_DB = 0.0
+RCOMP_THR_RANGE_DB = (-60.0, 0.0)  # plugin range (pedalboard, 2026-11-28)
+CLA76_RATIO = "4 "  # spec_1prime.md 6 章: ratio 4 fixed
+
+
+def _rcomp_stage(plug: Any, x: np.ndarray, mask: np.ndarray, sr: int, k: int, knobs: V8Knobs, rec: dict) -> tuple[np.ndarray, dict]:
+    thr_rel = float(getattr(knobs, f"rcomp{k}_thr_rel_db"))
+    params = {"bypass": False, "mix": 100.0, "ratio": float(knobs.rcomp_ratio),
+              "attack": float(getattr(knobs, f"rcomp{k}_attack")), "release": float(getattr(knobs, f"rcomp{k}_release")),
+              "gain": float(getattr(knobs, f"rcomp{k}_makeup_db")), "threshold": RCOMP_NEUTRAL_THR_DB}
+    for key, v in params.items():
+        set_vst3_param_strict(plug, key, v)
+    neutral = run_plugin(plug, x, sr)  # same make-up, (almost) no gain reduction: GR excludes the make-up
+    act_in, _ = dsp.p56_threshold_db(x, sr)
+    thr = float(np.clip(act_in + thr_rel, *RCOMP_THR_RANGE_DB))
+    set_vst3_param_strict(plug, "threshold", thr)
     y = run_plugin(plug, x, sr)
-    rec["measured"] = {"level_change_db": round(-dsp.gr_db(x, y, mask, sr), 3)}
-    log.add({"stage": "lead_tone_eq_pultec", **rec})
+    out = {**rec, "params": {key: str(getattr(plug, key)) for key in ("threshold", "ratio", "attack", "release", "gain",
+                                                                       "arc_manual", "electro_opto", "mix")},
+           "measured": {"gr_db": round(_static_gain_comp_gr(x, y, neutral, mask, sr), 3),
+                        "input_active_db": round(act_in, 2), "threshold_db": round(thr, 2)}}
+    return y, out
+
+
+def _comp_r5b(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog, smap: SectionMap) -> np.ndarray:
+    """R5b 1' (spec_1prime.md 6 章, Ryo's usual chain): section trim -> Waves RCompressor x2 (levelling)
+    -> Waves CLA-76 in parallel (mix more in the chorus) -> UAD LA-2A (Peak Reduction per section type,
+    two renders blended by chorus_env) -> restore up to +-1.5 dB of the section difference.
+    Nothing is calibrated: the knobs set the plugins directly. One RCompressor instance renders both
+    stages (reuse is bit-identical to a fresh load: scripts/analysis/waves_reuse_check.py)."""
+    pmap = get_plugin_map()
+    n = x.shape[-1]
+    chorus = fit_len(np.asarray(smap.chorus_env, np.float64), n)
+    trim = fit_len(np.asarray(smap.trim_db, np.float64), n)
+    x = (x * 10.0 ** (trim / 20.0)).astype(np.float32)
+    log.add({"stage": "lead_section_trim", "plugin": None, "dsp": "v8.sections trim_db",
+             "sections": [{k: s[k] for k in ("label", "type", "trim_db")} for s in smap.sections]})
+
+    plug, rec0 = load_stage_plugin(pmap["waves_rcomp"])
+    for k in (1, 2):
+        x, rec = _rcomp_stage(plug, x, mask, sr, k, knobs, rec0)
+        log.add({"stage": f"lead_rcomp{k}", **rec})
+
+    if knobs.cla76_mix_other > 0.0 or knobs.cla76_chorus_extra > 0.0:
+        plug, rec = load_stage_plugin(pmap["waves_cla76"])
+        for key, v in (("bypass", False), ("comp_off", "Cmp On "), ("ratio", CLA76_RATIO), ("mix", 100.0),
+                       ("input", float(knobs.cla76_input)), ("attack", float(knobs.cla76_attack)),
+                       ("release", float(knobs.cla76_release))):
+            set_vst3_param_strict(plug, key, v)
+        wet = run_plugin(plug, x, sr).astype(np.float64)
+        # level-matched to the dry by P.56 active level (same rule as dsp.parallel_compress)
+        act_x, _ = dsp.p56_threshold_db(x, sr)
+        act_w, _ = dsp.p56_threshold_db(wet, sr)
+        match_db = float(act_x - act_w) if np.isfinite(act_w) else 0.0
+        wet *= 10.0 ** (match_db / 20.0)
+        mix = knobs.cla76_mix_other + knobs.cla76_chorus_extra * chorus
+        x = (x + mix * wet).astype(np.float32)
+        rec["params"] = {key: str(getattr(plug, key)) for key in ("input", "attack", "release", "ratio", "mix", "output")}
+        rec["measured"] = {"wet_match_db": round(match_db, 2), "mix_other": knobs.cla76_mix_other,
+                           "mix_chorus": round(knobs.cla76_mix_other + knobs.cla76_chorus_extra, 4)}
+        log.add({"stage": "lead_cla76_parallel", **rec})
+
+    plug, rec = load_stage_plugin(pmap["uad_la2a"])
+    configure_uad_la2a(plug, peak_reduct=0.0, gain=float(knobs.la2a_gain), mode="Comp")
+    neutral = run_plugin(plug, x, sr)
+    pr_o, pr_c = round(knobs.la2a_peak_reduct_other), round(knobs.la2a_peak_reduct_chorus)
+    set_vst3_param_strict(plug, "peak_reduct", pr_o)
+    y = run_plugin(plug, x, sr)
+    gr = {"other": round(_static_gain_comp_gr(x, y, neutral, mask, sr), 3)}
+    if pr_c != pr_o:
+        set_vst3_param_strict(plug, "peak_reduct", pr_c)
+        yc = run_plugin(plug, x, sr)
+        gr["chorus"] = round(_static_gain_comp_gr(x, yc, neutral, mask, sr), 3)
+        y = (y * (1.0 - chorus) + yc * chorus).astype(np.float32)
+    rec["params"] = {"peak_reduct_other": pr_o, "peak_reduct_chorus": pr_c, "gain": str(plug.gain)}
+    rec["measured"] = {"gr_db": gr["other"], "gr_db_by_type": gr}
+    log.add({"stage": "lead_comp2_la2a", "mode": "r5b", **rec})
     x = y
 
-    # 6. RX 10 De-ess (spectral), one stage; threshold calibrated so sibilant frames lose `deess_db` in 5-10 kHz.
-    x = _deess_stage(x, sr, knobs, mask, log)
+    restore = fit_len(np.asarray(smap.restore_db, np.float64), n)
+    x = (x * 10.0 ** (restore / 20.0)).astype(np.float32)
+    log.add({"stage": "lead_section_restore", "plugin": None, "dsp": "v8.sections restore_db",
+             "sections": [{k: s[k] for k in ("label", "type", "restore_db")} for s in smap.sections]})
+    return x
 
-    # 7. Saturation Knob: NEUTRAL type, amount = saturation (OFF at 0) (2afvdjOpVJQ@8:02).
-    plug, rec = load_stage_plugin(pmap["saturation_knob"])
-    before = _snapshot(plug)
-    configure_softube_saturation(plug, amount=knobs.saturation, sat_type="NEUTRAL")
-    rec["params"] = _changed(before, plug) | {"saturation": str(plug.saturation)}
-    y = run_plugin(plug, x, sr)
-    rec["measured"] = {"level_change_db": round(-dsp.gr_db(x, y, mask, sr), 3)}
-    log.add({"stage": "lead_saturation", **rec})
-    x = y
 
-    # 8. kHs Limiter last in the lead chain, peak GR about 4 dB (RTVPdDmWrwo@21:41); target 3.5 = middle of 3-4.
-    return _limiter_stage(x, sr, log)
+def section_post(x: np.ndarray, smap: SectionMap | None, knobs: V8Knobs, log: StageLog) -> np.ndarray:
+    """R5b 1' after the phrase ride: chorus-head gain and the (penalised) section faders. smap None, or
+    all three knobs 0 -> `x` itself."""
+    if smap is None:
+        return x
+    n = x.shape[-1]
+    env = (knobs.chorus_head_db * fit_len(np.asarray(smap.head_env, np.float64), n)
+           + knobs.fader_chorus_db * fit_len(np.asarray(smap.chorus_env, np.float64), n)
+           + knobs.fader_quiet_db * fit_len(np.asarray(smap.quiet_env, np.float64), n))
+    rec = {"stage": "lead_section_post", "plugin": None, "chorus_head_db": knobs.chorus_head_db,
+           "fader_chorus_db": knobs.fader_chorus_db, "fader_quiet_db": knobs.fader_quiet_db}
+    if not np.any(env):
+        log.add({**rec, "skipped": True})
+        return x
+    log.add(rec)
+    return (x * 10.0 ** (env / 20.0)).astype(np.float32)
 
 
 def lead_ride(x: np.ndarray, inst_work: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog) -> tuple[np.ndarray, dict]:
@@ -555,7 +673,9 @@ def render_delay(lead_dry: np.ndarray, sr: int, delay_type: int, tempo_bpm: floa
     return y, rec
 
 
-def build_sends(lead_dry: np.ndarray, sr: int, knobs: V8Knobs, tempo_bpm: float, log: StageLog) -> dict[str, np.ndarray]:
+def build_sends(lead_dry: np.ndarray, sr: int, knobs: V8Knobs, tempo_bpm: float, log: StageLog,
+                smap: SectionMap | None = None) -> dict[str, np.ndarray]:
+    """smap (R5b 1'): the doubler return gets +doubler_chorus_extra_db x chorus_env (rulebook 2.9)."""
     pmap = get_plugin_map()
     sends: dict[str, np.ndarray] = {}
     stereo_in = np.stack([lead_dry, lead_dry]).astype(np.float32)
@@ -569,6 +689,10 @@ def build_sends(lead_dry: np.ndarray, sr: int, knobs: V8Knobs, tempo_bpm: float,
     set_vst3_param_strict(plug, "separation", 100.0)
     rec["params"] = _changed(before, plug) | {"amount": str(plug.amount), "separation": str(plug.separation)}
     wet = dsp.doubler_post(run_plugin(plug, stereo_in, sr), sr, center_db=-6.0, lpf_hz=9000.0)
+    if smap is not None and knobs.doubler_chorus_extra_db > 0.0:
+        env = fit_len(np.asarray(smap.chorus_env, np.float64), wet.shape[-1])
+        wet = wet * 10.0 ** (knobs.doubler_chorus_extra_db * env / 20.0)
+        rec["chorus_extra_db"] = knobs.doubler_chorus_extra_db
     sends["doubler"] = (wet * 10 ** (knobs.doubler_send_db / 20)).astype(np.float32)
     rec["post"] = {"center_db": -6.0, "lpf_hz": 9000.0, "send_db": knobs.doubler_send_db}
     log.add({"stage": "send_doubler", **rec})
