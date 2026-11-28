@@ -258,10 +258,8 @@ def lead_front(lead: np.ndarray, sr: int, log: StageLog) -> tuple[np.ndarray, np
     return y, mask
 
 
-def lead_tone(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog,
-              smap: SectionMap | None = None) -> np.ndarray:
-    """EQ, pre-levelling, compressors (+ parallel), Pultec, de-ess, saturation, limiter.
-    smap (R5b 1'): the compressor section is _comp_r5b instead of the R5 _comp_r5; everything else is the same."""
+def tone_eq(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog) -> np.ndarray:
+    """Start of lead_tone: subtractive EQ and pre-compressor levelling (the compressors' input)."""
     pmap = get_plugin_map()
 
     # 2. Persistent Q: HPF = hpf_hz (R3: 140 Hz between 119 Hz Mo_qfyNdYQQ@2:38 and 159 Hz 2afvdjOpVJQ@2:40),
@@ -301,7 +299,15 @@ def lead_tone(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: Sta
     if knobs.pre_level_strength > 0.0:
         x, st = dsp.pre_level(x, sr, knobs.pre_level_strength)
         log.add({"stage": "lead_pre_level", "plugin": None, "dsp": "v8.dsp.pre_level", **st})
+    return x
 
+
+def lead_tone(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: StageLog,
+              smap: SectionMap | None = None) -> np.ndarray:
+    """EQ, pre-levelling, compressors (+ parallel), Pultec, de-ess, saturation, limiter.
+    smap (R5b 1'): the compressor section is _comp_r5b instead of the R5 _comp_r5; everything else is the same."""
+    pmap = get_plugin_map()
+    x = tone_eq(x, mask, sr, knobs, log)
     x = _comp_r5(x, mask, sr, knobs, log) if smap is None else _comp_r5b(x, mask, sr, knobs, log, smap)
     x, g1 = _level_to(x, sr, LEAD_WORK_LEVEL_DB)
     log.add({"stage": "lead_post_comp_trim", "plugin": None, "gain_db": round(g1, 3), "target_active_dbfs": LEAD_WORK_LEVEL_DB})
@@ -386,6 +392,23 @@ def _comp_r5(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: Stag
     return x
 
 
+# R5b: GR of RComp / LA-2A is measured against an extra no-compression render. Matching switches this
+# off (coordinator decision 2026-11-28: GR only in engine renders); see no_gr_measure().
+_R5B_MEASURE_GR = True
+
+
+@contextlib.contextmanager
+def no_gr_measure():
+    """Inside the block _comp_r5b skips the GR reference renders (gr_db = None)."""
+    global _R5B_MEASURE_GR
+    prev = _R5B_MEASURE_GR
+    _R5B_MEASURE_GR = False
+    try:
+        yield
+    finally:
+        _R5B_MEASURE_GR = prev
+
+
 # R5b RCompressor: threshold of the no-compression reference render (plugin maximum, 0 dBFS).
 RCOMP_NEUTRAL_THR_DB = 0.0
 RCOMP_THR_RANGE_DB = (-60.0, 0.0)  # plugin range (pedalboard, 2026-11-28)
@@ -395,18 +418,19 @@ CLA76_RATIO = "4 "  # spec_1prime.md 6 章: ratio 4 fixed
 def _rcomp_stage(plug: Any, x: np.ndarray, mask: np.ndarray, sr: int, k: int, knobs: V8Knobs, rec: dict) -> tuple[np.ndarray, dict]:
     thr_rel = float(getattr(knobs, f"rcomp{k}_thr_rel_db"))
     params = {"bypass": False, "mix": 100.0, "ratio": float(knobs.rcomp_ratio),
-              "attack": float(getattr(knobs, f"rcomp{k}_attack")), "release": float(getattr(knobs, f"rcomp{k}_release")),
+              "attack": float(knobs.rcomp_attack), "release": float(knobs.rcomp_release),
               "gain": float(getattr(knobs, f"rcomp{k}_makeup_db")), "threshold": RCOMP_NEUTRAL_THR_DB}
     for key, v in params.items():
         set_vst3_param_strict(plug, key, v)
-    neutral = run_plugin(plug, x, sr)  # same make-up, (almost) no gain reduction: GR excludes the make-up
+    # same make-up, (almost) no gain reduction: GR excludes the make-up
+    neutral = run_plugin(plug, x, sr) if _R5B_MEASURE_GR else None
     act_in, _ = dsp.p56_threshold_db(x, sr)
     thr = float(np.clip(act_in + thr_rel, *RCOMP_THR_RANGE_DB))
     set_vst3_param_strict(plug, "threshold", thr)
     y = run_plugin(plug, x, sr)
     out = {**rec, "params": {key: str(getattr(plug, key)) for key in ("threshold", "ratio", "attack", "release", "gain",
                                                                        "arc_manual", "electro_opto", "mix")},
-           "measured": {"gr_db": round(_static_gain_comp_gr(x, y, neutral, mask, sr), 3),
+           "measured": {"gr_db": None if neutral is None else round(_static_gain_comp_gr(x, y, neutral, mask, sr), 3),
                         "input_active_db": round(act_in, 2), "threshold_db": round(thr, 2)}}
     return y, out
 
@@ -451,15 +475,19 @@ def _comp_r5b(x: np.ndarray, mask: np.ndarray, sr: int, knobs: V8Knobs, log: Sta
 
     plug, rec = load_stage_plugin(pmap["uad_la2a"])
     configure_uad_la2a(plug, peak_reduct=0.0, gain=float(knobs.la2a_gain), mode="Comp")
-    neutral = run_plugin(plug, x, sr)
+    neutral = run_plugin(plug, x, sr) if _R5B_MEASURE_GR else None
+
+    def _gr(y_: np.ndarray) -> float | None:
+        return None if neutral is None else round(_static_gain_comp_gr(x, y_, neutral, mask, sr), 3)
+
     pr_o, pr_c = round(knobs.la2a_peak_reduct_other), round(knobs.la2a_peak_reduct_chorus)
     set_vst3_param_strict(plug, "peak_reduct", pr_o)
     y = run_plugin(plug, x, sr)
-    gr = {"other": round(_static_gain_comp_gr(x, y, neutral, mask, sr), 3)}
+    gr = {"other": _gr(y)}
     if pr_c != pr_o:
         set_vst3_param_strict(plug, "peak_reduct", pr_c)
         yc = run_plugin(plug, x, sr)
-        gr["chorus"] = round(_static_gain_comp_gr(x, yc, neutral, mask, sr), 3)
+        gr["chorus"] = _gr(yc)
         y = (y * (1.0 - chorus) + yc * chorus).astype(np.float32)
     rec["params"] = {"peak_reduct_other": pr_o, "peak_reduct_chorus": pr_c, "gain": str(plug.gain)}
     rec["measured"] = {"gr_db": gr["other"], "gr_db_by_type": gr}

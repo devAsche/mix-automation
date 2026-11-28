@@ -341,7 +341,9 @@ class Layout:
 
 # ----------------------------------------------------------------------- R5b: section excerpts and "sec"
 SEC_WIN_S = 6.0      # spec_1prime.md 4 章: one 6 s window per section type
-SEC_MIN_MAIN_S = 1.0  # section_targets.py: a section kVI needs >= 1 s of main-only frames
+# A type enters "sec" only with >= 3 s of main-only frames in its window on our side (coordinator decision
+# 2026-11-28: Eva's quiet window had 1.76 s); shorter windows are not added and are listed as dropped.
+SEC_MIN_MAIN_S = 3.0
 SEC_TYPES = ("verse", "chorus", "quiet")
 
 
@@ -350,7 +352,8 @@ def section_windows(sections: Sequence[dict], main_mask: np.ndarray, duration_s:
     """Per type: the win_s window inside that type's sections with the most main-only frames (lead active,
     non-lead inactive; frame j = original time j * frame_dt), whose padding fits in the song and whose
     evaluated part overlaps neither an existing region nor an earlier window. Types without such a window
-    (or with < SEC_MIN_MAIN_S main-only) are skipped. -> [{type, region, main_s, frames}]"""
+    (or with < SEC_MIN_MAIN_S main-only) are skipped. -> [{type, region, main_s, frames}]; skipped types
+    that have sections are returned as {type, dropped: reason, main_s}."""
     m = np.asarray(main_mask, bool)
     cs = np.concatenate([[0], np.cumsum(m)])
     w = round(win_s / frame_dt)
@@ -370,6 +373,10 @@ def section_windows(sections: Sequence[dict], main_mask: np.ndarray, duration_s:
                 if best is None or c > best[0]:
                     best = (c, st)
         if best is None or best[0] * frame_dt < SEC_MIN_MAIN_S:
+            if any(s.get("type") == typ for s in sections):
+                out.append({"type": typ, "dropped": "no free window" if best is None
+                            else f"main-only {best[0] * frame_dt:.2f} s < {SEC_MIN_MAIN_S} s",
+                            "main_s": 0.0 if best is None else round(best[0] * frame_dt, 2)})
             continue
         c, st = best
         r = Region(round(st * frame_dt, 3), round((st + w) * frame_dt, 3), round(c / w, 3))
@@ -405,7 +412,7 @@ def section_kvi_rel(voice: np.ndarray, inst: np.ndarray, lay: Layout, sec_spec: 
     for typ, (idx, offs) in sec_spec.items():
         o = ev[idx].start + np.asarray(offs, int)
         sv, si = float(np.sum(cv[o + HOP] - cv[o])), float(np.sum(ci[o + HOP] - ci[o]))
-        kvi[typ] = 10 * np.log10(sv / si) if sv > 0 and si > 0 and len(o) * HOP >= SEC_MIN_MAIN_S * sr else np.nan
+        kvi[typ] = 10 * np.log10(sv / si) if sv > 0 and si > 0 and len(o) > 0 else np.nan
     v = kvi.get("verse", np.nan)
     return np.array([kvi.get("chorus", np.nan) - v, kvi.get("quiet", np.nan) - v], float)
 
@@ -785,15 +792,17 @@ STAGE_A_R5 = ("comp_total_gr_db", "pre_level_strength", "par_comp_mix")
 STAGE_B = ("vocal_offset_lu", "ride_tolerance_lu", "doubler_send_db", "room_send_db", "plate_send_db",
            "plate_decay_s", "delay_send_db", "fx_duck_db", "inst_duck_max_db", "inst_side_high_db")
 # R5b 1' (spec_1prime.md 6 章): compressor knobs of Ryo's chain; tone fixed (R5_TONE) as in R5.
-STAGE_A_R5B = ("rcomp1_thr_rel_db", "rcomp2_thr_rel_db", "rcomp1_makeup_db", "rcomp2_makeup_db", "rcomp1_attack",
-               "rcomp2_attack", "rcomp1_release", "rcomp2_release", "rcomp_ratio", "cla76_input", "cla76_attack",
-               "cla76_release", "cla76_mix_other", "cla76_chorus_extra", "la2a_peak_reduct_other",
-               "la2a_peak_reduct_chorus", "la2a_gain", "pre_level_strength")
+# 12 knobs (coordinator decision 2026-11-28, 20 min per song): not searched = rcomp1_makeup_db (no effect:
+# RComp 2's threshold follows its input level), la2a_gain (cancelled by lead_post_comp_trim apart from
+# tube colour), CLA-76 attack / release (fixed 3 / 4); RComp attack / release shared by both stages.
+STAGE_A_R5B = ("rcomp1_thr_rel_db", "rcomp2_thr_rel_db", "rcomp2_makeup_db", "rcomp_attack", "rcomp_release",
+               "rcomp_ratio", "cla76_input", "cla76_mix_other", "cla76_chorus_extra", "la2a_peak_reduct_other",
+               "la2a_peak_reduct_chorus", "pre_level_strength")
 STAGE_B_R5B = (*STAGE_B, "doubler_chorus_extra_db", "chorus_head_db", "fader_chorus_db", "fader_quiet_db")
 
 
 # R5b: the RCompressor time constants span 3 decades (0.5-500 / 5-5000 ms): searched on a log scale.
-LOG_KNOBS = ("rcomp1_attack", "rcomp2_attack", "rcomp1_release", "rcomp2_release")
+LOG_KNOBS = ("rcomp_attack", "rcomp_release")
 
 
 def to_unit(knobs: V8Knobs, names: Sequence[str]) -> np.ndarray:
@@ -1031,12 +1040,17 @@ class SongMatch:
         chosen = select_regions(cands, sm_by, ref_by)
         sec_info = None
         if self.r5b:
-            wins = section_windows(self._smap_full.sections, lead_act & ~non_act[: len(lead_act)], self.duration_s,
+            allw = section_windows(self._smap_full.sections, lead_act & ~non_act[: len(lead_act)], self.duration_s,
                                    [d["region"] for d in chosen])
+            wins = [w for w in allw if "dropped" not in w]
+            dropped = [w for w in allw if "dropped" in w]
+            if dropped:
+                self.log(f"R5b sec: dropped {dropped}")
             chosen += [{"region": w["region"], "rank": float("nan"), "pro_sm_db": {}, "section_type": w["type"],
                         "main_s": w["main_s"], "frames": w["frames"]} for w in wins]
             sec_info = {"windows": [{"type": w["type"], **asdict(w["region"]), "main_s": w["main_s"]} for w in wins],
-                        "win_s": SEC_WIN_S, "map": self._smap_full.table(), **self._smap_full.info}
+                        "dropped": dropped, "win_s": SEC_WIN_S, "map": self._smap_full.table(),
+                        **self._smap_full.info}
         info = {
             "song": self.song, "refs": list(self.refs),
             "criteria": {"nonlead": "P.56 activity of the summed non-lead stems = inactive",
@@ -1143,7 +1157,10 @@ class SongMatch:
     def tone(self, knobs: V8Knobs, log=None) -> np.ndarray:
         from mix_automation.v8 import chain
 
-        return chain.lead_tone(self.front_x, self.front_mask, SR, knobs, log or chain.StageLog(), smap=self.smap)
+        if self.smap is None:
+            return chain.lead_tone(self.front_x, self.front_mask, SR, knobs, log or chain.StageLog(), smap=None)
+        with chain.no_gr_measure():  # R5b: GR only in engine renders
+            return chain.lead_tone(self.front_x, self.front_mask, SR, knobs, log or chain.StageLog(), smap=self.smap)
 
     def render(self, knobs: V8Knobs, tone: np.ndarray | None = None,
                log=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1189,9 +1206,7 @@ class SongMatch:
             res |= {"dist_r4b": aggregate(per_r4b), "per_cover_r4b": per_r4b}
         if self.r5b:
             pen = fader_penalty(knobs)
-            res |= {"dist_sec": res["dist"], "fader_pen": round(pen, 4), "dist": res["dist"] + pen,
-                    "gr_db": {st["stage"]: st["measured"]["gr_db"] for st in log.stages
-                              if st["stage"] in ("lead_rcomp1", "lead_rcomp2", "lead_comp2_la2a")}}
+            res |= {"dist_sec": res["dist"], "fader_pen": round(pen, 4), "dist": res["dist"] + pen}
         return res, tone_out
 
 

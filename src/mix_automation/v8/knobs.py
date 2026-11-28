@@ -77,23 +77,27 @@ KNOB_SPECS: tuple[KnobSpec, ...] = (
     # SectionMap is passed). Waves RCompressor x2 (levelling) -> CLA-76 parallel (attack) -> UAD LA-2A.
     # RComp threshold relative to the P.56 active level of that stage's input. Default 0: R5 calibrated
     # the VCA threshold to -18.4 dBFS on Eva at an input of about -18.7 dBFS (scripts/match/r5b_init.py).
-    KnobSpec("rcomp1_thr_rel_db", -24.0, 0.0, 0.0, "dB", "r5b: RComp 1 の threshold = 入力アクティブレベル + この値"),
-    KnobSpec("rcomp2_thr_rel_db", -24.0, 0.0, 0.0, "dB", "r5b: RComp 2 の threshold = 入力アクティブレベル + この値"),
+    # Upper limit +12 (coordinator decision 2026-11-28): at <= 0 each stage gave >= 5-6 dB GR at ratio 4
+    # on Eva, more than the light "several stages" Ryo describes.
+    KnobSpec("rcomp1_thr_rel_db", -24.0, 12.0, 0.0, "dB", "r5b: RComp 1 の threshold = 入力アクティブレベル + この値"),
+    KnobSpec("rcomp2_thr_rel_db", -24.0, 12.0, 0.0, "dB", "r5b: RComp 2 の threshold = 入力アクティブレベル + この値"),
     KnobSpec("rcomp1_makeup_db", 0.0, 12.0, 0.0, "dB", "r5b: RComp 1 の gain"),
     KnobSpec("rcomp2_makeup_db", 0.0, 12.0, 0.0, "dB", "r5b: RComp 2 の gain"),
     # Plugin ranges (read through pedalboard 2026-11-28): attack 0.5-500 ms, release 5-5000 ms; defaults
     # = plugin defaults 16 / 160 ms (inside rulebook Attack 15-30 ms / Release 100-170 ms). Log scale.
-    KnobSpec("rcomp1_attack", 0.5, 500.0, 16.0, "ms", "r5b: RComp 1 attack"),
-    KnobSpec("rcomp2_attack", 0.5, 500.0, 16.0, "ms", "r5b: RComp 2 attack"),
-    KnobSpec("rcomp1_release", 5.0, 5000.0, 160.0, "ms", "r5b: RComp 1 release（ARC 既定のまま）"),
-    KnobSpec("rcomp2_release", 5.0, 5000.0, 160.0, "ms", "r5b: RComp 2 release（ARC 既定のまま）"),
+    # One value for both stages (coordinator decision 2026-11-28, fewer stage-A knobs).
+    KnobSpec("rcomp_attack", 0.5, 500.0, 16.0, "ms", "r5b: RComp 2 段共通の attack"),
+    KnobSpec("rcomp_release", 5.0, 5000.0, 160.0, "ms", "r5b: RComp 2 段共通の release（ARC 既定のまま）"),
     # rulebook 2:1-4:1 (spec range 2..4, both stages); default 4 = the R5 VCA ratio.
     KnobSpec("rcomp_ratio", 2.0, 4.0, 4.0, "ratio", "r5b: RComp 2 段共通の ratio"),
     # CLA-76 (ratio 4 fixed). input -60..0 (plugin grid; 0 = most drive), attack / release = knob positions
-    # 1..7 (as the hardware: 7 = fastest). Defaults = the plugin's "Start Me Up" preset (-30 / 3 / 4).
+    # 1..7 (as the hardware: 7 = fastest; the plugin parameter is that knob value). input default = the
+    # plugin's "Start Me Up" preset (-30). attack / release are not searched: attack 2 (slow) / release 7
+    # (fast), the usual 1176 use for letting consonant and word-head transients through (coordinator
+    # decision 2026-11-28; the rulebook has no time values for it, 2.7 only gives the 8 % mix).
     KnobSpec("cla76_input", -60.0, 0.0, -30.0, "dB", "r5b: CLA-76 input（ドライブ量）"),
-    KnobSpec("cla76_attack", 1.0, 7.0, 3.0, "knob", "r5b: CLA-76 attack（7 が最速）"),
-    KnobSpec("cla76_release", 1.0, 7.0, 4.0, "knob", "r5b: CLA-76 release（7 が最速）"),
+    KnobSpec("cla76_attack", 1.0, 7.0, 2.0, "knob", "r5b: CLA-76 attack（7 が最速、固定 2 = 遅め）"),
+    KnobSpec("cla76_release", 1.0, 7.0, 7.0, "knob", "r5b: CLA-76 release（7 が最速、固定 7 = 速め）"),
     # rulebook 2.7: 1176-style parallel about 8 %; range 0..0.3 as par_comp_mix. 0 = off (not loaded).
     KnobSpec("cla76_mix_other", 0.0, 0.3, 0.0, "ratio", "r5b: CLA-76 並列の混ぜ量（サビ以外）"),
     KnobSpec("cla76_chorus_extra", 0.0, 0.2, 0.0, "ratio", "r5b: CLA-76 並列の混ぜ量のサビでの上乗せ"),
@@ -112,7 +116,7 @@ KNOB_SPECS: tuple[KnobSpec, ...] = (
 )
 # Knobs that only act in r5b mode (chain.lead_tone / section_post / build_sends with a SectionMap).
 R5B_KNOBS: tuple[str, ...] = ("rcomp1_thr_rel_db", "rcomp2_thr_rel_db", "rcomp1_makeup_db", "rcomp2_makeup_db",
-                              "rcomp1_attack", "rcomp2_attack", "rcomp1_release", "rcomp2_release", "rcomp_ratio",
+                              "rcomp_attack", "rcomp_release", "rcomp_ratio",
                               "cla76_input", "cla76_attack", "cla76_release", "cla76_mix_other", "cla76_chorus_extra",
                               "la2a_peak_reduct_other", "la2a_peak_reduct_chorus", "la2a_gain", "doubler_chorus_extra_db",
                               "chorus_head_db", "fader_chorus_db", "fader_quiet_db")
@@ -161,14 +165,12 @@ class V8Knobs:
     rcomp2_thr_rel_db: float = 0.0
     rcomp1_makeup_db: float = 0.0
     rcomp2_makeup_db: float = 0.0
-    rcomp1_attack: float = 16.0
-    rcomp2_attack: float = 16.0
-    rcomp1_release: float = 160.0
-    rcomp2_release: float = 160.0
+    rcomp_attack: float = 16.0
+    rcomp_release: float = 160.0
     rcomp_ratio: float = 4.0
     cla76_input: float = -30.0
-    cla76_attack: float = 3.0
-    cla76_release: float = 4.0
+    cla76_attack: float = 2.0
+    cla76_release: float = 7.0
     cla76_mix_other: float = 0.0
     cla76_chorus_extra: float = 0.0
     la2a_peak_reduct_other: float = 57.0

@@ -7,8 +7,10 @@ map the chain is the R5 chain, unchanged.
   verse (A and B melo are not told apart), Quiet_Bridge_Verse -> quiet, Instrumental -> none.
 - Boundary snapping: structure boundaries were 1-2 s off from where Ryo hears them (SFU chorus 0:53 ->
   detected 0:54.3, Eva 1:31 -> 1:29.7, Eva first phrase 0:20 -> 0:22.3; spec 1 章). Each boundary moves to
-  the nearest lead pause (P.56 inactive >= SNAP_MIN_PAUSE_S) within SNAP_RANGE_S, SNAP_BEFORE_ONSET_S
-  before the pause ends (the next phrase onset); no pause in range -> not moved.
+  the point of the nearest lead pause (P.56 inactive >= SNAP_MIN_PAUSE_S, within SNAP_RANGE_S) closest to
+  it, between the pause start and SNAP_BEFORE_ONSET_S before the pause end (the next phrase onset), and
+  never more than SNAP_RANGE_S away (coordinator decision 2026-11-28: on Eva "snap to the pause end" moved
+  boundaries by up to 14.5 s across long pauses); no pause in range -> not moved.
 - level_db = P.56 active level of the lead in the section; sections with < MIN_ACTIVE_S active or
   type none are not measured (trim 0). L_ref = active-time weighted mean of the measured levels.
   trim_db = clip(L_ref - level_db, +-TRIM_MAX_DB) (before the compressors), restore_db =
@@ -91,16 +93,17 @@ def lead_pauses(frame_mask: np.ndarray, sr: int, min_s: float = SNAP_MIN_PAUSE_S
 def snap_boundaries(bounds: Sequence[float], pauses: Sequence[tuple[float, float]], ramp_s: float,
                     rng_s: float = SNAP_RANGE_S, before_s: float = SNAP_BEFORE_ONSET_S,
                     min_section_s: float = SNAP_MIN_SECTION_S) -> list[float]:
-    """Each boundary -> (end of the nearest pause within rng_s) - before_s; unchanged when there is no
-    such pause or when the move would leave a section shorter than max(ramp_s, min_section_s)."""
+    """Each boundary -> the point of the nearest pause (within rng_s) closest to it, clipped to
+    [pause start, pause end - before_s] and to +-rng_s; unchanged when there is no such pause or when the
+    move would leave a section shorter than max(ramp_s, min_section_s)."""
     out: list[float] = []
     for j, b in enumerate(bounds):
         best = None
         for a, e in pauses:
             d = 0.0 if a <= b <= e else min(abs(b - a), abs(b - e))
             if d <= rng_s and (best is None or d < best[0]):
-                best = (d, max(a, e - before_s))
-        nb = b if best is None else best[1]
+                best = (d, a, max(a, e - before_s))
+        nb = b if best is None else float(np.clip(np.clip(b, best[1], best[2]), b - rng_s, b + rng_s))
         prev = out[-1] if out else -math.inf
         nxt = bounds[j + 1] if j + 1 < len(bounds) else math.inf
         gap = max(ramp_s, min_section_s)

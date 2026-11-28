@@ -60,16 +60,16 @@ def test_build_map_levels_trim_and_snap():
     assert s[1]["level_db"] - s[0]["level_db"] == pytest.approx(6.0, abs=0.3)
     assert s[1]["trim_db"] < 0 < s[0]["trim_db"]
     assert all(abs(x["restore_db"]) <= 1.5 for x in s)
-    # boundaries at 10 / 20 s sit in pauses ending at 10.4 / 20.4 -> moved to ~0.1 s before the onset
-    for b, target in zip(sm.info["boundaries"], (10.4, 20.4), strict=True):
-        assert b["snapped_s"] == pytest.approx(target - 0.1, abs=0.05)
+    # boundaries at 10 / 20 s already sit inside pauses (9.6-10.4, 19.6-20.4) -> not moved
+    for b in sm.info["boundaries"]:
+        assert b["snapped_s"] == pytest.approx(b["raw_s"])
     assert sm.type_idx.dtype == np.int8 and set(np.unique(sm.type_idx)) == {0, 1}
     assert len(sm.chorus_env) == len(sm.trim_db) == len(lead)
 
 
 def test_ramp_is_one_beat_centred():
     _, sm = _map(tempo=120.0)  # 1 beat = 0.5 s
-    b = sm.info["boundaries"][0]["snapped_s"]
+    b = sm.info["boundaries"][0]["snapped_s"]  # 10.0
     env = sm.chorus_env
     rising = np.flatnonzero((env > 1e-6) & (env < 1 - 1e-6))
     first = rising[rising < 15 * SR]
@@ -91,9 +91,11 @@ def test_ramped_steps_and_snap_unit():
     y = sections.ramped_steps([0.0, 2.0], [1.0], 2 * SR, SR, 0.0)
     assert y[SR - 1] == 0.0 and y[SR] == 2.0
     assert sections.snap_boundaries([10.0], [(13.5, 14.0)], 0.5) == [10.0]  # pause > 3 s away
-    assert sections.snap_boundaries([10.0], [(11.0, 12.0)], 0.5) == [pytest.approx(11.9)]
-    # a long pause would leave the next section 1 s long -> not moved
-    assert sections.snap_boundaries([10.0, 20.0], [(9.0, 19.1)], 0.5) == [10.0, pytest.approx(19.0)]
+    assert sections.snap_boundaries([10.0], [(11.0, 12.0)], 0.5) == [pytest.approx(11.0)]  # before: pause start
+    assert sections.snap_boundaries([13.0], [(11.0, 12.0)], 0.5) == [pytest.approx(11.9)]  # after: onset - 0.1
+    assert sections.snap_boundaries([10.5], [(10.0, 30.0)], 0.5) == [10.5]  # inside: stays
+    # a move that would leave the next section < 5.5 s is not made
+    assert sections.snap_boundaries([10.0, 14.0], [(11.0, 12.0)], 0.5) == [10.0, 14.0]
 
 
 # ---------------------------------------------------------------- chain hooks without plugins
@@ -113,15 +115,16 @@ def test_section_post_identity_and_gain():
 
 
 def test_log_knobs_roundtrip_and_bounds():
-    k = V8Knobs(rcomp1_attack=16.0, rcomp2_release=160.0)
-    names = ("rcomp1_attack", "rcomp2_release", "rcomp_ratio")
+    k = V8Knobs(rcomp_attack=16.0, rcomp_release=160.0)
+    names = ("rcomp_attack", "rcomp_release", "rcomp_ratio")
     u = match.to_unit(k, names)
-    s = KNOB_SPEC_MAP["rcomp1_attack"]
+    s = KNOB_SPEC_MAP["rcomp_attack"]
     assert u[0] == pytest.approx(np.log(16.0 / s.lo) / np.log(s.hi / s.lo))
     back = match.from_unit(u, names, V8Knobs())
-    assert back.rcomp1_attack == pytest.approx(16.0) and back.rcomp2_release == pytest.approx(160.0)
+    assert back.rcomp_attack == pytest.approx(16.0) and back.rcomp_release == pytest.approx(160.0)
     lo = match.from_unit(np.zeros(3), names, V8Knobs())
-    assert lo.rcomp1_attack == s.lo
+    assert lo.rcomp_attack == s.lo
+    assert len(match.STAGE_A_R5B) == 12
     load_knobs(None, match.from_unit(np.ones(3), names, V8Knobs()).to_dict())
 
 
@@ -135,14 +138,17 @@ def test_section_windows_pick_densest_free_window():
     n = int(60 / dt)
     main = np.zeros(n, bool)
     main[int(32 / dt):int(38 / dt)] = True  # chorus 30-45 s: dense 32-38 s
-    main[int(12 / dt):int(14 / dt)] = True  # verse 5-25 s: 2 s
-    secs = [{"type": "verse", "t0": 5.0, "t1": 25.0}, {"type": "chorus", "t0": 30.0, "t1": 45.0}]
-    wins = match.section_windows(secs, main, 60.0, existing=[match.Region(9.0, 11.0)])
-    by = {w["type"]: w for w in wins}
-    assert set(by) == {"verse", "chorus"}  # no quiet section -> skipped
+    main[int(12 / dt):int(15.5 / dt)] = True  # verse 5-25 s: 3.5 s
+    main[int(50 / dt):int(51 / dt)] = True  # quiet 47-57 s: 1 s -> dropped
+    secs = [{"type": "verse", "t0": 5.0, "t1": 25.0}, {"type": "chorus", "t0": 30.0, "t1": 45.0},
+            {"type": "quiet", "t0": 47.0, "t1": 57.0}]
+    allw = match.section_windows(secs, main, 60.0, existing=[match.Region(9.0, 11.0)])
+    by = {w["type"]: w for w in allw if "dropped" not in w}
+    assert set(by) == {"verse", "chorus"}
+    assert [w["type"] for w in allw if "dropped" in w] == ["quiet"]
     assert by["chorus"]["region"].t0 == pytest.approx(32.0, abs=0.05) and by["chorus"]["main_s"] == pytest.approx(6.0, abs=0.05)
     rv = by["verse"]["region"]
-    assert not (rv.t0 < 11.0 and 9.0 < rv.t1) and by["verse"]["main_s"] == pytest.approx(2.0, abs=0.05)
+    assert not (rv.t0 < 11.0 and 9.0 < rv.t1) and by["verse"]["main_s"] == pytest.approx(3.5, abs=0.05)
 
 
 def test_sec_feature_direction():

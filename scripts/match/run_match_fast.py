@@ -71,7 +71,27 @@ KNOBS_OUT = ROOT / "data" / "outputs_v8r4b" / "knobs"
 KNOBS_R4 = ROOT / "data" / "outputs_v8r4" / "knobs"
 KNOBS_OUT_R5 = ROOT / "data" / "outputs_v8r5" / "knobs"
 KNOBS_OUT_R5B = ROOT / "data" / "outputs_v8r5b" / "knobs"
-INIT_R5B = ROOT / "data" / "processed" / "v8r_sections"  # <song>/init_r5b.json (scripts/match/r5b_init.py)
+INIT_R5B = ROOT / "data" / "processed" / "v8r_sections"  # <song>/init_r5b*.json (scripts/match/r5b_init.py)
+# R5b: knobs whose position at a range end is reported after the search (coordinator request 2026-11-28).
+LIMIT_WATCH_R5B = ("cla76_mix_other", "cla76_chorus_extra")
+
+
+def newest_init_r5b(song: str) -> Path | None:
+    """Newest init_r5b*.json of the song (r5b_init.py never replaces a file; later runs get a time stamp)."""
+    c = [p for p in (INIT_R5B / song).glob("init_r5b*.json") if not p.stem.endswith("_derivation")]
+    return max(c, key=lambda p: p.stat().st_mtime) if c else None
+
+
+def at_limits(knobs: dict, names: tuple[str, ...]) -> dict[str, str | None]:
+    """name -> "lo" / "hi" when the value sits at (within 1 % of the range from) a range end, else None."""
+    from mix_automation.v8.knobs import KNOB_SPEC_MAP
+
+    out = {}
+    for n in names:
+        s, v = KNOB_SPEC_MAP[n], float(knobs[n])
+        tol = 0.01 * (s.hi - s.lo)
+        out[n] = "lo" if v <= s.lo + tol else "hi" if v >= s.hi - tol else None
+    return out
 ALIASES = {"eva": "エバ", "love": "ラブ&デストロイ", "fall": "Fall in Love"}
 CMA_SIGMA = 0.22  # as R4 (dsp/vst3_optimizer.py)
 # Time share of stage A in what is left after the starting evaluations: R4 Eva levelled off after
@@ -336,8 +356,9 @@ def main() -> None:
         items = []
         for s in (songs if args.r5b else []):
             items.append((s, with_r5_tone(r4), "start", "R5b_default", None, True))
-            ip = INIT_R5B / s / "init_r5b.json"
-            if init is None and ip.exists():
+            ip = newest_init_r5b(s)
+            if init is None and ip is not None:
+                print(f"init_r5b: {ip}")
                 items.append((s, load_knobs(ip), "start", "init_r5b", None, True))
             elif init is not None:
                 items.append((s, init, "start", init_label, None, True))
@@ -480,6 +501,9 @@ def main() -> None:
                                      if search_best and r4m_rec and np.isfinite(r4m_rec["dist"]) else None),
             "calib_evals_mean": calib_means(recs),
         }
+        if args.r5b:
+            out["final_at_limits"] = at_limits(final["knobs"], LIMIT_WATCH_R5B)
+            print(f"range limits (final): {out['final_at_limits']}")
         pool_recs = [x for x in recs if x["stage"] != "start" and np.isfinite(x["dist"])]
         if len(run.sm.covers) >= 2 and pool_recs:
             out["loo"] = loo_select(pool_recs, run.sm.covers)
