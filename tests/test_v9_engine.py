@@ -394,8 +394,8 @@ def test_v9_live_song_export_builds_full_vst3_inserts_fx_buses_and_split_clips(t
         collector.capture_bytes(ch, role, reg_key, blob, meta=meta)
 
     _add(v9_chain.CH_LEAD, "sculpt_eq", "persistent_q")
-    _add(v9_chain.CH_LEAD, "level_comp1", "waves_rcomp")
-    _add(v9_chain.CH_LEAD, "level_comp2", "waves_c1")
+    _add(v9_chain.CH_LEAD, "level_comp1", "waves_rcomp_mono")
+    _add(v9_chain.CH_LEAD, "level_comp2", "waves_c1_mono")
     _add(v9_chain.CH_LEAD, "body_comp", "uad_la2a")
     _add(v9_chain.CH_LEAD, "color_eq", "slick_eq")
     _add(v9_chain.CH_LEAD, "deesser", "rx10_deess")
@@ -466,4 +466,11 @@ def test_v9_live_song_export_builds_full_vst3_inserts_fx_buses_and_split_clips(t
     assert len(ins[v9_chain.CH_MASTER]) == 3
     assert any(ch.tag == "AudioGroupChannel" and ch.get("label") == "Vocal Bus" for ch in mixer.iter())
     assert sum(1 for ch in mixer.iter("AudioEffectChannel")) == 6
+    # Verify Vocal Lead is a true 1-channel Mono track feeding Stereo Vocal Bus
+    lead_ch = next(
+        ch for ch in mixer.iter("AudioTrackChannel") if ch.get("label") == v9_chain.CH_LEAD
+    )
+    spk = next(e for e in lead_ch if e.get(sp.XID) == "speakerType")
+    assert spk.get("type") == "Mono"
+    assert sf.info(exp["tracks"][v9_chain.CH_LEAD]).channels == 1
 

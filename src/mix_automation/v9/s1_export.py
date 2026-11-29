@@ -90,11 +90,12 @@ class SendSpec:
 
 @dataclass(frozen=True)
 class LiveTrackSpec:
-    """Extended Studio One audio track supporting destination routing, sends, and split clips."""
+    """Extended Studio One audio track supporting Mono/Stereo, routing, sends, and split clips."""
 
     name: str
     wav: Path
     color: str
+    stereo: bool = True
     mute: bool = False
     gain_db: float = 0.0
     dest_uid: str = v8_s1.MASTER_UID
@@ -149,6 +150,11 @@ def _read_stereo(path: Path) -> np.ndarray:
     a, _ = sf.read(str(path), dtype="float32", always_2d=True)
     a = a.T
     return np.vstack([a, a]) if a.shape[0] == 1 else a
+
+
+def _read_mono(path: Path) -> np.ndarray:
+    a, _ = sf.read(str(path), dtype="float32", always_2d=True)
+    return np.mean(a, axis=1, dtype=np.float32)
 
 
 def _section_clip_events(report: dict[str, Any], total_dur_s: float) -> tuple[ClipEventSpec, ...]:
@@ -225,10 +231,11 @@ def _media_track_xml_live(
             f"\t\t\t\t\t</AudioEvent>"
         )
     events_xml = "\n".join(ev_blocks)
+    trk_fmt = "Stereo" if t.stereo else "Mono"
     return (
         f'\t\t\t<MediaTrack mediaType="Audio" tempoFollow="0" materialMode="0" layersFollow="1" '
         f'version="1" trackID="{track_id}" timeFormat="2" name="{nm}" color="{t.color}">\n'
-        f'\t\t\t\t<SpeakerSetup x:id="trackFormat" type="Stereo"/>\n'
+        f'\t\t\t\t<SpeakerSetup x:id="trackFormat" type="{trk_fmt}"/>\n'
         f'\t\t\t\t<UID x:id="channelID" uid="{chan_id}"/>\n'
         f'\t\t\t\t<Attributes x:id="AutomationRegionList" visible="0">\n'
         f'\t\t\t\t\t<AutomationRegion title="ボリューム" identity="param:///AudioMixer/{chan_id}/volume" '
@@ -252,7 +259,7 @@ def _track_channel_xml_live(
     specs: dict[str, Any],
 ) -> str:
     slots = [
-        _render_fx_slot_xml(i + 1, specs[k], path, stereo_channel=True)
+        _render_fx_slot_xml(i + 1, specs[k], path, stereo_channel=t.stereo)
         for i, (k, path) in enumerate(t.inserts)
     ]
     ins = "\n".join([*slots, '\t\t\t\t\t<Attributes x:id="Presets" pname="デフォルト" dirty="0"/>'])
@@ -268,10 +275,11 @@ def _track_channel_xml_live(
         [*send_blocks, '\t\t\t\t\t<Attributes x:id="Presets" pname="デフォルト" dirty="0"/>']
     )
     gain_lin = _db_to_s1_fader_gain(t.gain_db)
+    spk = "Stereo" if t.stereo else "Mono"
     return (
         f'\t\t\t<AudioTrackChannel gain="{gain_lin}" pan="0.5" name="Channel{idx:02d}" '
         f'label="{v8_s1._attr(t.name)}" mute="{int(t.mute)}" solo="0" soloSafe="0" color="{t.color}">\n'
-        f'\t\t\t\t<SpeakerSetup x:id="speakerType" type="Stereo"/>\n'
+        f'\t\t\t\t<SpeakerSetup x:id="speakerType" type="{spk}"/>\n'
         f'\t\t\t\t<UID x:id="uniqueID" uid="{chan_id}"/>\n'
         f'\t\t\t\t<Connection x:id="destination" objectID="{t.dest_uid}/Input" '
         f'friendlyName="{v8_s1._attr(t.dest_label)}"/>\n'
@@ -746,12 +754,15 @@ def export_v9_song(
             captured_presets[polish.preset_rel_path] = v8_s1.correction_state(correction_cfg)
 
     stems_dir = d / "stems"
-    lead_pre = _read_stereo(pre_chain_wav)
-    n = lead_pre.shape[1]
+    lead_pre_mono = _read_mono(pre_chain_wav)
+    n = len(lead_pre_mono)
     dur_s = n / float(sr)
 
     def _fit(a: np.ndarray) -> np.ndarray:
         return a[:, :n] if a.shape[1] >= n else np.pad(a, ((0, 0), (0, n - a.shape[1])))
+
+    def _fit_mono(a: np.ndarray) -> np.ndarray:
+        return a[:n] if len(a) >= n else np.pad(a, (0, n - len(a)))
 
     inst_u = _fit(_read_stereo(stems_dir / "inst_unmasked.wav"))
 
@@ -760,9 +771,14 @@ def export_v9_song(
     media.mkdir(parents=True, exist_ok=True)
 
     files: dict[str, Path] = {}
-    # 1. Vocal Lead enters its live chain at -18 dBFS (plus any tiny residual if bus > +6 dB)
+    # 1. Vocal Lead is a TRUE 1-channel Mono track entering its live chain at -18 dBFS
     p_lead = media / f"{v8_s1._env_dir(TRACK_LEAD)}.wav"
-    sf.write(str(p_lead), (lead_pre * np.float32(10.0 ** (vbus_resid_db / 20.0))).T, sr, subtype="FLOAT")
+    sf.write(
+        str(p_lead),
+        lead_pre_mono * np.float32(10.0 ** (vbus_resid_db / 20.0)),
+        sr,
+        subtype="FLOAT",
+    )
     files[TRACK_LEAD] = p_lead
 
     # 2. Optional baked DSP delay only when user explicitly chose delay="dsp_delay"
@@ -791,7 +807,7 @@ def export_v9_song(
     raw_lead_wav = stems_dir / "lead_raw_backup.wav"
     if raw_lead_wav.exists():
         p_lr = media / f"{v8_s1._env_dir(TRACK_LEAD_RAW)}.wav"
-        sf.write(str(p_lr), _fit(_read_stereo(raw_lead_wav)).T, sr, subtype="FLOAT")
+        sf.write(str(p_lr), _fit_mono(_read_mono(raw_lead_wav)), sr, subtype="FLOAT")
         files[TRACK_LEAD_RAW] = p_lr
 
     # Pre-master offline sum for instant solo A/B inside Studio One
@@ -856,6 +872,7 @@ def export_v9_song(
             name=TRACK_LEAD,
             wav=files[TRACK_LEAD],
             color="FFDD6105",
+            stereo=False,
             gain_db=0.0,
             dest_uid=vbus_uid,
             dest_label=BUS_VOCAL,
@@ -897,6 +914,7 @@ def export_v9_song(
                 name=TRACK_LEAD_RAW,
                 wav=files[TRACK_LEAD_RAW],
                 color="FF6C7A89",
+                stereo=False,
                 mute=True,
             )
         )

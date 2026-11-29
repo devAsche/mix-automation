@@ -45,6 +45,24 @@ S1_SPEC_KEY_ALIAS: dict[str, str] = {
 # Reverse alias so Studio One preset checkers can load plugins back from registry keys.
 REGISTRY_KEY_FROM_S1: dict[str, str] = {v: k for k, v in S1_SPEC_KEY_ALIAS.items()}
 
+# True Mono Waves variants used automatically on the Mono `Vocal Lead` track
+MONO_LEAD_PLUGIN_MAP: dict[str, str] = {
+    "waves_rcomp": "waves_rcomp_mono",
+    "waves_c1": "waves_c1_mono",
+    "waves_cla3a": "waves_cla3a_mono",
+    "waves_l1": "waves_l1_mono",
+}
+
+
+def lead_mono_plugin_key(registry_key: str) -> str:
+    """Resolve a user-facing plugin key to its true Mono variant for the Mono Vocal Lead track."""
+    return MONO_LEAD_PLUGIN_MAP.get(registry_key, registry_key)
+
+
+def is_mono_only_plugin(registry_key: str) -> bool:
+    """Return True when the resolved registry key is a 1-channel Mono-only plugin."""
+    return registry_key.endswith("_mono")
+
 
 def s1_spec_key_for(registry_key: str) -> str:
     """Return the exact `DEFAULT_S1_PLUGIN_SPECS` key for a plugin registry key."""

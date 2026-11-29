@@ -36,7 +36,23 @@ from mix_automation.v8 import correction_eq as ceq
 from mix_automation.v8 import dsp as v8_dsp
 from mix_automation.v9 import dsp as v9_dsp
 from mix_automation.v9.config import AblationFlags, V9Profile
-from mix_automation.v9.plugin_slots import PresetCollector, V9PluginRack
+from mix_automation.v9.plugin_slots import (
+    PresetCollector,
+    V9PluginRack,
+    is_mono_only_plugin,
+    lead_mono_plugin_key,
+)
+
+
+def _run_plug(plug: Any, x: np.ndarray, sr: int, *, mono_only: bool = False) -> np.ndarray:
+    """Run a VST3 plugin safely on 1D mono or 2D stereo audio (true 1ch for Mono-only Waves)."""
+    a = np.asarray(x, dtype=np.float32)
+    if mono_only and a.ndim == 1:
+        y = plug(a[None, :], sr, reset=True)
+        y_arr = np.asarray(y, dtype=np.float32)
+        y_1d = y_arr[0] if y_arr.ndim == 2 else y_arr
+        return v8_chain.fit_len(y_1d, a.shape[-1])
+    return v8_chain.run_plugin(plug, a, sr)
 
 if TYPE_CHECKING:
     from mix_automation.v8.sections import SectionMap
@@ -234,6 +250,7 @@ def _calibrate_rcomp(
     rec0: dict[str, Any],
     *,
     apply_unity_makeup: bool = True,
+    mono_only: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Calibrate Waves RCompressor to an exact safe GR target (+ optional unity makeup)."""
     for key, val in (
@@ -246,14 +263,14 @@ def _calibrate_rcomp(
         ("threshold", v8_chain.RCOMP_NEUTRAL_THR_DB),
     ):
         set_vst3_param_strict(plug, key, val)
-    neutral = v8_chain.run_plugin(plug, x, sr)
+    neutral = _run_plug(plug, x, sr, mono_only=mono_only)
     act_in, _ = v8_dsp.p56_threshold_db(x, sr)
     lo = float(np.clip(act_in - 22.0, *v8_chain.RCOMP_THR_RANGE_DB))
     hi = float(np.clip(act_in + 8.0, *v8_chain.RCOMP_THR_RANGE_DB))
 
     def render(thr: float) -> np.ndarray:
         set_vst3_param_strict(plug, "threshold", float(thr))
-        return v8_chain.run_plugin(plug, x, sr)
+        return _run_plug(plug, x, sr, mono_only=mono_only)
 
     cal = v8_dsp.calibrate(
         render,
@@ -299,8 +316,10 @@ def _calibrate_c1(
     release_ms: float,
     target_gr_db: float,
     rec0: dict[str, Any],
+    *,
+    mono_only: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Calibrate Waves C1 comp Stereo to an exact safe GR target + unity makeup."""
+    """Calibrate Waves C1 comp to an exact safe GR target + unity makeup."""
     for key, val in (
         ("bypass", False),
         ("ratio", float(ratio)),
@@ -311,14 +330,14 @@ def _calibrate_c1(
     ):
         if key in plug.parameters:
             set_vst3_param_strict(plug, key, val)
-    neutral = v8_chain.run_plugin(plug, x, sr)
+    neutral = _run_plug(plug, x, sr, mono_only=mono_only)
     act_in, _ = v8_dsp.p56_threshold_db(x, sr)
     lo = float(np.clip(act_in - 22.0, -60.0, 0.0))
     hi = float(np.clip(act_in + 8.0, -60.0, 0.0))
 
     def render(thr: float) -> np.ndarray:
         set_vst3_param_strict(plug, "threshold", float(thr))
-        return v8_chain.run_plugin(plug, x, sr)
+        return _run_plug(plug, x, sr, mono_only=mono_only)
 
     cal = v8_dsp.calibrate(
         render,
@@ -476,6 +495,8 @@ def _calibrate_cla3a_gr(
     mask: np.ndarray,
     sr: int,
     target_gr_db: float,
+    *,
+    mono_only: bool = False,
 ) -> v8_dsp.CalibResult:
     """Calibrate Waves CLA-3A peak_reduction knob to `target_gr_db`."""
     for key, val in (
@@ -486,11 +507,11 @@ def _calibrate_cla3a_gr(
     ):
         if key in plug.parameters:
             set_vst3_param_strict(plug, key, val)
-    neutral = v8_chain.run_plugin(plug, x, sr)
+    neutral = _run_plug(plug, x, sr, mono_only=mono_only)
 
     def render(pr: float) -> np.ndarray:
         set_vst3_param_strict(plug, "peak_reduction", round(float(pr), 2))
-        return v8_chain.run_plugin(plug, x, sr)
+        return _run_plug(plug, x, sr, mono_only=mono_only)
 
     return v8_dsp.calibrate(
         render,
@@ -519,11 +540,17 @@ def _run_level_comp_slot(
     if plugin_key == "none":
         return x
     pmap = get_plugin_map()
-    plug, rec0 = v8_chain.load_stage_plugin(pmap[plugin_key])
+    actual_key = lead_mono_plugin_key(plugin_key)
+    mono_only = is_mono_only_plugin(actual_key)
+    plug, rec0 = v8_chain.load_stage_plugin(pmap[actual_key])
     if plugin_key == "waves_rcomp":
-        y, rec = _calibrate_rcomp(plug, x, mask, sr, ratio, attack_ms, release_ms, target_gr, rec0)
+        y, rec = _calibrate_rcomp(
+            plug, x, mask, sr, ratio, attack_ms, release_ms, target_gr, rec0, mono_only=mono_only
+        )
     elif plugin_key == "waves_c1":
-        y, rec = _calibrate_c1(plug, x, mask, sr, ratio, attack_ms, release_ms, target_gr, rec0)
+        y, rec = _calibrate_c1(
+            plug, x, mask, sr, ratio, attack_ms, release_ms, target_gr, rec0, mono_only=mono_only
+        )
     elif plugin_key == "vca_compressor":
         atk_norm = float(np.clip(attack_ms / 24.0, 0.35, 1.2))
         rel_norm = float(np.clip(release_ms / 110.0, 0.45, 1.5))
@@ -534,7 +561,7 @@ def _run_level_comp_slot(
     log.add({"stage": f"lead_level_comp{slot_num}", **rec})
     if collector is not None:
         collector.capture_plugin(
-            CH_LEAD, f"level_comp{slot_num}", plugin_key, plug, meta=rec.get("measured")
+            CH_LEAD, f"level_comp{slot_num}", actual_key, plug, meta=rec.get("measured")
         )
     y_norm, _ = v8_chain._level_to(y, sr, LEAD_WORK_LEVEL_DB)
     return y_norm
@@ -553,7 +580,9 @@ def _run_body_comp_slot(
     if plugin_key == "none":
         return x
     pmap = get_plugin_map()
-    plug, rec = v8_chain.load_stage_plugin(pmap[plugin_key])
+    actual_key = lead_mono_plugin_key(plugin_key)
+    mono_only = is_mono_only_plugin(actual_key)
+    plug, rec = v8_chain.load_stage_plugin(pmap[actual_key])
 
     if plugin_key == "uad_la2a":
         configure_uad_la2a(plug, peak_reduct=0.0, gain=35.0, mode="Comp")
@@ -621,10 +650,14 @@ def _run_body_comp_slot(
         return y
 
     if plugin_key == "waves_cla3a":
-        cal_other = _calibrate_cla3a_gr(plug, x, mask, sr, profile.la2a_gr_other_db)
+        cal_other = _calibrate_cla3a_gr(
+            plug, x, mask, sr, profile.la2a_gr_other_db, mono_only=mono_only
+        )
         chorus_makeup_db = 0.0
         if abs(profile.la2a_gr_chorus_db - profile.la2a_gr_other_db) > 0.15:
-            cal_chorus = _calibrate_cla3a_gr(plug, x, mask, sr, profile.la2a_gr_chorus_db)
+            cal_chorus = _calibrate_cla3a_gr(
+                plug, x, mask, sr, profile.la2a_gr_chorus_db, mono_only=mono_only
+            )
             act_o, _ = v8_dsp.p56_threshold_db(cal_other.audio, sr)
             act_c, _ = v8_dsp.p56_threshold_db(cal_chorus.audio, sr)
             valid_act = np.isfinite(act_o) and np.isfinite(act_c)
@@ -654,15 +687,17 @@ def _run_body_comp_slot(
         }
         log.add({"stage": "lead_body_comp", **rec})
         if collector is not None:
-            collector.capture_plugin(CH_LEAD, "body_comp", plugin_key, plug, meta=rec["measured"])
+            collector.capture_plugin(CH_LEAD, "body_comp", actual_key, plug, meta=rec["measured"])
         return y
 
     if plugin_key == "waves_rcomp":
         target_mid = 0.5 * (profile.la2a_gr_other_db + profile.la2a_gr_chorus_db)
-        y, rec2 = _calibrate_rcomp(plug, x, mask, sr, 2.0, 22.0, 160.0, target_mid, rec)
+        y, rec2 = _calibrate_rcomp(
+            plug, x, mask, sr, 2.0, 22.0, 160.0, target_mid, rec, mono_only=mono_only
+        )
         log.add({"stage": "lead_body_comp", **rec2})
         if collector is not None:
-            collector.capture_plugin(CH_LEAD, "body_comp", plugin_key, plug, meta=rec2["measured"])
+            collector.capture_plugin(CH_LEAD, "body_comp", actual_key, plug, meta=rec2["measured"])
         return y
 
     raise ValueError(f"unsupported body_comp plugin: {plugin_key!r}")
@@ -805,7 +840,9 @@ def _run_lead_limiter_slot(
     if plugin_key == "none" or profile.lead_limiter_peak_gr_db <= 0.0:
         return x
     pmap = get_plugin_map()
-    spec = pmap.get(plugin_key, v8_chain.KHS_LIMITER)
+    actual_key = lead_mono_plugin_key(plugin_key)
+    mono_only = is_mono_only_plugin(actual_key)
+    spec = pmap.get(actual_key, v8_chain.KHS_LIMITER)
     plug, rec = v8_chain.load_stage_plugin(spec)
     before = v8_chain._snapshot(plug)
     peak_db = float(20.0 * np.log10(np.max(np.abs(x)) + 1e-12))
@@ -841,7 +878,7 @@ def _run_lead_limiter_slot(
             holder_l1["thr"] = thr
             set_vst3_param_strict(plug, "threshold", float(thr))
             set_vst3_param_strict(plug, "ceiling", float(thr))
-            return v8_chain.run_plugin(plug, x, sr)
+            return _run_plug(plug, x, sr, mono_only=mono_only)
 
         cal = v8_dsp.calibrate(
             l1_render,
@@ -863,7 +900,7 @@ def _run_lead_limiter_slot(
     }
     log.add({"stage": "lead_limiter", **rec})
     if collector is not None:
-        collector.capture_plugin(CH_LEAD, "lead_limiter", plugin_key, plug, meta=rec["measured"])
+        collector.capture_plugin(CH_LEAD, "lead_limiter", actual_key, plug, meta=rec["measured"])
     y_norm, _ = v8_chain._level_to(cal.audio, sr, LEAD_WORK_LEVEL_DB)
     return y_norm
 

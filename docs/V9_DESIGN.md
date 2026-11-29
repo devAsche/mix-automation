@@ -43,9 +43,9 @@ v9.1 で距離感の安定性は大きく改善した一方、両曲ともボー
 ### 2. Studio One 5.5 フル実プラグイン完結書き出し（`--v9-s1-mode live` 既定）
 レンダー時に較正済み VST3 インスタンスからネイティブ Steinberg `.vstpreset`（JUCE `<VST3PluginState>` リーク 0 件）を `PresetCollector` で直接キャプチャし、追加ロード時間ゼロで `.song` へ展開します。
 
-- **`Vocal Lead`**（出力先: `Vocal Bus`）:
-  - RX 掃除＋音節マイクロレベリング済みのクリーン波形（`-18 dBFS` 較正基準）を、セクション境界ごとに分割した **編集可能なクリップゲインイベント**（`AudioEvent`）として配置。
-  - インサートに選択ラックの全実機プラグイン（`Persistent Q` → 均しコンプ×2 → オプトコンプ → [任意カラー EQ] → ディエッサー → リミッター → 手直し用 `Persistent Q` [1.8 kHz パンチバンド OFF 仕込み]）を直列展開。
+- **`Vocal Lead`**（1ch モノラルトラック、出力先: ステレオ `Vocal Bus`）:
+  - RX 掃除＋音節マイクロレベリング済みのクリーンなモノラル波形（`-18 dBFS` 較正基準）を、セクション境界ごとに分割した **編集可能なクリップゲインイベント**（`AudioEvent`）として配置。
+  - インサートに選択ラックの全実機プラグイン（`Persistent Q` → 均しコンプ×2 [`RCompressor Mono` / `C1 comp Mono` 自動選択] → オプトコンプ [`LA-2A` / `CLA-3A Mono`] → [任意カラー EQ] → ディエッサー → リミッター [`kHs Limiter` / `L1 limiter Mono`] → 手直し用 `Persistent Q` [1.8 kHz パンチバンド OFF 仕込み]）を直列展開。
   - 各直列コンプは実測 GR 分のユニティメイクアップを実プラグインへ書き込むため、Studio One 内でも後段の入力レベルが Python 較正時と一致。
   - ポストフェーダーセンドから全 6 本の FX チャンネルへ配線。
 - **`Vocal Bus`**（`AudioGroupChannel`、出力先: `メイン`）:
