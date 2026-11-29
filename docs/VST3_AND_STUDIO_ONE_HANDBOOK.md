@@ -70,6 +70,16 @@ Pedalboard の `plugin.raw_state`（JUCE 独自 Base64 `.A-Za-z0-9+` の `<VST3P
 | `h_delay` | `H-Delay Stereo` | `{56535448-4244-5368-2D64-656C61792073}` | `VST3/Delay` |
 | `doubler2` | `Doubler2 Stereo` | `{56535457-4432-5364-6F75-626C65723220}` | `VST3/Modulation` |
 | `mv2_mono` | `MV2 Mono` | `{5653544D-5632-4D6D-7632-206D6F6E6F00}` | `VST3/Dynamics`（テンプレート互換用・本線不使用） |
+| `waves_rcomp` | `RCompressor Stereo` | `{56535455-5243-5372-636F-6D7072657373}` | `VST3/Dynamics`（v9.4 ライブ展開対応） |
+| `waves_c1` | `C1 comp Stereo` | `{56535443-4D50-5363-3120-636F6D702073}` | `VST3/Dynamics`（v9.4 ライブ展開対応） |
+| `waves_cla76` | `CLA-76 Stereo` | `{56535437-3643-5363-6C61-2D3736207374}` | `VST3/Dynamics`（v9.4 ライブ展開対応） |
+| `waves_cla3a` | `CLA-3A Stereo` | `{5653544C-4133-5363-6C61-2D3361207374}` | `VST3/Dynamics`（v9.4 ライブ展開対応） |
+| `waves_l1` | `L1 limiter Stereo` | `{5653544C-3143-536C-3120-6C696D697465}` | `VST3/Dynamics`（v9.4 ライブ展開対応） |
+| `khs_limiter` | `kHs Limiter` | `{ED816BFB-0061-412A-001C-14D000E85B14}` | `VST3/Dynamics`（v9.4 ライブ展開対応） |
+| `rx10_deess` | `RX 10 De-ess` | `{56535472-5A45-3052-5820-50726F204465}` | `VST3/Restoration`（v9.4 ライブ展開対応） |
+| `rx10_mouth_declick` | `RX 10 Mouth De-click` | `{56535472-5A55-3052-5820-50726F204D6F}` | `VST3/Restoration` |
+| `rx10_voice_denoise` | `RX 10 Voice De-noise` | `{56535472-5A44-3052-5820-50726F20566F}` | `VST3/Restoration` |
+| `rx10_breath_control` | `RX 10 Breath Control` | `{56535472-5A4F-3052-5820-50726F204272}` | `VST3/Restoration` |
 
 ### 2.3 契約テストによる保護
 `tests/test_vst3_contracts.py`（7 契約テスト）＋ `tests/test_core.py`（18 単体テスト）の計 25 テストが、全商用 VST3 の有音応答・周波数特性・Unicode トークン解決・JUCE リーク 0 件を自動保証する。

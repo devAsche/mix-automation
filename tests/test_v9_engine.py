@@ -317,3 +317,153 @@ def test_midrange_bandpass_blocks_hf_sizzle():
     e_1k = spec[np.argmin(np.abs(freqs - 1000.0))]
     e_10k = spec[np.argmin(np.abs(freqs - 10000.0))]
     assert 20.0 * np.log10((e_10k + 1e-12) / (e_1k + 1e-12)) < -20.0
+
+
+def test_v9_plugin_rack_presets_auto_selection_and_overrides():
+    from mix_automation.config.plugin_registry import get_plugin_map
+    from mix_automation.io.song_builder import DEFAULT_S1_PLUGIN_SPECS
+    from mix_automation.v9.plugin_slots import (
+        ROLE_CHOICES,
+        V9_RACK_PRESETS,
+        parse_role_overrides,
+        registry_key_for,
+        resolve_v9_plugin_rack,
+        s1_spec_key_for,
+    )
+
+    pmap = get_plugin_map()
+    for role, choices in ROLE_CHOICES.items():
+        for key in choices:
+            if key in ("none", "dsp_delay"):
+                continue
+            assert key in pmap, f"{role}: {key} missing from plugin_registry"
+            s1_k = s1_spec_key_for(key)
+            assert s1_k in DEFAULT_S1_PLUGIN_SPECS, f"{role}: {s1_k} missing from S1 specs"
+            assert registry_key_for(s1_k) == key
+
+    for name in V9_RACK_PRESETS:
+        rack, resolved = resolve_v9_plugin_rack(name)
+        assert resolved == name
+        assert rack.sculpt_eq == "persistent_q"
+
+    rack_b, nm_b = resolve_v9_plugin_rack("auto", archetype="lush_ballad")
+    assert nm_b == "ballad_silky" and rack_b.main_reverb == "exponential_r2"
+    rack_r, nm_r = resolve_v9_plugin_rack("auto", archetype="dry_tight")
+    assert nm_r == "rock_punch" and rack_r.body_comp == "waves_cla3a"
+
+    ov = parse_role_overrides(["level_comp1=waves_c1", "main_reverb=exponential_r2"])
+    rack_ov, _ = resolve_v9_plugin_rack("ryo_default", overrides=ov)
+    assert rack_ov.level_comp1 == "waves_c1" and rack_ov.main_reverb == "exponential_r2"
+
+    rack_fast, _ = resolve_v9_plugin_rack("ryo_default", fast_comp=True)
+    assert not rack_fast.level_comp1.startswith("waves_")
+    assert rack_fast.delay == "khs_dual_delay"
+
+    with pytest.raises(ValueError, match="invalid v9 plugin"):
+        resolve_v9_plugin_rack("ryo_default", overrides={"body_comp": "nonexistent_plug"})
+    with pytest.raises(ValueError, match="unknown v9 plugin role"):
+        parse_role_overrides(["bad_role=waves_rcomp"])
+
+
+def test_v9_live_song_export_builds_full_vst3_inserts_fx_buses_and_split_clips(tmp_path):
+    import json
+
+    import soundfile as sf
+
+    from mix_automation.io.song_builder import DEFAULT_S1_PLUGIN_SPECS, create_vstpreset_bytes
+    from mix_automation.v8 import s1_preset as sp
+    from mix_automation.v9 import chain as v9_chain
+    from mix_automation.v9.plugin_slots import PresetCollector, V9PluginRack, s1_spec_key_for
+    from mix_automation.v9.s1_export import check_song_v9, export_v9_song
+
+    v9_dir = tmp_path / "demo_v9"
+    stems = v9_dir / "stems"
+    stems.mkdir(parents=True)
+    n = SR * 8
+    stereo = np.zeros((2, n), dtype=np.float32)
+    stereo[0, :SR] = 0.05
+    stereo[1, :SR] = 0.05
+    for fname in ("lead_pre_chain.wav", "lead_dry.wav", "lead_raw_backup.wav", "inst_unmasked.wav", "inst_work.wav"):
+        sf.write(str(stems / fname), stereo.T, SR, subtype="FLOAT")
+
+    collector = PresetCollector()
+
+    def _add(ch: str, role: str, reg_key: str, meta: dict | None = None) -> None:
+        s1_k = s1_spec_key_for(reg_key)
+        blob = create_vstpreset_bytes(DEFAULT_S1_PLUGIN_SPECS[s1_k].class_id, f"STATE_{role}".encode())
+        collector.capture_bytes(ch, role, reg_key, blob, meta=meta)
+
+    _add(v9_chain.CH_LEAD, "sculpt_eq", "persistent_q")
+    _add(v9_chain.CH_LEAD, "level_comp1", "waves_rcomp")
+    _add(v9_chain.CH_LEAD, "level_comp2", "waves_c1")
+    _add(v9_chain.CH_LEAD, "body_comp", "uad_la2a")
+    _add(v9_chain.CH_LEAD, "color_eq", "slick_eq")
+    _add(v9_chain.CH_LEAD, "deesser", "rx10_deess")
+    _add(v9_chain.CH_LEAD, "lead_limiter", "khs_limiter")
+    _add(v9_chain.CH_LEAD, "user_polish_eq", "persistent_q")
+
+    _add(v9_chain.CH_FX_PAR_COMP, "parallel_comp", "waves_cla76", {"live_send_db": -16.5})
+    _add(v9_chain.CH_FX_MID_SAT, "mid_sat_bandpass", "persistent_q")
+    _add(v9_chain.CH_FX_MID_SAT, "mid_saturator", "saturation_knob", {"live_send_db": -17.0})
+    _add(v9_chain.CH_FX_DOUBLER, "doubler", "vocal_doubler")
+    _add(v9_chain.CH_FX_DOUBLER, "doubler_post_eq", "persistent_q")
+    _add(v9_chain.CH_FX_ROOM, "room_reverb", "phoenix_verb")
+    _add(v9_chain.CH_FX_ROOM, "room_post_eq", "persistent_q")
+    _add(v9_chain.CH_FX_PLATE, "main_reverb", "rev_plate_140")
+    _add(v9_chain.CH_FX_PLATE, "plate_post_eq", "persistent_q")
+    _add(v9_chain.CH_FX_DELAY, "delay", "khs_dual_delay")
+    _add(v9_chain.CH_FX_DELAY, "delay_post_eq", "persistent_q")
+
+    _add(v9_chain.CH_MASTER, "master_saturator", "saturation_knob")
+    _add(v9_chain.CH_MASTER, "master_glue", "vca_compressor")
+    _add(v9_chain.CH_MASTER, "master_limiter", "wave_breaker")
+
+    collector.save_to_dir(v9_dir / "s1_presets")
+
+    rep = {
+        "song": "DemoSong",
+        "sr": SR,
+        "tempo_bpm": 120.0,
+        "plugin_rack": V9PluginRack(level_comp2="waves_c1", color_eq="slick_eq").to_dict(),
+        "balance": {"applied_gain_db": -3.2},
+        "space_plan": {
+            "doubler_send_db": -17.2,
+            "room_send_db": -15.0,
+            "plate_send_db": -18.5,
+            "delay_send_db": -22.5,
+        },
+        "sections": {
+            "table": [
+                {"label": "01_Verse", "type": "verse", "t0": 0.0, "t1": 4.0},
+                {"label": "02_Chorus", "type": "chorus", "t0": 4.0, "t1": 8.0},
+            ],
+            "balance": [
+                {"label": "01_Verse", "adjust_db": -0.6},
+                {"label": "02_Chorus", "adjust_db": +0.8},
+            ],
+        },
+        "stages": [{"stage": "mix_work_gain", "gain_db": 2.4}],
+    }
+    (v9_dir / "mix_report.json").write_text(json.dumps(rep), encoding="utf-8")
+
+    exp = export_v9_song(v9_dir, mode="live", load_presets_check=False)
+    assert exp["mode"] == "live"
+    assert exp["check_issues"] == []
+    assert exp["section_clip_events"] == 2
+    assert len(exp["lead_inserts"]) == 8
+    assert len(exp["fx_channels"]) == 6
+    assert len(exp["lead_sends"]) == 6
+    assert len(exp["master_inserts"]) == 3
+    assert check_song_v9(exp["song"], load_presets=False) == []
+
+    members = sp.read_song_members(exp["song"])
+    mixer = sp.parse_s1_xml(members["Devices/audiomixer.xml"])
+    ins = sp.channel_inserts(mixer)
+    assert len(ins[v9_chain.CH_LEAD]) == 8
+    assert len(ins[v9_chain.CH_FX_PAR_COMP]) == 1
+    assert len(ins[v9_chain.CH_FX_MID_SAT]) == 2
+    assert len(ins[v9_chain.CH_FX_DELAY]) == 2
+    assert len(ins[v9_chain.CH_MASTER]) == 3
+    assert any(ch.tag == "AudioGroupChannel" and ch.get("label") == "Vocal Bus" for ch in mixer.iter())
+    assert sum(1 for ch in mixer.iter("AudioEffectChannel")) == 6
+

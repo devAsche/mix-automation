@@ -99,6 +99,17 @@ DEFAULT_S1_PLUGIN_SPECS: dict[str, S1PluginClassSpec] = {
     "khs_dual_delay": S1PluginClassSpec("kHs Dual Delay", "{00ED3532-00A9-4557-0028-037A00175A0E}", "VST3/Spatial", True),
     "doubler2": S1PluginClassSpec("Doubler2 Stereo", "{56535457-4432-5364-6F75-626C65723220}", "VST3/Modulation", True),
     "vocal_doubler": S1PluginClassSpec("Vocal Doubler", "{56535449-5A56-4456-6F63-616C20446F75}", "VST3/Modulation", True),
+    # Verified from Studio One 5.5 Plugins-ja.settings (v9.4 live rack expansion)
+    "waves_rcomp": S1PluginClassSpec("RCompressor Stereo", "{56535455-5243-5372-636F-6D7072657373}", "VST3/Dynamics", True),
+    "waves_c1": S1PluginClassSpec("C1 comp Stereo", "{56535443-4D50-5363-3120-636F6D702073}", "VST3/Dynamics", True),
+    "waves_cla76": S1PluginClassSpec("CLA-76 Stereo", "{56535437-3643-5363-6C61-2D3736207374}", "VST3/Dynamics", True),
+    "waves_cla3a": S1PluginClassSpec("CLA-3A Stereo", "{5653544C-4133-5363-6C61-2D3361207374}", "VST3/Dynamics", True),
+    "waves_l1": S1PluginClassSpec("L1 limiter Stereo", "{5653544C-3143-536C-3120-6C696D697465}", "VST3/Dynamics", True),
+    "khs_limiter": S1PluginClassSpec("kHs Limiter", "{ED816BFB-0061-412A-001C-14D000E85B14}", "VST3/Dynamics", True),
+    "rx10_deess": S1PluginClassSpec("RX 10 De-ess", "{56535472-5A45-3052-5820-50726F204465}", "VST3/Restoration", True),
+    "rx10_mouth_declick": S1PluginClassSpec("RX 10 Mouth De-click", "{56535472-5A55-3052-5820-50726F204D6F}", "VST3/Restoration", True),
+    "rx10_voice_denoise": S1PluginClassSpec("RX 10 Voice De-noise", "{56535472-5A44-3052-5820-50726F20566F}", "VST3/Restoration", True),
+    "rx10_breath_control": S1PluginClassSpec("RX 10 Breath Control", "{56535472-5A4F-3052-5820-50726F204272}", "VST3/Restoration", True),
 }
 
 

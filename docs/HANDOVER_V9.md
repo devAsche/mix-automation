@@ -13,12 +13,16 @@ v8（R4〜R5b）まで続けていた「他人のプロカバーとの数値距�
   - RComp アタック `14 ms`・GR `2.4 dB`、CLA-76 並列 `5/11%`（GR `6.5 dB`）、2mix 並列グルー `GR 3.0 dB / Wet 36%` で下げても埋もれない密度と接着感を確保。
   - ダブラー（LPF 7.5 kHz）とルームを少し足し、空間ダッキングを `3.0-5.0 dB` へ緩めて幅と馴染みを改善。
   - `--v9-ablation` で `dry_stage0` / `blend_base` / `blend_tuck_-0.8dB` / `blend_front_+0.7dB` の 4 本（-14 LUFS）を書き出す構成へ変更。
+- **v9.4（2026-11-30、Antigravity Phase B）**: Studio One 5.5 完結化と役割別マルチプラグイン切替を実装。
+  - 16 役割すべてで複数の実機 VST3 を選択できる `V9PluginRack`（`src/mix_automation/v9/plugin_slots.py`）を追加。`waves_c1`, `waves_cla3a`, `waves_l1`, `waves_h_delay`, `waves_doubler2`, `khs_limiter` をレジストリ＆Studio One 5.5 実機 ClassID へ正式登録し、`--v9-rack ryo_default|auto|clean_c1|ballad_silky|rock_punch|fast_vca` と個別 `--v9-plugin role=plugin_key`、一覧表示 `mix-auto list-v9-plugins` を整備。
+  - レンダー中に較正済み VST3 インスタンスからネイティブ Steinberg `.vstpreset`（JUCE リーク 0 件）を直接回収する `PresetCollector` を導入し、`--v9-s1-mode live`（既定）で `Vocal Lead`（セクション分割クリップゲイン＋全直列インサート＋ポストフェーダーセンド）、`Vocal Bus`、`FX Parallel Comp` / `FX Mid Saturation` / `FX Doubler` / `FX Room` / `FX Plate` / `FX Delay`、`メイン` マスターまでのフル実プラグイン `.song` を書き出す構成へ昇華。
 
 ## 変更ファイルと検証コマンド
-- `src/mix_automation/v9/`（`__init__.py`, `config.py`, `dsp.py`, `chain.py`, `engine.py`, `s1_export.py`）
-- `src/mix_automation/cli.py`（`--engine v9` および `--v9-*` オプション追加）
+- `src/mix_automation/v9/`（`__init__.py`, `config.py`, `plugin_slots.py`, `dsp.py`, `chain.py`, `engine.py`, `s1_export.py`）
+- `src/mix_automation/config/plugin_registry.py`、`src/mix_automation/io/song_builder.py`
+- `src/mix_automation/cli.py`（`--engine v9`, `--v9-rack`, `--v9-plugin`, `--v9-s1-mode`, `list-v9-plugins`）
 - `scripts/s1/export_v9_song.py`
-- `tests/test_v9_engine.py`（14 テスト）、`tests/test_v8_foundation.py`（未知エンジン例を `"v9"` -> `"v99"` に更新）
-- `docs/V9_DESIGN.md`
+- `tests/test_v9_engine.py`、`tests/test_v8_foundation.py`
+- `docs/V9_DESIGN.md`、`docs/VST3_AND_STUDIO_ONE_HANDBOOK.md`
 
 検証: `.venv\Scripts\python.exe scripts\dev_check.py`（ruff 基準 129 件から増加 0、pytest 全通過）

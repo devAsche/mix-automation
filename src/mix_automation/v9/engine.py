@@ -1,4 +1,4 @@
-"""v9.2 engine entry point: cohesive blend, chorus-weighted unmask, & 3-level blend A/B pack."""
+"""v9.4 engine entry point: multi-plugin rack, live preset capture & full Studio One 5.5 export."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from mix_automation.config.plugin_registry import get_plugin_map
 from mix_automation.io.audio_loader import consolidate_vocal_stem_folder, load_audio
 from mix_automation.provenance import render_provenance
 from mix_automation.v8 import chain as v8_chain
@@ -30,6 +31,11 @@ from mix_automation.v9.config import (
     V9Profile,
     V9Stage,
     load_v9_profile,
+)
+from mix_automation.v9.plugin_slots import (
+    PresetCollector,
+    V9PluginRack,
+    resolve_v9_plugin_rack,
 )
 
 ENGINE_NAME = "v9"
@@ -53,6 +59,8 @@ def _render_stage_mix(
     stage: V9Stage,
     log: v8_chain.StageLog,
     *,
+    rack: V9PluginRack,
+    collector: PresetCollector | None = None,
     vocal_offset_delta_lu: float = 0.0,
     fixed_glue_compression_db: float | None = None,
 ) -> tuple[
@@ -86,6 +94,8 @@ def _render_stage_mix(
         profile,
         flags,
         log,
+        rack=rack,
+        collector=collector,
         fixed_glue_compression_db=fixed_glue_compression_db,
     )
     bal_after = v9_dsp.compute_competing_balance_db(vb_placed, inst_used, sr, mask)
@@ -99,20 +109,44 @@ def _render_stage_mix(
     )
 
 
+def _capture_user_polish_eq(
+    collector: PresetCollector,
+    polish_cfg: dict[str, Any] | None,
+) -> None:
+    """Capture the final user polish Persistent Q slot on Vocal Lead."""
+    from mix_automation.v9.s1_export import default_disabled_punch_eq
+
+    pmap = get_plugin_map()
+    plug, _ = v8_chain.load_stage_plugin(pmap["persistent_q"])
+    cfg = polish_cfg if (polish_cfg is not None and not ceq.is_flat(polish_cfg)) else default_disabled_punch_eq()
+    ceq.write_to_plugin(plug, cfg)
+    collector.capture_plugin(
+        v9_chain.CH_LEAD,
+        "user_polish_eq",
+        "persistent_q",
+        plug,
+        meta={"disabled_punch_preset": polish_cfg is None or ceq.is_flat(polish_cfg)},
+    )
+
+
 def run_v9_automix_for_song(
     song_folder: Path,
     output_root: Path,
     profile_json: Path | None = None,
     profile_overrides: dict[str, Any] | None = None,
+    plugin_rack: str = "ryo_default",
+    plugins_json: Path | None = None,
+    plugin_overrides: dict[str, str] | None = None,
     stage: str | V9Stage = V9Stage.STAGE3_FULL,
     ablation: bool = False,
     fast_comp: bool = False,
     export_s1: bool = False,
+    s1_mode: str = "live",
     voice: str = ceq.DEFAULT_VOICE,
     correction_eq_json: Path | None = None,
     **_options: object,
 ) -> dict[str, Any]:
-    """Run the deterministic v9.2 mixing engine on one song folder."""
+    """Run the deterministic v9.4 multi-plugin mixing engine on one song folder."""
     from mix_automation.pipeline import discover_song_assets
 
     t0 = time.time()
@@ -135,12 +169,29 @@ def run_v9_automix_for_song(
     out_dir = fresh_output_dir(Path(output_root) / f"{slug}_{ENGINE_NAME}")
     out_dir.mkdir(parents=True, exist_ok=True)
     log = v8_chain.StageLog()
+    collector = PresetCollector()
 
     with v8_chain.plugin_cache():
         tempo_bpm, n_beats = estimate_tempo_bpm(inst_raw, SR)
         inst_work = v8_chain.prepare_inst(inst_raw, SR, log)
         space_plan = v9_dsp.analyze_backing_space(inst_work, SR, tempo_bpm, profile=profile)
         log.add({"stage": "backing_space_analysis", "plugin": None, **space_plan.to_dict()})
+
+        rack, rack_preset_resolved = resolve_v9_plugin_rack(
+            plugin_rack,
+            archetype=space_plan.archetype,
+            json_path=plugins_json,
+            overrides=plugin_overrides,
+            fast_comp=fast_comp,
+        )
+        log.add(
+            {
+                "stage": "plugin_rack_selection",
+                "plugin": None,
+                "preset": rack_preset_resolved,
+                "rack": rack.to_dict(),
+            }
+        )
 
         lead_clean, _ = v9_chain.v9_lead_clean(lead_raw, SR, log)
         smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm)
@@ -157,12 +208,15 @@ def run_v9_automix_for_song(
             tempo_bpm,
             profile,
             log,
+            rack=rack,
+            collector=collector,
             fast_comp=fast_comp,
             voice=voice,
         )
 
         if not ceq.is_flat(polish_cfg):
             lead_base = v8_chain.correction_eq(lead_base, SR, polish_cfg, log)
+        _capture_user_polish_eq(collector, polish_cfg)
 
         # Chorus-weighted Mid-only adaptive unmasking (lighter in verses so vocal stays tucked)
         inst_unmasked, unmask_stats = v9_dsp.adaptive_mid_unmask(
@@ -184,7 +238,16 @@ def run_v9_automix_for_song(
 
         need_space = ablation or AblationFlags.from_stage(target_stage).enable_space
         sends_base = (
-            v9_chain.v9_build_sends(lead_base, SR, space_plan, profile, smap, log)
+            v9_chain.v9_build_sends(
+                lead_base,
+                SR,
+                space_plan,
+                profile,
+                smap,
+                log,
+                rack=rack,
+                collector=collector,
+            )
             if need_space
             else {}
         )
@@ -200,6 +263,8 @@ def run_v9_automix_for_song(
             profile,
             target_stage,
             log,
+            rack=rack,
+            collector=collector,
         )
 
         # Fast A/B listening pack (-14 LUFS): dry baseline + 3 vocal-blend depths
@@ -209,7 +274,7 @@ def run_v9_automix_for_song(
             ab_dir.mkdir(parents=True, exist_ok=True)
             glue_thr = (
                 float(mix_stats["glue_compression_db"])
-                if mix_stats.get("glue_enabled")
+                if mix_stats.get("glue_enabled") and rack.master_glue == "vca_compressor"
                 else None
             )
             variants: tuple[tuple[str, V9Stage, float], ...] = (
@@ -235,6 +300,8 @@ def run_v9_automix_for_song(
                         profile,
                         stg,
                         ab_log,
+                        rack=rack,
+                        collector=None,
                         vocal_offset_delta_lu=delta_lu,
                         fixed_glue_compression_db=reuse,
                     )
@@ -253,11 +320,16 @@ def run_v9_automix_for_song(
     vb_path = out_dir / f"{name}_VocalBus.wav"
     _write(master_path, master, SR, "PCM_24")
     _write(vb_path, vb_out, SR, "FLOAT")
+    _write(out_dir / "stems" / "lead_raw_backup.wav", lead_raw, SR, "FLOAT")
+    _write(out_dir / "stems" / "lead_pre_chain.wav", lead_front, SR, "FLOAT")
     _write(out_dir / "stems" / "lead_dry.wav", lead_placed, SR, "FLOAT")
     _write(out_dir / "stems" / "inst_unmasked.wav", inst_used, SR, "FLOAT")
     _write(out_dir / "stems" / "inst_work.wav", inst_work, SR, "FLOAT")
     for k, w in sends_placed.items():
         _write(out_dir / "stems" / f"wet_{k}.wav", w, SR, "FLOAT")
+
+    presets_dir = out_dir / "s1_presets"
+    presets_manifest = collector.save_to_dir(presets_dir)
 
     eq_path = out_dir / "v9_backing_guided_eq.json"
     ceq.save(eq_cfg, eq_path, overwrite=True)
@@ -265,7 +337,7 @@ def run_v9_automix_for_song(
     metrics = v8_dsp.mix_metrics(vb_final, inst_used, master, SR)
     report: dict[str, Any] = {
         **render_provenance(ENGINE_NAME, None),
-        "version": "v9.2",
+        "version": "v9.4",
         "stage": target_stage.value,
         "fast_comp": fast_comp,
         "song": song_folder.name,
@@ -279,6 +351,8 @@ def run_v9_automix_for_song(
         "sr": SR,
         "tempo_bpm": round(tempo_bpm, 2),
         "n_beats": n_beats,
+        "plugin_rack_preset": rack_preset_resolved,
+        "plugin_rack": rack.to_dict(),
         "profile": profile.to_dict(),
         "space_plan": space_plan.to_dict(),
         "micro_level": micro_stats,
@@ -289,6 +363,7 @@ def run_v9_automix_for_song(
             **smap.info,
         },
         "backing_guided_eq_json": str(eq_path),
+        "s1_presets_manifest": str(presets_manifest),
         "inst_unmask": unmask_stats,
         "balance": bal_stats,
         "mix_bus": mix_stats,
@@ -298,6 +373,7 @@ def run_v9_automix_for_song(
             "master_wav": str(master_path),
             "vocal_bus_wav": str(vb_path),
             "stems_dir": str(out_dir / "stems"),
+            "s1_presets_dir": str(presets_dir),
             "ablation_listen": ablation_files,
         },
         "elapsed_s": round(time.time() - t0, 1),
@@ -310,10 +386,12 @@ def run_v9_automix_for_song(
     if export_s1:
         from mix_automation.v9.s1_export import export_v9_song
 
-        s1_rep = export_v9_song(out_dir, correction_cfg=None)
+        s1_rep = export_v9_song(out_dir, correction_cfg=None, mode=s1_mode)
         report["studio_one_export"] = {
+            "mode": s1_rep["mode"],
             "song": s1_rep["song"],
             "check_issues": s1_rep["check_issues"],
+            "live_inserts_count": s1_rep.get("live_inserts_count", 0),
         }
         (out_dir / "mix_report.json").write_text(
             json.dumps(report, indent=2, ensure_ascii=False, default=_json_default),

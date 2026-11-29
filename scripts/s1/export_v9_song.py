@@ -31,12 +31,23 @@ def main(argv: list[str] | None = None) -> int:
         default=EXPORT_TAG,
         help="song name suffix: <slug>_<tag>.song (default %(default)s)",
     )
+    ap.add_argument(
+        "--mode",
+        choices=("live", "stems"),
+        default="live",
+        help="Studio One export mode: live (full VST3 chain + FX buses) or stems (default %(default)s)",
+    )
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
     cfg = ceq.load(a.correction_eq) if a.correction_eq else None
-    rep = export_v9_song(a.v9_dir, a.out, cfg, tag=a.tag)
+    rep = export_v9_song(a.v9_dir, a.out, cfg, tag=a.tag, mode=a.mode)
+    print(f"mode: {rep['mode']}")
     print(f"song: {rep['song']}")
     print(f"orig: {rep['song_orig']}")
+    if rep.get("lead_inserts"):
+        print("lead inserts: " + " -> ".join(rep["lead_inserts"]))
+    if rep.get("fx_channels"):
+        print("fx channels: " + ", ".join(f"{k} ({' -> '.join(v)})" for k, v in rep["fx_channels"].items()))
     ins = ", ".join(rep["master_inserts"])
     print(f"master inserts: {ins} (omitted: {len(rep['omitted'])})")
     print("check: " + ("OK" if not rep["check_issues"] else "; ".join(rep["check_issues"])))

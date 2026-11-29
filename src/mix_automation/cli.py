@@ -208,6 +208,34 @@ def mix_song(
             help="v9: optional JSON overriding guardrail-checked V9Profile values",
         ),
     ] = None,
+    v9_rack: Annotated[
+        str,
+        typer.Option(
+            "--v9-rack",
+            help="v9: plugin rack preset: ryo_default | auto | clean_c1 | ballad_silky | rock_punch | fast_vca",
+        ),
+    ] = "ryo_default",
+    v9_plugins_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--v9-plugins-json",
+            help="v9: optional JSON mapping role -> plugin_key (see `mix-auto list-v9-plugins`)",
+        ),
+    ] = None,
+    v9_plugin: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--v9-plugin",
+            help="v9: repeatable role=plugin_key override (e.g. --v9-plugin body_comp=waves_cla3a)",
+        ),
+    ] = None,
+    v9_s1_mode: Annotated[
+        str,
+        typer.Option(
+            "--v9-s1-mode",
+            help="v9: Studio One export mode: live (full VST3 inserts + FX sends, default) | stems",
+        ),
+    ] = "live",
 ) -> None:
     """Run full v6 ultra-precision automated vocal mixing (Stages ①-④) and generate true 1:1 Studio One 5 .song + Master WAV."""
     engine = engine.strip().lower()
@@ -216,16 +244,20 @@ def mix_song(
         raise typer.Exit(code=2)
 
     if engine == "v9":
-        from mix_automation.v9 import run_v9_automix_for_song
+        from mix_automation.v9 import parse_role_overrides, run_v9_automix_for_song
 
         v9_report = run_v9_automix_for_song(
             song_folder=song_folder,
             output_root=output_root,
             profile_json=v9_profile,
+            plugin_rack=v9_rack,
+            plugins_json=v9_plugins_json,
+            plugin_overrides=parse_role_overrides(v9_plugin),
             stage=v9_stage,
             ablation=v9_ablation,
             fast_comp=v9_fast_comp,
             export_s1=v9_export_s1,
+            s1_mode=v9_s1_mode,
             voice=voice,
             correction_eq_json=correction_eq,
         )
@@ -233,6 +265,7 @@ def mix_song(
         sp = v9_report["space_plan"]
         console.print(f"\n[bold green]v9 ({v9_report['stage']}) Auto-MIX Complete![/bold green]")
         console.print(f"  Output dir : [cyan]{v9_report['output_dir']}[/cyan]")
+        console.print(f"  Plugin rack: [yellow]{v9_report.get('plugin_rack_preset')}[/yellow]")
         console.print(
             f"  Metrics    : voc-inst {m['voc_minus_inst_lu']} LU | "
             f"side/mid {m['vocal_side_mid_db']} dB | "
@@ -247,7 +280,8 @@ def mix_song(
             s1 = v9_report["studio_one_export"]
             console.print(
                 f"  Studio One : [cyan]{s1['song']}[/cyan] "
-                f"(issues={len(s1['check_issues'])})"
+                f"(mode={s1.get('mode')}, live_inserts={s1.get('live_inserts_count')}, "
+                f"issues={len(s1['check_issues'])})"
             )
         return
 
@@ -505,6 +539,43 @@ def benchmark_ab(
         f"Passed: {summary['songs_passed']} / {summary['songs_evaluated']}[/bold]"
     )
     console.print(f"[cyan]Interactive Blind A/B Console -> {html_path}[/cyan]\n")
+
+
+@app.command("list-v9-plugins")
+def list_v9_plugins() -> None:
+    """List selectable v9 plugin roles, available VST3 choices, and built-in song racks."""
+    from mix_automation.v9.plugin_slots import ROLE_CHOICES, V9_RACK_PRESETS
+
+    pmap = get_plugin_map()
+    tbl = Table(title="v9 Multi-Plugin Role Slots")
+    tbl.add_column("Role", style="cyan", no_wrap=True)
+    tbl.add_column("Default", style="green")
+    tbl.add_column("Selectable Plugins")
+
+    default_rack = V9_RACK_PRESETS["ryo_default"].to_dict()
+    for role, choices in ROLE_CHOICES.items():
+        labels = []
+        for k in choices:
+            if k in ("none", "dsp_delay"):
+                labels.append(k)
+            elif k in pmap:
+                mark = "OK" if pmap[k].exists else "MISSING"
+                labels.append(f"{k} [{mark}]")
+            else:
+                labels.append(k)
+        tbl.add_row(role, default_rack[role], ", ".join(labels))
+    console.print(tbl)
+
+    rtbl = Table(title="v9 Built-in Song Rack Presets (--v9-rack)")
+    rtbl.add_column("Preset", style="yellow", no_wrap=True)
+    rtbl.add_column("Levelling / Parallel / Body / Color / De-ess / Reverb / Delay")
+    for name, rack in V9_RACK_PRESETS.items():
+        rtbl.add_row(
+            name,
+            f"{rack.level_comp1}+{rack.level_comp2} | {rack.parallel_comp} | {rack.body_comp} | "
+            f"{rack.color_eq} | {rack.deesser} | {rack.main_reverb} | {rack.delay}",
+        )
+    console.print(rtbl)
 
 
 if __name__ == "__main__":
