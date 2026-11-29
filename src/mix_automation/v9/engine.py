@@ -1,0 +1,324 @@
+"""v9.2 engine entry point: cohesive blend, chorus-weighted unmask, & 3-level blend A/B pack."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+
+from mix_automation.io.audio_loader import consolidate_vocal_stem_folder, load_audio
+from mix_automation.provenance import render_provenance
+from mix_automation.v8 import chain as v8_chain
+from mix_automation.v8 import correction_eq as ceq
+from mix_automation.v8 import dsp as v8_dsp
+from mix_automation.v8.engine import (
+    SR,
+    _json_default,
+    estimate_tempo_bpm,
+    fresh_output_dir,
+    song_slug,
+)
+from mix_automation.v8.sections import build_section_map
+from mix_automation.v9 import chain as v9_chain
+from mix_automation.v9 import dsp as v9_dsp
+from mix_automation.v9.config import (
+    AblationFlags,
+    V9Profile,
+    V9Stage,
+    load_v9_profile,
+)
+
+ENGINE_NAME = "v9"
+
+
+def _write(path: Path, x: np.ndarray, sr: int, subtype: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    a = np.asarray(x, dtype=np.float32)
+    sf.write(str(path), a.T if a.ndim == 2 else a, sr, subtype=subtype)
+
+
+def _render_stage_mix(
+    lead_base: np.ndarray,
+    mask: np.ndarray,
+    inst_work: np.ndarray,
+    inst_unmasked: np.ndarray,
+    sends_base: dict[str, np.ndarray],
+    sr: int,
+    plan: v9_dsp.SpacePlan,
+    profile: V9Profile,
+    stage: V9Stage,
+    log: v8_chain.StageLog,
+    *,
+    vocal_offset_delta_lu: float = 0.0,
+    fixed_glue_compression_db: float | None = None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[str, np.ndarray],
+    dict[str, Any],
+    dict[str, Any],
+]:
+    """Assemble and master one mix variant with master-integrated vocal balance."""
+    flags = AblationFlags.from_stage(stage)
+    n = inst_work.shape[1]
+    inst_used = inst_unmasked if flags.enable_unmask else inst_work
+    sends_used = sends_base if flags.enable_space else {}
+
+    vb0 = v8_chain.vocal_bus(lead_base, sends_used, n)
+    target_lu = float(plan.vocal_target_offset_lu) + float(vocal_offset_delta_lu)
+    gain_db, bal_info = v9_chain.solve_vocal_balance_gain_db(
+        vb0, inst_used, sr, target_lu=target_lu, active_frame_mask=mask
+    )
+    lin = 10.0 ** (gain_db / 20.0)
+    lead_placed = (lead_base * lin).astype(np.float32)
+    sends_placed = {k: (w * lin).astype(np.float32) for k, w in sends_used.items()}
+    vb_placed = (vb0 * lin).astype(np.float64)
+
+    mix_in = (inst_used.astype(np.float64) + vb_placed).astype(np.float32)
+    master, mix_stats = v9_chain.v9_master_bus(
+        mix_in,
+        sr,
+        profile,
+        flags,
+        log,
+        fixed_glue_compression_db=fixed_glue_compression_db,
+    )
+    bal_after = v9_dsp.compute_competing_balance_db(vb_placed, inst_used, sr, mask)
+    return (
+        master,
+        lead_placed,
+        inst_used,
+        sends_placed,
+        mix_stats,
+        {**bal_info, "post_place": bal_after},
+    )
+
+
+def run_v9_automix_for_song(
+    song_folder: Path,
+    output_root: Path,
+    profile_json: Path | None = None,
+    profile_overrides: dict[str, Any] | None = None,
+    stage: str | V9Stage = V9Stage.STAGE3_FULL,
+    ablation: bool = False,
+    fast_comp: bool = False,
+    export_s1: bool = False,
+    voice: str = ceq.DEFAULT_VOICE,
+    correction_eq_json: Path | None = None,
+    **_options: object,
+) -> dict[str, Any]:
+    """Run the deterministic v9.2 mixing engine on one song folder."""
+    from mix_automation.pipeline import discover_song_assets
+
+    t0 = time.time()
+    song_folder = Path(song_folder)
+    target_stage = V9Stage(stage) if isinstance(stage, str) else stage
+    profile = load_v9_profile(profile_json, profile_overrides)
+    polish_cfg = ceq.load(correction_eq_json) if correction_eq_json is not None else None
+
+    assets = discover_song_assets(song_folder)
+    stems = consolidate_vocal_stem_folder(list(assets["stems"]), target_sr=SR)
+    lead_raw = np.asarray(stems.lead_mono, dtype=np.float32)
+    inst_raw, _ = load_audio(Path(assets["inst"]), target_sr=SR, mono=False)
+    inst_raw = np.asarray(inst_raw, dtype=np.float32)
+    if inst_raw.ndim == 1:
+        inst_raw = np.stack([inst_raw, inst_raw])
+    n = inst_raw.shape[1]
+    lead_raw = v8_chain.fit_len(lead_raw, n)
+
+    slug = song_slug(song_folder.name)
+    out_dir = fresh_output_dir(Path(output_root) / f"{slug}_{ENGINE_NAME}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log = v8_chain.StageLog()
+
+    with v8_chain.plugin_cache():
+        tempo_bpm, n_beats = estimate_tempo_bpm(inst_raw, SR)
+        inst_work = v8_chain.prepare_inst(inst_raw, SR, log)
+        space_plan = v9_dsp.analyze_backing_space(inst_work, SR, tempo_bpm, profile=profile)
+        log.add({"stage": "backing_space_analysis", "plugin": None, **space_plan.to_dict()})
+
+        lead_clean, _ = v9_chain.v9_lead_clean(lead_raw, SR, log)
+        smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm)
+        lead_front, mask, micro_stats = v9_chain.v9_lead_micro_level(
+            lead_clean, smap, SR, profile, log
+        )
+
+        lead_base, eq_cfg, sec_rows, sec_bal_rows = v9_chain.v9_lead_sculpt_and_comp(
+            lead_front,
+            mask,
+            inst_work,
+            smap,
+            SR,
+            tempo_bpm,
+            profile,
+            log,
+            fast_comp=fast_comp,
+            voice=voice,
+        )
+
+        if not ceq.is_flat(polish_cfg):
+            lead_base = v8_chain.correction_eq(lead_base, SR, polish_cfg, log)
+
+        # Chorus-weighted Mid-only adaptive unmasking (lighter in verses so vocal stays tucked)
+        inst_unmasked, unmask_stats = v9_dsp.adaptive_mid_unmask(
+            inst_work,
+            lead_base,
+            SR,
+            max_db=profile.inst_unmask_max_db,
+            chorus_env=smap.chorus_env,
+            verse_scale=profile.inst_unmask_verse_scale,
+        )
+        log.add(
+            {
+                "stage": "inst_adaptive_mid_unmask",
+                "plugin": None,
+                "dsp": "v9.dsp.adaptive_mid_unmask",
+                **unmask_stats,
+            }
+        )
+
+        need_space = ablation or AblationFlags.from_stage(target_stage).enable_space
+        sends_base = (
+            v9_chain.v9_build_sends(lead_base, SR, space_plan, profile, smap, log)
+            if need_space
+            else {}
+        )
+
+        master, lead_placed, inst_used, sends_placed, mix_stats, bal_stats = _render_stage_mix(
+            lead_base,
+            mask,
+            inst_work,
+            inst_unmasked,
+            sends_base,
+            SR,
+            space_plan,
+            profile,
+            target_stage,
+            log,
+        )
+
+        # Fast A/B listening pack (-14 LUFS): dry baseline + 3 vocal-blend depths
+        ablation_files: dict[str, str] = {}
+        if ablation:
+            ab_dir = out_dir / "ablation_listen"
+            ab_dir.mkdir(parents=True, exist_ok=True)
+            glue_thr = (
+                float(mix_stats["glue_compression_db"])
+                if mix_stats.get("glue_enabled")
+                else None
+            )
+            variants: tuple[tuple[str, V9Stage, float], ...] = (
+                ("dry_stage0", V9Stage.STAGE0_CLEAN, 0.0),
+                ("blend_base", V9Stage.STAGE3_FULL, 0.0),
+                ("blend_tuck_-0.8dB", V9Stage.STAGE3_FULL, -0.8),
+                ("blend_front_+0.7dB", V9Stage.STAGE3_FULL, +0.7),
+            )
+            for tag_v, stg, delta_lu in variants:
+                if stg == target_stage and delta_lu == 0.0:
+                    m_var = master
+                else:
+                    ab_log = v8_chain.StageLog()
+                    reuse = glue_thr if AblationFlags.from_stage(stg).enable_2mix_glue else None
+                    m_var, *_ = _render_stage_mix(
+                        lead_base,
+                        mask,
+                        inst_work,
+                        inst_unmasked,
+                        sends_base,
+                        SR,
+                        space_plan,
+                        profile,
+                        stg,
+                        ab_log,
+                        vocal_offset_delta_lu=delta_lu,
+                        fixed_glue_compression_db=reuse,
+                    )
+                norm = v9_dsp.normalize_lufs_for_listening(m_var, SR, target_lufs=-14.0)
+                p_ab = ab_dir / f"{slug}_{tag_v}_-14LUFS.wav"
+                _write(p_ab, norm, SR, "PCM_24")
+                ablation_files[tag_v] = str(p_ab)
+
+    vb_final = v8_chain.vocal_bus(lead_placed, sends_placed, n)
+    mix_pre = inst_used.astype(np.float64) + vb_final
+    bus_gain_db = float(mix_stats["master_lufs"] - v8_dsp.integrated_lufs(mix_pre, SR))
+    vb_out = (vb_final * (10.0 ** (bus_gain_db / 20.0))).astype(np.float32)
+
+    name = f"{slug}_{ENGINE_NAME}"
+    master_path = out_dir / f"{name}_Master.wav"
+    vb_path = out_dir / f"{name}_VocalBus.wav"
+    _write(master_path, master, SR, "PCM_24")
+    _write(vb_path, vb_out, SR, "FLOAT")
+    _write(out_dir / "stems" / "lead_dry.wav", lead_placed, SR, "FLOAT")
+    _write(out_dir / "stems" / "inst_unmasked.wav", inst_used, SR, "FLOAT")
+    _write(out_dir / "stems" / "inst_work.wav", inst_work, SR, "FLOAT")
+    for k, w in sends_placed.items():
+        _write(out_dir / "stems" / f"wet_{k}.wav", w, SR, "FLOAT")
+
+    eq_path = out_dir / "v9_backing_guided_eq.json"
+    ceq.save(eq_cfg, eq_path, overwrite=True)
+
+    metrics = v8_dsp.mix_metrics(vb_final, inst_used, master, SR)
+    report: dict[str, Any] = {
+        **render_provenance(ENGINE_NAME, None),
+        "version": "v9.2",
+        "stage": target_stage.value,
+        "fast_comp": fast_comp,
+        "song": song_folder.name,
+        "song_folder": str(song_folder),
+        "inst_file": str(assets["inst"]),
+        "vocal_sources": {
+            "used": "lead_mono (consolidate_vocal_stem_folder)",
+            "stem_roles_summary": stems.stem_roles_summary,
+            "stems_superseded": [str(x) for x in assets.get("stems_superseded") or []],
+        },
+        "sr": SR,
+        "tempo_bpm": round(tempo_bpm, 2),
+        "n_beats": n_beats,
+        "profile": profile.to_dict(),
+        "space_plan": space_plan.to_dict(),
+        "micro_level": micro_stats,
+        "sections": {
+            "table": smap.table(),
+            "drive": sec_rows,
+            "balance": sec_bal_rows,
+            **smap.info,
+        },
+        "backing_guided_eq_json": str(eq_path),
+        "inst_unmask": unmask_stats,
+        "balance": bal_stats,
+        "mix_bus": mix_stats,
+        "metrics": metrics,
+        "stages": log.stages,
+        "outputs": {
+            "master_wav": str(master_path),
+            "vocal_bus_wav": str(vb_path),
+            "stems_dir": str(out_dir / "stems"),
+            "ablation_listen": ablation_files,
+        },
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    (out_dir / "mix_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False, default=_json_default),
+        encoding="utf-8",
+    )
+
+    if export_s1:
+        from mix_automation.v9.s1_export import export_v9_song
+
+        s1_rep = export_v9_song(out_dir, correction_cfg=None)
+        report["studio_one_export"] = {
+            "song": s1_rep["song"],
+            "check_issues": s1_rep["check_issues"],
+        }
+        (out_dir / "mix_report.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+
+    report["output_dir"] = str(out_dir)
+    return report

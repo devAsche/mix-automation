@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(r"C:\MIX_automation")
 STUDIO_ONE_EXE = Path(r"C:\Program Files\PreSonus\Studio One 5\Studio One.exe")
 DEFAULT_TEMPLATE_SONG = PROJECT_ROOT / "data" / "templates" / "test20261124" / "test20261124.song"
 DEFAULT_PROFILES_JSON = PROJECT_ROOT / "profiles" / "pro_target_profiles.json"
-ENGINES = ("v7", "v8")
+ENGINES = ("v7", "v8", "v9")
 
 
 @app.command()
@@ -143,7 +143,7 @@ def mix_song(
     engine: str = typer.Option(
         "v7",
         "--engine",
-        help="Mixing engine: v7 (current, default) | v8 (under construction, see docs/V8_PLAN.md)",
+        help="Mixing engine: v7 (default) | v8 (R3-R5b) | v9 (deterministic guardrail-bounded)",
     ),
     export_debug_stems: bool = typer.Option(
         False,
@@ -156,11 +156,11 @@ def mix_song(
     ] = None,
     voice: Annotated[
         str,
-        typer.Option("--voice", help="v8: singer whose correction EQ is used (profiles/correction_eq/<voice>.json)"),
+        typer.Option("--voice", help="v8/v9: singer identifier (profiles/correction_eq/<voice>.json)"),
     ] = "ryo",
     correction_eq: Annotated[
         Path | None,
-        typer.Option("--correction-eq", help="v8: correction EQ JSON file (overrides --voice); missing/flat = skipped"),
+        typer.Option("--correction-eq", help="v8/v9: correction EQ JSON file; missing/flat = skipped"),
     ] = None,
     r5b: Annotated[
         bool,
@@ -173,12 +173,83 @@ def mix_song(
                      help="v8: when no explicit / per-song index / <voice>.json correction EQ exists, stay flat "
                           "instead of deriving one from the lead (v8.auto_eq)"),
     ] = False,
+    v9_stage: Annotated[
+        str,
+        typer.Option(
+            "--v9-stage",
+            help="v9: stage0_clean | stage1_unmask | stage2_glue | stage3_full (default)",
+        ),
+    ] = "stage3_full",
+    v9_ablation: Annotated[
+        bool,
+        typer.Option(
+            "--v9-ablation",
+            help="v9: also write all 4 progressive stages (-14 LUFS) to ablation_listen/",
+        ),
+    ] = False,
+    v9_fast_comp: Annotated[
+        bool,
+        typer.Option(
+            "--v9-fast-comp",
+            help="v9: use Softube VCA instead of Waves RComp/CLA-76 for faster testing",
+        ),
+    ] = False,
+    v9_export_s1: Annotated[
+        bool,
+        typer.Option(
+            "--v9-export-s1",
+            help="v9: also export an editable Studio One 5.5 .song",
+        ),
+    ] = False,
+    v9_profile: Annotated[
+        Path | None,
+        typer.Option(
+            "--v9-profile",
+            help="v9: optional JSON overriding guardrail-checked V9Profile values",
+        ),
+    ] = None,
 ) -> None:
     """Run full v6 ultra-precision automated vocal mixing (Stages ①-④) and generate true 1:1 Studio One 5 .song + Master WAV."""
     engine = engine.strip().lower()
     if engine not in ENGINES:
         console.print(f"[red]Unknown --engine '{engine}'. Choose one of: {', '.join(ENGINES)}[/red]")
         raise typer.Exit(code=2)
+
+    if engine == "v9":
+        from mix_automation.v9 import run_v9_automix_for_song
+
+        v9_report = run_v9_automix_for_song(
+            song_folder=song_folder,
+            output_root=output_root,
+            profile_json=v9_profile,
+            stage=v9_stage,
+            ablation=v9_ablation,
+            fast_comp=v9_fast_comp,
+            export_s1=v9_export_s1,
+            voice=voice,
+            correction_eq_json=correction_eq,
+        )
+        m = v9_report["metrics"]
+        sp = v9_report["space_plan"]
+        console.print(f"\n[bold green]v9 ({v9_report['stage']}) Auto-MIX Complete![/bold green]")
+        console.print(f"  Output dir : [cyan]{v9_report['output_dir']}[/cyan]")
+        console.print(
+            f"  Metrics    : voc-inst {m['voc_minus_inst_lu']} LU | "
+            f"side/mid {m['vocal_side_mid_db']} dB | "
+            f"master {m['master_lufs']} LUFS | tempo {v9_report['tempo_bpm']} BPM"
+        )
+        console.print(
+            f"  Space plan : [magenta]{sp['archetype']}[/magenta] "
+            f"(density={sp['density_01']}, plate={sp['plate_send_db']} dB / "
+            f"{sp['plate_decay_s']} s, duck={sp['fx_duck_db']} dB)"
+        )
+        if v9_report.get("studio_one_export"):
+            s1 = v9_report["studio_one_export"]
+            console.print(
+                f"  Studio One : [cyan]{s1['song']}[/cyan] "
+                f"(issues={len(s1['check_issues'])})"
+            )
+        return
 
     if engine == "v8":
         from mix_automation.v8 import run_v8_automix_for_song

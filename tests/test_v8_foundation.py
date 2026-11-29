@@ -23,7 +23,7 @@ def test_engine_v8_fails_loudly_without_inputs(tmp_path):
 
 
 def test_unknown_engine_is_rejected(tmp_path):
-    result = runner.invoke(app, ["mix", str(tmp_path), "--engine", "v9"])
+    result = runner.invoke(app, ["mix", str(tmp_path), "--engine", "v99"])
     assert result.exit_code == 2
     assert "Unknown --engine" in result.output
 

@@ -1,0 +1,1035 @@
+"""v9.2 deterministic, guardrail-bounded vocal & backing DSP (pure numpy/scipy).
+
+v9.2 upgrades (from v9.1 Eva & Fall in Love real renders):
+  - Chorus-weighted Mid-only adaptive unmasking (`verse_scale=0.45`, ceiling `0.75 dB`):
+    gives chorus subtle intelligibility relief without carving holes that pop verses out.
+  - Wider, smoother backing-driven spatial plan (more early room + doubler side width +
+    gentler ducking 3-5 dB so the vocal stays inside the track instead of sitting mono on top).
+  - Lower vocal-minus-backing landing offset (`-0.35 LU` base) so vocal dominance pulls back
+    smoothly into the mix without sacrificing intelligibility.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from scipy import ndimage, signal
+
+from mix_automation.v8 import dsp as v8_dsp
+from mix_automation.v8.metrics._core import (
+    HOP,
+    N_FFT,
+    band_power,
+    p56_activity,
+    stft_power,
+)
+from mix_automation.v9.config import V9Profile
+
+if TYPE_CHECKING:
+    from mix_automation.v8.sections import SectionMap
+
+EPS = 1e-12
+
+
+def _safe_bandpass(x: np.ndarray, lo_hz: float, hi_hz: float, sr: int) -> np.ndarray:
+    nyq = 0.5 * sr
+    lo = max(20.0, min(lo_hz, nyq * 0.85))
+    hi = max(lo + 40.0, min(hi_hz, nyq * 0.92))
+    if len(x) < 32 or hi >= nyq * 0.98 or lo >= hi:
+        return np.zeros_like(x, dtype=np.float32)
+    sos = signal.butter(4, [lo, hi], btype="bandpass", fs=sr, output="sos")
+    padlen = min(len(x) - 1, 3 * (2 * sos.shape[0] + 1))
+    return signal.sosfiltfilt(sos, x.astype(np.float64), padlen=padlen).astype(np.float32)
+
+
+def compute_vowel_consonant_masks_safe(
+    vocal_mono: np.ndarray,
+    sr: int,
+    hop_samples: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Call `dsp.lyrics_aligner.compute_vowel_consonant_masks` if available, else equivalent."""
+    try:
+        from mix_automation.dsp.lyrics_aligner import compute_vowel_consonant_masks
+
+        return compute_vowel_consonant_masks(vocal_mono, sr=sr, hop_samples=hop_samples)
+    except ImportError:
+        pass
+
+    hop = hop_samples or max(128, round(sr * 0.01))
+    n = len(vocal_mono)
+    n_frames = max(1, int(np.ceil(n / hop)))
+    if n < 64 or float(np.max(np.abs(vocal_mono))) < 1e-6:
+        return np.zeros(n_frames, dtype=bool), np.zeros(n_frames, dtype=bool), hop
+
+    v_vowel = _safe_bandpass(vocal_mono, 180.0, 3600.0, sr)
+    v_fric = _safe_bandpass(vocal_mono, 4800.0, 11000.0, sr)
+    v_plos = _safe_bandpass(vocal_mono, 1800.0, 5500.0, sr)
+
+    pad_len = n_frames * hop - n
+    tot_f = np.pad(vocal_mono.astype(np.float32), (0, pad_len)).reshape(n_frames, hop)
+    vow_f = np.pad(v_vowel, (0, pad_len)).reshape(n_frames, hop)
+    frc_f = np.pad(v_fric, (0, pad_len)).reshape(n_frames, hop)
+    pls_f = np.pad(v_plos, (0, pad_len)).reshape(n_frames, hop)
+
+    tot_db = 20.0 * np.log10(np.sqrt(np.mean(tot_f**2, axis=1) + 1e-12))
+    vow_db = 20.0 * np.log10(np.sqrt(np.mean(vow_f**2, axis=1) + 1e-12))
+    frc_db = 20.0 * np.log10(np.sqrt(np.mean(frc_f**2, axis=1) + 1e-12))
+    pls_db = 20.0 * np.log10(np.sqrt(np.mean(pls_f**2, axis=1) + 1e-12))
+    zcr = np.mean(np.abs(np.diff(np.signbit(tot_f), axis=1)), axis=1)
+
+    tot_peak = float(np.percentile(tot_db, 96))
+    vow_peak = float(np.percentile(vow_db, 96))
+    active = tot_db >= (tot_peak - 34.0)
+
+    hf_dominates = (frc_db - vow_db) > -6.5
+    hf_burst = (
+        (frc_db >= float(np.percentile(frc_db, 92)) - 10.0)
+        & ((frc_db - vow_db) > -11.0)
+        & (zcr > 0.16)
+    )
+    fric_mask = active & (hf_dominates | hf_burst)
+
+    pls_flux = np.maximum(np.diff(pls_db, prepend=pls_db[0]), 0.0)
+    vow_local = ndimage.uniform_filter1d(vow_db, size=max(5, round(0.08 * sr / hop)))
+    pls_spike = (pls_flux >= 5.5) & (pls_db >= float(np.percentile(pls_db, 85)) - 14.0)
+    pls_burst = (pls_db - vow_local > -3.5) & (pls_flux >= 3.0) & (zcr > 0.11)
+    raw_plos = active & (pls_spike | pls_burst)
+    plos_dilate = max(2, round(0.025 * sr / hop))
+    plos_mask = ndimage.binary_dilation(raw_plos, structure=np.ones(plos_dilate, dtype=bool))
+
+    raw_vowel = active & (vow_db >= (vow_peak - 26.0)) & ((vow_db - frc_db) > 3.0)
+    open_len = max(2, round(0.025 * sr / hop))
+    raw_vowel = ndimage.binary_opening(raw_vowel, structure=np.ones(open_len, dtype=bool))
+    dil_len = max(3, round(0.06 * sr / hop))
+    near_vowel = ndimage.binary_dilation(raw_vowel, structure=np.ones(dil_len, dtype=bool))
+    breath_edge = active & near_vowel & (~raw_vowel) & (vow_db < (vow_peak - 14.0))
+
+    consonant_protect = (fric_mask | plos_mask | breath_edge) & active
+    vowel_core = raw_vowel & (~consonant_protect)
+    if np.any(vowel_core):
+        vowel_core = ndimage.binary_closing(
+            vowel_core, structure=np.ones(2, dtype=bool)
+        ) & (~consonant_protect)
+    return vowel_core.astype(bool), consonant_protect.astype(bool), hop
+
+
+# ---- 2. Section-local pre-compressor syllable / vowel-core micro-levelling
+
+
+def _asym_smooth_1d(x: np.ndarray, dt: float, rise_ms: float, fall_ms: float) -> np.ndarray:
+    """Causal one-pole smoother with separate rise/fall time constants."""
+    c_up = float(np.exp(-dt / max(rise_ms * 1e-3, 1e-6)))
+    c_dn = float(np.exp(-dt / max(fall_ms * 1e-3, 1e-6)))
+    out = np.empty_like(x, dtype=np.float64)
+    s = float(x[0]) if len(x) else 0.0
+    for i, v in enumerate(x.tolist()):
+        c = c_up if v > s else c_dn
+        s = c * s + (1.0 - c) * v
+        out[i] = s
+    return out
+
+
+def syllable_micro_level(
+    vocal_mono: np.ndarray,
+    sr: int,
+    strength: float = 0.55,
+    max_cut_db: float = 4.0,
+    max_boost_db: float = 3.5,
+    window_ms: float = 80.0,
+    rise_ms: float = 35.0,
+    fall_ms: float = 90.0,
+    section_spans: Sequence[tuple[float, float]] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Even out syllable-scale vowel dynamics BEFORE compression while protecting consonants."""
+    x = np.asarray(vocal_mono, dtype=np.float64)
+    n = len(x)
+    empty_stats: dict[str, Any] = {
+        "strength": float(strength),
+        "mode": "section_local" if section_spans else "global",
+        "vowel_frames": 0,
+        "ref_vowel_db": None,
+        "before_p90_p10_db": 0.0,
+        "after_p90_p10_db": 0.0,
+        "max_boost_db": 0.0,
+        "max_cut_db": 0.0,
+    }
+    if n < 256 or strength <= 0.0 or float(np.max(np.abs(x))) < 1e-6:
+        return x.astype(np.float32), empty_stats
+
+    hop = max(128, round(sr * 0.01))
+    vowel_mask, cons_mask, hop = compute_vowel_consonant_masks_safe(
+        x.astype(np.float32), sr=sr, hop_samples=hop
+    )
+    n_frames = len(vowel_mask)
+    dt = hop / float(sr)
+
+    v_band = _safe_bandpass(x.astype(np.float32), 180.0, 3600.0, sr).astype(np.float64)
+    pad_len = n_frames * hop - n
+    v_f = np.pad(v_band, (0, pad_len)).reshape(n_frames, hop)
+    e_f = np.mean(v_f**2, axis=1)
+
+    win_frames = max(3, round((window_ms * 1e-3) / dt))
+    e_smooth = ndimage.uniform_filter1d(e_f, size=win_frames, mode="nearest")
+    v_db = 10.0 * np.log10(np.maximum(e_smooth, EPS))
+
+    if int(np.count_nonzero(vowel_mask)) < 8:
+        empty_stats["vowel_frames"] = int(np.count_nonzero(vowel_mask))
+        return x.astype(np.float32), empty_stats
+
+    v_levels = v_db[vowel_mask]
+    global_ref = float(np.median(v_levels))
+    before_iqr = float(np.percentile(v_levels, 90) - np.percentile(v_levels, 10))
+
+    ref_curve = np.full(n_frames, global_ref, dtype=np.float64)
+    if section_spans:
+        frame_times = (np.arange(n_frames) + 0.5) * dt
+        for t0, t1 in section_spans:
+            in_sec = (frame_times >= float(t0)) & (frame_times < float(t1))
+            sec_v = in_sec & vowel_mask
+            if int(np.count_nonzero(sec_v)) >= 8:
+                ref_curve[in_sec] = float(np.median(v_db[sec_v]))
+        ref_curve = ndimage.uniform_filter1d(
+            ref_curve, size=max(3, round(0.4 / dt)), mode="nearest"
+        )
+
+    target_gain = np.zeros(n_frames, dtype=np.float64)
+    raw_corr = np.clip(-strength * (v_db - ref_curve), -max_cut_db, max_boost_db)
+    target_gain[vowel_mask] = raw_corr[vowel_mask]
+
+    bridge_len = max(1, round(0.06 / dt))
+    near_active = ndimage.binary_closing(vowel_mask, structure=np.ones(bridge_len, dtype=bool))
+    gap_fill = near_active & (~vowel_mask) & (~cons_mask)
+    if np.any(gap_fill):
+        v_idx = np.flatnonzero(vowel_mask)
+        g_idx = np.flatnonzero(gap_fill)
+        target_gain[g_idx] = np.interp(g_idx, v_idx, target_gain[v_idx])
+
+    target_gain[cons_mask] = np.minimum(target_gain[cons_mask], 0.0)
+    target_gain[~(vowel_mask | gap_fill | cons_mask)] = 0.0
+
+    smooth_gain = -_asym_smooth_1d(-target_gain, dt=dt, rise_ms=rise_ms, fall_ms=fall_ms)
+    smooth_gain[cons_mask] = np.minimum(smooth_gain[cons_mask], 0.0)
+    smooth_gain = ndimage.uniform_filter1d(
+        smooth_gain, size=max(1, round(0.015 / dt)), mode="nearest"
+    )
+    smooth_gain = np.clip(smooth_gain, -max_cut_db, max_boost_db)
+
+    t_frames = (np.arange(n_frames) + 0.5) * hop
+    gain_sample = np.interp(np.arange(n), t_frames, smooth_gain)
+    out = x * (10.0 ** (gain_sample / 20.0))
+
+    out_band = _safe_bandpass(out.astype(np.float32), 180.0, 3600.0, sr).astype(np.float64)
+    out_f = np.pad(out_band, (0, pad_len)).reshape(n_frames, hop)
+    out_e = ndimage.uniform_filter1d(np.mean(out_f**2, axis=1), size=win_frames, mode="nearest")
+    out_db = 10.0 * np.log10(np.maximum(out_e, EPS))
+    after_iqr = float(
+        np.percentile(out_db[vowel_mask], 90) - np.percentile(out_db[vowel_mask], 10)
+    )
+
+    stats = {
+        "strength": round(float(strength), 3),
+        "mode": "section_local" if section_spans else "global",
+        "vowel_frames": int(np.count_nonzero(vowel_mask)),
+        "consonant_frames": int(np.count_nonzero(cons_mask)),
+        "ref_vowel_db": round(global_ref, 2),
+        "before_p90_p10_db": round(before_iqr, 2),
+        "after_p90_p10_db": round(after_iqr, 2),
+        "max_boost_db": round(float(np.max(smooth_gain)), 2),
+        "max_cut_db": round(float(-np.min(smooth_gain)), 2),
+    }
+    return out.astype(np.float32), stats
+
+
+# ---- 3. Clean section compressor-drive & backing-coupled section balance
+
+
+def section_drive_envelope(
+    lead_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    smap: SectionMap,
+    sr: int,
+    tempo_bpm: float,
+    drive_scale: float = 0.65,
+    drive_max_db: float = 2.5,
+    restore_max_db: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Compute (pre_comp_drive_db, post_comp_restore_db, section_table)."""
+    from mix_automation.v8.sections import RAMP_BEATS, ramped_steps
+
+    n = len(lead_mono)
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    inst_mono = inst.mean(axis=0) if inst.ndim == 2 else inst
+    if len(inst_mono) >= n:
+        inst_mono = inst_mono[:n]
+    else:
+        inst_mono = np.pad(inst_mono, (0, n - len(inst_mono)))
+    inst_comp = _safe_bandpass(inst_mono.astype(np.float32), 300.0, 4000.0, sr).astype(np.float64)
+
+    sec_inst_db: list[float | None] = []
+    weights: list[float] = []
+    for s in smap.sections:
+        s0 = max(0, round(s["t0"] * sr))
+        s1 = min(n, round(s["t1"] * sr))
+        if s["type"] is None or s["active_s"] < 2.0 or s1 - s0 < 64:
+            sec_inst_db.append(None)
+            weights.append(0.0)
+            continue
+        rms_db = float(10.0 * np.log10(np.mean(inst_comp[s0:s1] ** 2) + EPS))
+        sec_inst_db.append(rms_db)
+        weights.append(float(s["active_s"]))
+
+    valid = [
+        (lv, w) for lv, w in zip(sec_inst_db, weights, strict=True) if lv is not None and w > 0
+    ]
+    if not valid:
+        zeros = np.zeros(n, dtype=np.float32)
+        return zeros, zeros, []
+
+    w_sum = sum(w for _, w in valid)
+    inst_ref = sum(lv * w for lv, w in valid) / w_sum
+
+    pre_vals: list[float] = []
+    post_vals: list[float] = []
+    rows: list[dict[str, Any]] = []
+    for s, lv in zip(smap.sections, sec_inst_db, strict=True):
+        if lv is None:
+            drive = 0.0
+            post = 0.0
+        else:
+            delta_inst = lv - inst_ref
+            drive = float(np.clip(drive_scale * delta_inst, -1.5, drive_max_db))
+            post = float(np.clip(-0.35 * drive, -restore_max_db, restore_max_db))
+        pre_vals.append(drive)
+        post_vals.append(post)
+        rows.append(
+            {
+                "label": s["label"],
+                "type": s["type"],
+                "t0": s["t0"],
+                "t1": s["t1"],
+                "inst_comp_db": None if lv is None else round(lv, 2),
+                "drive_db": round(drive, 2),
+                "pre_trim_db": round(drive, 2),
+                "post_restore_db": round(post, 2),
+            }
+        )
+
+    bounds = [float(s["t1"]) for s in smap.sections[:-1]]
+    ramp_s = RAMP_BEATS * 60.0 / max(tempo_bpm, 40.0)
+    pre_env = ramped_steps(pre_vals, bounds, n, sr, ramp_s).astype(np.float32)
+    post_env = ramped_steps(post_vals, bounds, n, sr, ramp_s).astype(np.float32)
+    return pre_env, post_env, rows
+
+
+def balance_sections_to_backing(
+    lead_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    smap: SectionMap,
+    sr: int,
+    tempo_bpm: float,
+    follow: float = 0.85,
+    chorus_lift_lu: float = 0.5,
+    quiet_tuck_lu: float = -0.6,
+    max_adjust_db: float = 2.8,
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Smoothly align post-compressor section vocal-to-backing distance within +-max_adjust_db."""
+    from mix_automation.v8.sections import RAMP_BEATS, ramped_steps
+
+    x = np.asarray(lead_mono, dtype=np.float64)
+    n = len(x)
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    if inst.ndim == 1:
+        inst = np.stack([inst, inst])
+    if inst.shape[1] >= n:
+        inst = inst[:, :n]
+    else:
+        inst = np.pad(inst, ((0, 0), (0, n - inst.shape[1])))
+
+    if follow <= 0.0 or max_adjust_db <= 0.0 or not smap.sections:
+        return x.astype(np.float32), []
+
+    kl = v8_dsp.k_weight(np.stack([x, x]), sr)
+    ki = v8_dsp.k_weight(inst, sr)
+    fmask = v8_dsp.active_mask(x, sr)
+    sm = np.zeros(n, dtype=bool)
+    for idx in np.flatnonzero(fmask):
+        sm[idx * HOP : min(n, idx * HOP + N_FFT)] = True
+
+    sec_vi: list[float | None] = []
+    weights: list[float] = []
+    for s in smap.sections:
+        s0 = max(0, round(s["t0"] * sr))
+        s1 = min(n, round(s["t1"] * sr))
+        m = sm[s0:s1]
+        if s["type"] is None or int(np.count_nonzero(m)) < round(0.8 * sr):
+            sec_vi.append(None)
+            weights.append(0.0)
+            continue
+        el = float(np.sum(np.mean(kl[:, s0:s1][:, m] ** 2, axis=1)))
+        ei = float(np.sum(np.mean(ki[:, s0:s1][:, m] ** 2, axis=1)))
+        sec_vi.append(v8_dsp.lufs_ungated(el) - v8_dsp.lufs_ungated(ei))
+        weights.append(float(np.count_nonzero(m)) / sr)
+
+    valid = [(v, w) for v, w in zip(sec_vi, weights, strict=True) if v is not None and w > 0]
+    if not valid:
+        return x.astype(np.float32), []
+
+    w_sum = sum(w for _, w in valid)
+    base_vi = sum(v * w for v, w in valid) / w_sum
+
+    role_bias = {"verse": 0.0, "chorus": float(chorus_lift_lu), "quiet": float(quiet_tuck_lu)}
+    bias_mean = sum(
+        role_bias.get(s["type"], 0.0) * w
+        for s, w in zip(smap.sections, weights, strict=True)
+        if w > 0
+    ) / max(w_sum, 1e-6)
+
+    gains: list[float] = []
+    rows: list[dict[str, Any]] = []
+    for s, vi in zip(smap.sections, sec_vi, strict=True):
+        if vi is None:
+            g = 0.0
+            target_vi = None
+        else:
+            target_vi = base_vi + (role_bias.get(s["type"], 0.0) - bias_mean)
+            g = float(np.clip(follow * (target_vi - vi), -max_adjust_db, max_adjust_db))
+        gains.append(g)
+        rows.append(
+            {
+                "label": s["label"],
+                "type": s["type"],
+                "before_vi_lu": None if vi is None else round(vi, 2),
+                "target_vi_lu": None if target_vi is None else round(target_vi, 2),
+                "adjust_db": round(g, 2),
+            }
+        )
+
+    bounds = [float(s["t1"]) for s in smap.sections[:-1]]
+    ramp_s = RAMP_BEATS * 60.0 / max(tempo_bpm, 40.0)
+    env_db = ramped_steps(gains, bounds, n, sr, ramp_s)
+    out = x * (10.0 ** (env_db / 20.0))
+    return out.astype(np.float32), rows
+
+
+# ---- 4. Backing-guided deterministic EQ (Persistent Q v8_correction_eq/1 format)
+
+
+def estimate_vocal_f0_hz(vocal_mono: np.ndarray, sr: int) -> float:
+    """Lightweight autocorrelation median F0 over voiced frames (85-550 Hz); fallback 200 Hz."""
+    x = np.asarray(vocal_mono, dtype=np.float64)
+    if len(x) < 2048 or float(np.max(np.abs(x))) < 1e-5:
+        return 200.0
+    bp = _safe_bandpass(x.astype(np.float32), 80.0, 900.0, sr).astype(np.float64)
+    win = 2048
+    hop = 1024
+    lag_min = max(1, int(sr / 550.0))
+    lag_max = min(win // 2 - 1, int(sr / 85.0))
+    if lag_max <= lag_min:
+        return 200.0
+
+    n_fr = 1 + (len(bp) - win) // hop
+    if n_fr <= 0:
+        return 200.0
+    energies = np.array([np.mean(bp[i * hop : i * hop + win] ** 2) for i in range(n_fr)])
+    thr = float(np.percentile(energies, 85)) * 0.15
+    f0s: list[float] = []
+    step = max(1, n_fr // 120)
+    for i in range(0, n_fr, step):
+        if energies[i] < thr or energies[i] < 1e-10:
+            continue
+        seg = bp[i * hop : i * hop + win]
+        seg = seg - np.mean(seg)
+        ac = signal.correlate(seg, seg, mode="full")[win - 1 :]
+        r0 = float(ac[0])
+        if r0 <= 1e-12:
+            continue
+        roi = ac[lag_min:lag_max] / r0
+        k = int(np.argmax(roi))
+        if roi[k] >= 0.45:
+            f0s.append(sr / float(lag_min + k))
+    return float(np.median(f0s)) if len(f0s) >= 3 else 200.0
+
+
+def _ltas_power_sr(
+    x: np.ndarray, sr: int, n_fft: int = 8192, hop: int = 2048
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (frame_powers [T, F], freqs [F]) at arbitrary sample rate."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    a = np.asarray(x, dtype=np.float32)
+    if a.ndim == 2:
+        a = a.mean(axis=0)
+    if len(a) < n_fft:
+        a = np.pad(a, (0, n_fft - len(a)))
+    fr = sliding_window_view(a, n_fft)[::hop]
+    win = np.hanning(n_fft).astype(np.float32)
+    out = np.empty((fr.shape[0], n_fft // 2 + 1), dtype=np.float32)
+    for i in range(0, fr.shape[0], 256):
+        out[i : i + 256] = np.abs(np.fft.rfft(fr[i : i + 256] * win, axis=1)) ** 2
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    return out, freqs
+
+
+def _smooth_ltas_db(
+    power: np.ndarray, freqs: np.ndarray, grid: np.ndarray, width_oct: float
+) -> np.ndarray:
+    cs = np.concatenate([[0.0], np.cumsum(power, dtype=np.float64)])
+    lo = np.searchsorted(freqs, grid * 2.0 ** (-width_oct / 2.0))
+    hi = np.maximum(np.searchsorted(freqs, grid * 2.0 ** (width_oct / 2.0)), lo + 1)
+    hi = np.minimum(hi, len(power))
+    lo = np.minimum(lo, hi - 1)
+    return 10.0 * np.log10((cs[hi] - cs[lo]) / np.maximum(hi - lo, 1) + 1e-20)
+
+
+def backing_guided_eq_profile(
+    lead_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    profile: V9Profile | None = None,
+    voice: str = "ryo",
+) -> dict[str, Any]:
+    """Build a deterministic Persistent Q config (v8_correction_eq/1) following Ryo's EQ craft."""
+    from mix_automation.v8 import correction_eq as ceq
+
+    prof = profile or V9Profile()
+    pv, freqs = _ltas_power_sr(lead_mono, sr)
+    lev = 10.0 * np.log10(pv.sum(axis=1) + 1e-20)
+    voiced = lev >= (float(np.percentile(lev, 95)) - 30.0)
+    if not np.any(voiced):
+        voiced = np.ones(len(lev), dtype=bool)
+    v_ltas = pv[voiced].mean(axis=0)
+
+    pi, _ = _ltas_power_sr(inst_stereo, sr)
+    i_ltas = pi.mean(axis=0)
+
+    f0_hz = estimate_vocal_f0_hz(lead_mono, sr)
+    hpf_hz = float(np.clip(0.55 * f0_hz, prof.hpf_min_hz, prof.hpf_max_hz))
+
+    grid96 = 80.0 * 2.0 ** (np.arange(int(np.log2(16000.0 / 80.0) * 96) + 1) / 96.0)
+    grid24 = 80.0 * 2.0 ** (np.arange(int(np.log2(16000.0 / 80.0) * 24) + 1) / 24.0)
+
+    v24 = _smooth_ltas_db(v_ltas, freqs, grid24, 1.0 / 3.0)
+    i24 = _smooth_ltas_db(i_ltas, freqs, grid24, 1.0 / 3.0)
+    norm_m = (grid24 >= 200.0) & (grid24 <= 10000.0)
+    v24_n = v24 - float(np.mean(v24[norm_m]))
+    i24_n = i24 - float(np.mean(i24[norm_m]))
+    excess_over_inst = v24_n - i24_n
+
+    bands: list[dict[str, Any]] = [
+        {
+            "band": 1,
+            "enabled": True,
+            "type": "Highpass",
+            "frequency_hz": round(hpf_hz, 1),
+            "gain_db": 0.0,
+            "q": 0.7,
+            "slope_db_oct": 18.0,
+            "placement": "Stereo",
+            "extra": {},
+        }
+    ]
+    next_band = 2
+    diag_peaks: list[dict[str, Any]] = []
+
+    def _add_band(
+        freq: float,
+        gain: float,
+        q: float,
+        extra: dict[str, Any] | None = None,
+        tag: str = "",
+    ) -> None:
+        nonlocal next_band
+        bands.append(
+            {
+                "band": next_band,
+                "enabled": True,
+                "type": "Peaking",
+                "frequency_hz": round(float(freq), 1),
+                "gain_db": round(float(gain), 2),
+                "q": round(float(q), 2),
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": dict(extra or {}),
+            }
+        )
+        diag_peaks.append(
+            {
+                "band": next_band,
+                "tag": tag,
+                "hz": round(float(freq), 1),
+                "gain_db": round(float(gain), 2),
+            }
+        )
+        next_band += 1
+
+    def _pick_peaks(
+        lo: float, hi: float, n_max: int, fine_oct: float, env_oct: float, thr_db: float
+    ) -> list[tuple[float, float]]:
+        prom = _smooth_ltas_db(v_ltas, freqs, grid96, fine_oct) - _smooth_ltas_db(
+            v_ltas, freqs, grid96, env_oct
+        )
+        pk, _ = signal.find_peaks(prom)
+        cands = sorted(
+            (int(k) for k in pk if lo <= grid96[k] <= hi and prom[k] >= thr_db),
+            key=lambda k: -prom[k],
+        )
+        chosen: list[int] = []
+        for k in cands:
+            if len(chosen) >= n_max:
+                break
+            if all(abs(np.log2(grid96[k] / grid96[c])) >= (1.0 / 4.0) for c in chosen):
+                chosen.append(k)
+        return [(float(grid96[k]), float(prom[k])) for k in chosen]
+
+    lm_peaks = _pick_peaks(250.0, 700.0, 2, 1.0 / 12.0, 1.0, 0.9)
+    lm_used_hz: list[float] = []
+    for idx_lm, (hz, prom_db) in enumerate(lm_peaks):
+        idx24 = int(np.argmin(np.abs(grid24 - hz)))
+        backing_push = max(0.0, float(excess_over_inst[idx24])) * 0.22
+        raw_cut = 1.6 + 0.50 * (prom_db - 0.9) + backing_push
+        cap = prof.eq_lowmid_max_cut_db if idx_lm == 0 else min(2.0, prof.eq_lowmid_max_cut_db)
+        cut = -float(np.clip(raw_cut, 1.2, cap))
+        q_val = 2.6 if hz < 450.0 else 2.3
+        _add_band(hz, cut, q_val, tag="lowmid_resonance")
+        lm_used_hz.append(hz)
+
+    if not lm_used_hz and prof.eq_lowmid_max_cut_db > 0.5:
+        lm_mask = (grid24 >= 300.0) & (grid24 <= 600.0)
+        sub_ex = excess_over_inst[lm_mask]
+        sub_f = grid24[lm_mask]
+        k_max = int(np.argmax(sub_ex))
+        if sub_ex[k_max] > 2.5:
+            cut = -float(np.clip(0.38 * sub_ex[k_max], 1.2, min(2.2, prof.eq_lowmid_max_cut_db)))
+            _add_band(float(sub_f[k_max]), cut, 1.7, tag="lowmid_backing_shape")
+
+    for hz, _prom_db in _pick_peaks(2000.0, 5000.0, 2, 1.0 / 12.0, 1.0, 1.0):
+        _add_band(hz, -prof.eq_notch_cut_db, 3.5, tag="uppermid_harsh")
+
+    for hz, _prom_db in _pick_peaks(8000.0, 14000.0, 2, 1.0 / 48.0, 1.0 / 3.0, 0.5):
+        _add_band(hz, -prof.eq_notch_cut_db, 3.3, tag="hf_narrow_ring")
+
+    if prof.eq_dyn_lowmid_range_db > 0.2:
+        cand_hz = (200.0, 320.0, 480.0, 680.0)
+        best_dyn: tuple[float, float] | None = None
+        for fc in cand_hz:
+            sel = (freqs >= fc / 1.25) & (freqs <= fc * 1.25)
+            if not np.any(sel):
+                continue
+            b_db = 10.0 * np.log10(pv[voiced][:, sel].sum(axis=1) + 1e-20)
+            swing = float(np.percentile(b_db, 90) - np.percentile(b_db, 50))
+            if best_dyn is None or swing > best_dyn[0]:
+                best_dyn = (swing, fc)
+        if best_dyn is not None:
+            _swing, dyn_hz = best_dyn
+            _add_band(
+                dyn_hz,
+                0.0,
+                2.4,
+                extra={
+                    "dynamic": True,
+                    "threshold": -24.0,
+                    "dynamic_range": round(prof.eq_dyn_lowmid_range_db, 2),
+                    "ratio": 2.5,
+                    "attack": 5.0,
+                    "release": 80.0,
+                },
+                tag="dynamic_lowmid",
+            )
+
+    hi_mask = (grid24 >= 6000.0) & (grid24 < 16000.0)
+    high_gap_db = float(np.mean(i24_n[hi_mask] - v24_n[hi_mask]))
+    high_tame_db = 0.0
+    if high_gap_db < 4.5 and prof.eq_high_tame_max_cut_db > 0.0:
+        high_tame_db = -float(
+            np.clip((4.5 - high_gap_db) * 0.45, 0.0, prof.eq_high_tame_max_cut_db)
+        )
+        if high_tame_db <= -0.35:
+            _add_band(8300.0, high_tame_db, 0.65, tag="dark_backing_high_tame")
+
+    if prof.eq_punch_db > 0.05:
+        _add_band(prof.eq_punch_hz, prof.eq_punch_db, prof.eq_punch_q, tag="optional_mid_punch")
+
+    cfg = {
+        "format": ceq.FORMAT,
+        "voice": voice,
+        "plugin": ceq.PLUGIN,
+        "source": {
+            "auto": "v9.dsp.backing_guided_eq_profile",
+            "f0_median_hz": round(f0_hz, 1),
+            "hpf_hz": round(hpf_hz, 1),
+            "backing_minus_vocal_high_gap_db": round(high_gap_db, 2),
+            "high_tame_db": round(high_tame_db, 2),
+            "eq_punch_db": round(prof.eq_punch_db, 2),
+            "peaks": diag_peaks,
+        },
+        "global": {},
+        "bands": bands,
+    }
+    return ceq.validate(cfg)
+
+
+def apply_punch_peaking_eq(
+    audio: np.ndarray,
+    sr: int,
+    gain_db: float = 1.2,
+    freq_hz: float = 1800.0,
+    q: float = 1.0,
+) -> np.ndarray:
+    """Reversible RBJ peaking filter for safe A/B comparison of subtle vocal midrange punch."""
+    if abs(gain_db) < 1e-3:
+        return np.asarray(audio, dtype=np.float32)
+    a = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * min(freq_hz, 0.45 * sr) / sr
+    cw = np.cos(w0)
+    alpha = np.sin(w0) / (2.0 * q)
+    b = np.array([1.0 + alpha * a, -2.0 * cw, 1.0 - alpha * a])
+    den = np.array([1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a])
+    sos = (np.concatenate([b, den]) / den[0])[None, :]
+    return signal.sosfilt(sos, np.asarray(audio, dtype=np.float64), axis=-1).astype(np.float32)
+
+
+# ---- 5. Mid-only, chorus-weighted adaptive backing unmasking
+
+UNMASK_BANDS_HZ: tuple[tuple[float, float], ...] = ((350.0, 900.0), (1000.0, 3500.0))
+UNMASK_WEIGHTS: tuple[float, float] = (0.40, 1.0)
+UNMASK_HARD_CAP_DB = 1.5
+_UNMASK_NFFT = 2048
+_UNMASK_HOP = 512
+
+
+def _unmask_band_weights(freqs: np.ndarray) -> np.ndarray:
+    """Smooth log-frequency raised-cosine masks for UNMASK_BANDS_HZ."""
+    lf = np.log2(np.maximum(freqs, 1.0))
+    taper = 0.25
+    w = np.zeros((len(UNMASK_BANDS_HZ), len(freqs)), dtype=np.float64)
+    for i, (lo_hz, hi_hz) in enumerate(UNMASK_BANDS_HZ):
+        l0, l1 = np.log2(lo_hz), np.log2(hi_hz)
+        up = 0.5 - 0.5 * np.cos(np.pi * np.clip((lf - (l0 - taper)) / taper, 0.0, 1.0))
+        dn = 0.5 + 0.5 * np.cos(np.pi * np.clip((lf - l1) / taper, 0.0, 1.0))
+        w[i] = up * dn
+    return w
+
+
+def adaptive_mid_unmask(
+    inst_stereo: np.ndarray,
+    vocal_mono: np.ndarray,
+    sr: int,
+    max_db: float = 0.75,
+    attack_ms: float = 12.0,
+    release_ms: float = 110.0,
+    chorus_env: np.ndarray | None = None,
+    verse_scale: float = 0.45,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Carve a subtle vocal pocket strictly in the backing Mid channel (Side 100% untouched).
+
+    When `chorus_env` is supplied, verses scale unmasking down to `verse_scale` (default 0.45)
+    so sparse verses keep their centre intact and never push the vocal forward, while dense
+    choruses get the full subtle pocket (`max_db`).
+    """
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    if inst.ndim == 1:
+        inst = np.stack([inst, inst])
+    n = inst.shape[1]
+    cap_db = float(np.clip(max_db, 0.0, UNMASK_HARD_CAP_DB))
+    v_scale = float(np.clip(verse_scale, 0.0, 1.0))
+    stats: dict[str, Any] = {
+        "max_db": round(cap_db, 3),
+        "verse_scale": round(v_scale, 3) if chorus_env is not None else 1.0,
+        "channel_mode": "mid_only",
+        "bands_hz": [list(b) for b in UNMASK_BANDS_HZ],
+        "weights": list(UNMASK_WEIGHTS),
+    }
+    if cap_db <= 0.0 or n < _UNMASK_NFFT:
+        stats["bands"] = [{"mean_gr_db": 0.0, "max_gr_db": 0.0} for _ in UNMASK_BANDS_HZ]
+        return inst.astype(np.float32), stats
+
+    key = np.zeros(n, dtype=np.float64)
+    v = np.asarray(vocal_mono, dtype=np.float64)[:n]
+    key[: len(v)] = v
+
+    mid = 0.5 * (inst[0] + inst[1])
+    side = 0.5 * (inst[0] - inst[1])
+
+    win = np.sqrt(signal.get_window("hann", _UNMASK_NFFT, fftbins=True))
+    kw = {
+        "fs": sr,
+        "window": win,
+        "nperseg": _UNMASK_NFFT,
+        "noverlap": _UNMASK_NFFT - _UNMASK_HOP,
+        "boundary": "zeros",
+        "padded": True,
+    }
+    freqs, times, z_m = signal.stft(mid, **kw)
+    _, _, z_k = signal.stft(key, **kw)
+    p_m = np.abs(z_m) ** 2
+    p_k = np.abs(z_k) ** 2
+    frame_dt = _UNMASK_HOP / float(sr)
+
+    # Per-frame section scaling (1.0 on chorus, verse_scale on non-chorus)
+    if chorus_env is not None:
+        c = np.asarray(chorus_env, dtype=np.float64)
+        c = c[:n] if len(c) >= n else np.pad(c, (0, n - len(c)))
+        c_idx = np.clip(np.round(times * sr).astype(int), 0, n - 1)
+        sec_mult = v_scale + (1.0 - v_scale) * np.clip(c[c_idx], 0.0, 1.0)
+    else:
+        sec_mult = np.ones(len(times), dtype=np.float64)
+
+    key_db = 10.0 * np.log10(np.sum(p_k, axis=0) + EPS)
+    key_on = key_db > (float(np.max(key_db)) - 45.0)
+
+    w_f = _unmask_band_weights(freqs)
+    gain_db_bins = np.zeros_like(p_m)
+    band_stats: list[dict[str, float]] = []
+    for b, (lo_hz, hi_hz) in enumerate(UNMASK_BANDS_HZ):
+        sel = (freqs >= lo_hz) & (freqs < hi_hz)
+        e_k = p_k[sel].sum(axis=0)
+        e_m = p_m[sel].sum(axis=0)
+        ratio_db = 10.0 * np.log10((e_k + EPS) / (e_m + EPS))
+        t = np.clip((ratio_db - (-10.0)) / 12.0, 0.0, 1.0)
+        raw_gr = np.where(
+            key_on & (e_k > EPS * 10), t * UNMASK_WEIGHTS[b] * cap_db * sec_mult, 0.0
+        )
+        gr = _asym_smooth_1d(raw_gr, dt=frame_dt, rise_ms=attack_ms, fall_ms=release_ms)
+        gr = np.minimum(gr, cap_db)
+        gain_db_bins -= np.outer(w_f[b], gr)
+        on = key_on if np.any(key_on) else np.ones_like(key_on, dtype=bool)
+        band_stats.append(
+            {
+                "mean_gr_db": round(float(np.mean(gr[on])), 3),
+                "max_gr_db": round(float(np.max(gr)), 3),
+            }
+        )
+
+    g = 10.0 ** (gain_db_bins / 20.0)
+    ikw = {k: val for k, val in kw.items() if k not in ("boundary", "padded")}
+    _, mid_out = signal.istft(z_m * g, **ikw, boundary=True)
+    mid_out = mid_out[:n]
+    out = np.stack([mid_out + side, mid_out - side])
+    stats["bands"] = band_stats
+    return out.astype(np.float32), stats
+
+
+# ---- 6. Backing-driven spatial plan (wider wet glue, gentler ducking)
+
+
+@dataclass(frozen=True)
+class SpacePlan:
+    """Safe spatial & delay settings derived deterministically from the backing track."""
+
+    archetype: str               # "dry_tight" | "standard_pop" | "lush_ballad"
+    density_01: float            # 0 = sparse ballad, 1 = dense fast Vocaloid/rock
+    tempo_bpm: float
+    onset_density_hz: float
+    inst_side_mid_db: float
+    inst_brightness_db: float
+    doubler_send_db: float
+    doubler_chorus_extra_db: float
+    room_send_db: float
+    room_decay_s: float
+    plate_send_db: float
+    plate_decay_s: float
+    plate_predelay_ms: float
+    delay_send_db: float
+    delay_type: int              # 0 = 1/16 single tap, 1 = 1/8 repeat
+    fx_duck_db: float
+    vocal_target_offset_lu: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _lerp(a: float, b: float, t: float) -> float:
+    return float(a + (b - a) * np.clip(t, 0.0, 1.0))
+
+
+def analyze_backing_space(
+    inst_stereo: np.ndarray,
+    sr: int,
+    tempo_bpm: float,
+    profile: V9Profile | None = None,
+) -> SpacePlan:
+    """Derive a safe, backing-matched spatial plan purely from the backing track."""
+    prof = profile or V9Profile()
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    if inst.ndim == 1:
+        inst = np.stack([inst, inst])
+
+    mid = 0.5 * (inst[0] + inst[1])
+    side = 0.5 * (inst[0] - inst[1])
+
+    e_m = float(np.mean(mid**2) + EPS)
+    e_s = float(np.mean(side**2) + EPS)
+    sm_db = float(10.0 * np.log10(e_s / e_m))
+
+    hop = max(256, round(sr * 0.02))
+    n_fr = max(1, len(mid) // hop)
+    rms = np.sqrt(np.mean(mid[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1) + EPS)
+    rms_db = 20.0 * np.log10(rms)
+    flux = np.maximum(np.diff(rms_db, prepend=rms_db[0]), 0.0)
+    min_dist = max(2, round(0.08 / (hop / sr)))
+    peaks, _ = signal.find_peaks(flux, height=2.2, distance=min_dist)
+    dur_s = max(len(mid) / float(sr), 1e-3)
+    onset_hz = float(len(peaks) / dur_s)
+
+    freqs, _, p = stft_power(mid, sr)
+    e_hi = float(np.mean(band_power(p, freqs, 3000.0, 10000.0)) + EPS)
+    e_lo = float(np.mean(band_power(p, freqs, 200.0, 2000.0)) + EPS)
+    bright_db = float(10.0 * np.log10(e_hi / e_lo))
+
+    tempo_eff = tempo_bpm / 2.0 if tempo_bpm > 175.0 else tempo_bpm
+    t_score = float(np.clip((tempo_eff - 75.0) / 85.0, 0.0, 1.0))
+    o_score = float(np.clip((onset_hz - 1.0) / 4.5, 0.0, 1.0))
+    w_score = float(np.clip((sm_db - (-12.0)) / 9.0, 0.0, 1.0))
+    density = float(np.clip(0.40 * t_score + 0.40 * o_score + 0.20 * w_score, 0.0, 1.0))
+
+    if density < 0.35:
+        archetype = "lush_ballad"
+    elif density < 0.70:
+        archetype = "standard_pop"
+    else:
+        archetype = "dry_tight"
+
+    # Richer side width & room glue so the vocal sits inside the track (Side/Mid ~ -15..-13 dB)
+    doubler_send = min(_lerp(-18.2, -16.8, density), prof.doubler_max_send_db - 1.2)
+    doubler_extra = float(
+        np.clip(_lerp(0.8, 1.4, density), 0.0, prof.doubler_max_send_db - doubler_send)
+    )
+    room_send = _lerp(-14.2, -15.4, density)
+    room_decay = _lerp(0.55, 0.40, density)
+    plate_send = _lerp(-17.2, -19.2, density)
+    plate_decay = _lerp(1.50, 1.10, density)
+    plate_predelay = _lerp(36.0, 48.0, density)
+    delay_send = _lerp(-21.5, -23.5, density)
+    delay_type = 1 if density < 0.55 else 0
+    fx_duck = _lerp(prof.fx_duck_min_db, prof.fx_duck_max_db, density)
+
+    voc_offset = float(
+        np.clip(prof.vocal_target_offset_lu + _lerp(-0.3, +0.3, density), -1.8, 1.5)
+    )
+
+    return SpacePlan(
+        archetype=archetype,
+        density_01=round(density, 3),
+        tempo_bpm=round(float(tempo_bpm), 2),
+        onset_density_hz=round(onset_hz, 2),
+        inst_side_mid_db=round(sm_db, 2),
+        inst_brightness_db=round(bright_db, 2),
+        doubler_send_db=round(doubler_send, 2),
+        doubler_chorus_extra_db=round(doubler_extra, 2),
+        room_send_db=round(room_send, 2),
+        room_decay_s=round(room_decay, 2),
+        plate_send_db=round(plate_send, 2),
+        plate_decay_s=round(plate_decay, 2),
+        plate_predelay_ms=round(plate_predelay, 1),
+        delay_send_db=round(delay_send, 2),
+        delay_type=delay_type,
+        fx_duck_db=round(fx_duck, 2),
+        vocal_target_offset_lu=round(voc_offset, 2),
+    )
+
+
+def apply_section_space_automation(
+    wet_stereo: np.ndarray,
+    chorus_env: np.ndarray | None,
+    verse_attenuation_db: float = 1.2,
+) -> np.ndarray:
+    """Gently pull down plate in verses and open up smoothly in choruses."""
+    wet = np.asarray(wet_stereo, dtype=np.float64)
+    if chorus_env is None or verse_attenuation_db <= 0.0:
+        return wet.astype(np.float32)
+    n = wet.shape[-1]
+    c = np.asarray(chorus_env, dtype=np.float64)
+    c = c[:n] if len(c) >= n else np.pad(c, (0, n - len(c)))
+    gain_db = -float(verse_attenuation_db) * (1.0 - np.clip(c, 0.0, 1.0))
+    return (wet * (10.0 ** (gain_db / 20.0))).astype(np.float32)
+
+
+# ---- 7. Mid-band saturation helper & master-integrated balance measurement
+
+
+def midrange_bandpass(
+    x: np.ndarray, sr: int, lo_hz: float = 240.0, hi_hz: float = 4000.0
+) -> np.ndarray:
+    """240 Hz-4.0 kHz bandpass for harmonic thickening without any HF sizzle."""
+    a = np.asarray(x, dtype=np.float64)
+    sos = signal.butter(3, (lo_hz, min(hi_hz, 0.45 * sr)), btype="bandpass", fs=sr, output="sos")
+    return signal.sosfilt(sos, a, axis=-1).astype(np.float32)
+
+
+def compute_competing_balance_db(
+    vocal_bus: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    active_frame_mask: np.ndarray | None = None,
+) -> dict[str, float]:
+    """Measure active K-weighted loudness and 300 Hz-4 kHz competing-band balance."""
+    vb = np.asarray(vocal_bus, dtype=np.float64)
+    vb = np.stack([vb, vb]) if vb.ndim == 1 else vb
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    inst = np.stack([inst, inst]) if inst.ndim == 1 else inst
+    n = min(vb.shape[1], inst.shape[1])
+    vb, inst = vb[:, :n], inst[:, :n]
+
+    if active_frame_mask is None:
+        active_frame_mask, _, _ = p56_activity(vb.mean(axis=0).astype(np.float32), sr)
+
+    kv = v8_dsp.k_weight(vb, sr)
+    ki = v8_dsp.k_weight(inst, sr)
+    n_fr = min(len(active_frame_mask), max(1, (n - N_FFT) // HOP + 1))
+    m = np.asarray(active_frame_mask[:n_fr], dtype=bool)
+    if not np.any(m):
+        return {"k_vi_lu": 0.0, "comp_band_vi_db": 0.0, "vocal_side_mid_db": -60.0}
+
+    s_mask = np.zeros(n, dtype=bool)
+    for idx in np.flatnonzero(m):
+        s0 = idx * HOP
+        s1 = min(n, s0 + N_FFT)
+        s_mask[s0:s1] = True
+
+    ev = float(np.sum(np.mean(kv[:, s_mask] ** 2, axis=1)))
+    ei = float(np.sum(np.mean(ki[:, s_mask] ** 2, axis=1)))
+    k_vi = v8_dsp.lufs_ungated(ev) - v8_dsp.lufs_ungated(ei)
+
+    freqs, _, pv = stft_power(vb.mean(axis=0), sr)
+    _, _, pi = stft_power(inst.mean(axis=0), sr)
+    mm = m[: pv.shape[1]]
+    cv = float(np.mean(band_power(pv, freqs, 300.0, 4000.0)[mm]) + EPS)
+    ci = float(np.mean(band_power(pi, freqs, 300.0, 4000.0)[mm]) + EPS)
+    comp_vi = float(10.0 * np.log10(cv / ci))
+
+    mid = 0.5 * (vb[0, s_mask] + vb[1, s_mask])
+    side = 0.5 * (vb[0, s_mask] - vb[1, s_mask])
+    sm_db = float(10.0 * np.log10((np.mean(side**2) + EPS) / (np.mean(mid**2) + EPS)))
+    return {
+        "k_vi_lu": round(float(k_vi), 3),
+        "comp_band_vi_db": round(comp_vi, 3),
+        "vocal_side_mid_db": round(sm_db, 3),
+    }
+
+
+def normalize_lufs_for_listening(
+    audio_stereo: np.ndarray,
+    sr: int,
+    target_lufs: float = -14.0,
+    peak_ceiling_dbfs: float = -1.0,
+) -> np.ndarray:
+    """Loudness-match a stereo clip to -14 LUFS for fair blind A/B ablation listening."""
+    x = np.asarray(audio_stereo, dtype=np.float64)
+    x = np.stack([x, x]) if x.ndim == 1 else x
+    try:
+        cur = v8_dsp.integrated_lufs(x, sr)
+    except (ImportError, ValueError):
+        k = v8_dsp.k_weight(x, sr)
+        cur = v8_dsp.lufs_ungated(float(np.sum(np.mean(k**2, axis=1))))
+    if not np.isfinite(cur):
+        return x.astype(np.float32)
+    gain_db = target_lufs - cur
+    y = x * (10.0 ** (gain_db / 20.0))
+    peak = float(np.max(np.abs(y)))
+    ceil = 10.0 ** (peak_ceiling_dbfs / 20.0)
+    if peak > ceil:
+        y = y * (ceil / peak)
+    return y.astype(np.float32)
