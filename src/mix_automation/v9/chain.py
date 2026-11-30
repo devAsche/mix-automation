@@ -155,6 +155,8 @@ def _capture_pq_filter(
         return
     pmap = get_plugin_map()
     plug, _ = v8_chain.load_stage_plugin(pmap["persistent_q"])
+    if "output_gain" in plug.parameters:
+        set_vst3_param_strict(plug, "output_gain", 0.0)
     cfg = _build_fx_filter_eq_cfg(hpf_hz=hpf_hz, lpf_hz=lpf_hz, mid_cut_db=mid_cut_db, note=note)
     ceq.write_to_plugin(plug, cfg)
     collector.capture_plugin(
@@ -623,8 +625,8 @@ def _run_body_comp_slot(
                 float(act_in),
                 20.0,
                 60.0,
-                iters=3,
-                tol=0.4,
+                iters=4,
+                tol=0.2,
             )
             set_vst3_param_strict(plug, "gain", round(float(cal_gain.value)))
             live_gain = round(float(cal_gain.value))
@@ -932,17 +934,25 @@ def v9_lead_sculpt_and_comp(
         lead_front, inst_work, sr=sr, profile=profile, voice=voice
     )
     plug, rec = v8_chain.load_stage_plugin(pmap[rack.sculpt_eq])
+    if "output_gain" in plug.parameters:
+        set_vst3_param_strict(plug, "output_gain", 0.0)
     before = v8_chain._snapshot(plug)
     ceq.write_to_plugin(plug, eq_cfg)
     rec["params"] = v8_chain._changed(before, plug)
     rec["bands"] = ceq.active_bands(eq_cfg)
     x = v8_chain.run_plugin(plug, lead_front, sr)
     rec["measured"] = {"level_change_db": round(-v8_dsp.gr_db(lead_front, x, mask, sr), 3)}
+    x, g_eq = v8_chain._level_to(x, sr, LEAD_WORK_LEVEL_DB)
+    # Write unity output_gain into Persistent Q so Studio One live comp 1 sees the exact -18 dBFS level
+    if "output_gain" in plug.parameters and abs(g_eq) > 0.05:
+        set_vst3_param_strict(plug, "output_gain", float(np.clip(g_eq, -12.0, 12.0)))
+        rec["measured"]["live_output_gain_db"] = round(float(np.clip(g_eq, -12.0, 12.0)), 3)
     log.add({"stage": "lead_backing_guided_eq", **rec})
     if collector is not None:
         collector.capture_plugin(CH_LEAD, "sculpt_eq", rack.sculpt_eq, plug, meta=rec["measured"])
+    if "output_gain" in plug.parameters:
+        set_vst3_param_strict(plug, "output_gain", 0.0)
 
-    x, g_eq = v8_chain._level_to(x, sr, LEAD_WORK_LEVEL_DB)
     log.add({"stage": "lead_post_eq_trim", "plugin": None, "gain_db": round(g_eq, 3)})
 
     pre_env, post_env, sec_rows = v9_dsp.section_drive_envelope(

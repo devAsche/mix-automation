@@ -45,13 +45,15 @@ from mix_automation.v8 import correction_eq as ceq
 from mix_automation.v8 import s1_export as v8_s1
 from mix_automation.v8 import s1_preset as sp
 from mix_automation.v9 import chain as v9_chain
+from mix_automation.v9.config import V9_VERSION_TAG
 from mix_automation.v9.plugin_slots import (
     CapturedInsert,
     PresetCollector,
     registry_key_for,
 )
 
-EXPORT_TAG = "v9"
+EXPORT_TAG = V9_VERSION_TAG
+NONLINEAR_PARALLEL_FX = frozenset({v9_chain.CH_FX_PAR_COMP, v9_chain.CH_FX_MID_SAT})
 TRACK_LEAD = v9_chain.CH_LEAD
 TRACK_LEAD_RAW = "Lead (Raw Backup)"
 TRACK_INST = "Inst (Unmasked)"
@@ -669,7 +671,7 @@ def _export_stems_mode(
         specs.append(v8_s1.TrackSpec(TRACK_INST_RAW, files[TRACK_INST_RAW], "FF5D6D7E", mute=True))
     specs.append(v8_s1.TrackSpec(TRACK_REF, files[TRACK_REF], "FF7F8C8D", mute=True))
 
-    name = f"{slug}_{tag}"
+    name = f"{slug}_{tag}_stems" if tag == EXPORT_TAG else f"{slug}_{tag}"
     song_path = v8_s1.write_song(
         out / f"{name}.song", specs, presets, sr, tempo_bpm, name, master_inserts, template
     )
@@ -844,20 +846,28 @@ def export_v9_song(
         if not fx_ins_list:
             continue
         fx_uid = v8_s1._uid()
+        target_level_db = _live_send_level_db(fx_label, rep, inserts_by_ch)
+        # Nonlinear parallel processors (CLA-76 / Saturation Knob) must receive full 0 dB drive
+        # on the send so their thresholds/saturation match Python; blend via the FX channel fader!
+        if fx_label in NONLINEAR_PARALLEL_FX:
+            send_db = 0.0
+            fx_fader_db = target_level_db
+        else:
+            send_db = target_level_db
+            fx_fader_db = 0.0
         fx_channels.append(
             BusChannelSpec(
                 kind="AudioEffectChannel",
                 uid=fx_uid,
                 label=fx_label,
                 color=fx_color,
-                gain_db=0.0,
+                gain_db=fx_fader_db,
                 dest_uid=vbus_uid,
                 dest_label=BUS_VOCAL,
                 solo_safe=True,
                 inserts=tuple((x.s1_spec_key, x.preset_rel_path) for x in fx_ins_list),
             )
         )
-        send_db = _live_send_level_db(fx_label, rep, inserts_by_ch)
         lead_sends.append(SendSpec(dest_uid=fx_uid, dest_label=fx_label, level_db=send_db))
 
     lead_inserts = tuple(
@@ -928,7 +938,7 @@ def export_v9_song(
             )
         )
 
-    name = f"{slug}_{tag}"
+    name = f"{slug}_{tag}_live_mono" if tag == EXPORT_TAG else f"{slug}_{tag}"
     song_path = write_live_song(
         out / f"{name}.song",
         live_tracks,
@@ -964,6 +974,7 @@ def export_v9_song(
         "lead_sends": [
             {"dest": s.dest_label, "level_db": round(s.level_db, 2)} for s in lead_sends
         ],
+        "fx_faders_db": {b.label: round(b.gain_db, 2) for b in fx_channels},
         "section_clip_events": len(live_tracks[0].events),
         "master_inserts": [x.plugin_display_name for x in inserts_by_ch.get(v8_s1.MASTER_LABEL, [])],
         "live_inserts_count": len(captured_inserts),

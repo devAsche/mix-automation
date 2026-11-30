@@ -13,6 +13,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+V9_VERSION = "v9.4.1"
+V9_VERSION_TAG = "v9_4_1"
+
 
 class V9Stage(str, Enum):
     """Progressive ablation stages for one-element-at-a-time ear verification."""

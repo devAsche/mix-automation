@@ -473,4 +473,11 @@ def test_v9_live_song_export_builds_full_vst3_inserts_fx_buses_and_split_clips(t
     spk = next(e for e in lead_ch if e.get(sp.XID) == "speakerType")
     assert spk.get("type") == "Mono"
     assert sf.info(exp["tracks"][v9_chain.CH_LEAD]).channels == 1
+    assert "v9_4_1_live_mono.song" in exp["song"]
+    # Nonlinear parallel FX must be sent at 0 dB and blended via their FX faders
+    sends_by_dest = {s["dest"]: s["level_db"] for s in exp["lead_sends"]}
+    assert sends_by_dest[v9_chain.CH_FX_PAR_COMP] == pytest.approx(0.0)
+    assert sends_by_dest[v9_chain.CH_FX_MID_SAT] == pytest.approx(0.0)
+    assert exp["fx_faders_db"][v9_chain.CH_FX_PAR_COMP] == pytest.approx(-16.5)
+    assert exp["fx_faders_db"][v9_chain.CH_FX_MID_SAT] == pytest.approx(-17.0)
 

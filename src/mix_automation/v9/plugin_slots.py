@@ -273,7 +273,11 @@ class PresetCollector:
         *,
         meta: dict[str, Any] | None = None,
     ) -> CapturedInsert:
-        """Unwrap `plug.raw_state` into a native Steinberg `.vstpreset` and record its slot."""
+        """Flush VST3 parameter edits into IComponent state and capture a native `.vstpreset`."""
+        import contextlib
+
+        import numpy as np
+
         from mix_automation.io.song_builder import load_s1_plugin_specs
         from mix_automation.v8 import s1_preset as sp
 
@@ -283,6 +287,17 @@ class PresetCollector:
             raise ValueError(
                 f"Studio One ClassID missing for plugin {registry_key!r} (s1 key {s1_key!r})"
             )
+        # Flush any post-calibration parameter writes (e.g. Waves RComp/C1 makeup gain,
+        # Persistent Q output_gain) into the plugin's IComponent binary state before reading raw_state.
+        if callable(plug):
+            ch_cnt = 1 if is_mono_only_plugin(registry_key) else 2
+            flushed = False
+            with contextlib.suppress(Exception):
+                plug(np.zeros((ch_cnt, 64), dtype=np.float32), 44100, reset=True)
+                flushed = True
+            if not flushed:
+                with contextlib.suppress(Exception):
+                    plug(np.zeros((2 if ch_cnt == 1 else 1, 64), dtype=np.float32), 44100, reset=True)
         spec = specs[s1_key]
         data = sp.vstpreset_from_plugin(plug, spec.class_id)
         if b"<VST3PluginState>" in data:

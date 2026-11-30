@@ -27,6 +27,8 @@ from mix_automation.v8.sections import build_section_map
 from mix_automation.v9 import chain as v9_chain
 from mix_automation.v9 import dsp as v9_dsp
 from mix_automation.v9.config import (
+    V9_VERSION,
+    V9_VERSION_TAG,
     AblationFlags,
     V9Profile,
     V9Stage,
@@ -114,10 +116,13 @@ def _capture_user_polish_eq(
     polish_cfg: dict[str, Any] | None,
 ) -> None:
     """Capture the final user polish Persistent Q slot on Vocal Lead."""
+    from mix_automation.dsp.vst3_adapter import set_vst3_param_strict
     from mix_automation.v9.s1_export import default_disabled_punch_eq
 
     pmap = get_plugin_map()
     plug, _ = v8_chain.load_stage_plugin(pmap["persistent_q"])
+    if "output_gain" in plug.parameters:
+        set_vst3_param_strict(plug, "output_gain", 0.0)
     cfg = polish_cfg if (polish_cfg is not None and not ceq.is_flat(polish_cfg)) else default_disabled_punch_eq()
     ceq.write_to_plugin(plug, cfg)
     collector.capture_plugin(
@@ -166,7 +171,8 @@ def run_v9_automix_for_song(
     lead_raw = v8_chain.fit_len(lead_raw, n)
 
     slug = song_slug(song_folder.name)
-    out_dir = fresh_output_dir(Path(output_root) / f"{slug}_{ENGINE_NAME}")
+    rack_dir_tag = plugin_rack.strip().lower() if plugin_rack else "ryo_default"
+    out_dir = fresh_output_dir(Path(output_root) / f"{slug}_{V9_VERSION_TAG}_{rack_dir_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
     log = v8_chain.StageLog()
     collector = PresetCollector()
@@ -315,7 +321,7 @@ def run_v9_automix_for_song(
     bus_gain_db = float(mix_stats["master_lufs"] - v8_dsp.integrated_lufs(mix_pre, SR))
     vb_out = (vb_final * (10.0 ** (bus_gain_db / 20.0))).astype(np.float32)
 
-    name = f"{slug}_{ENGINE_NAME}"
+    name = f"{slug}_{V9_VERSION_TAG}"
     master_path = out_dir / f"{name}_Master.wav"
     vb_path = out_dir / f"{name}_VocalBus.wav"
     _write(master_path, master, SR, "PCM_24")
@@ -337,7 +343,8 @@ def run_v9_automix_for_song(
     metrics = v8_dsp.mix_metrics(vb_final, inst_used, master, SR)
     report: dict[str, Any] = {
         **render_provenance(ENGINE_NAME, None),
-        "version": "v9.4",
+        "version": V9_VERSION,
+        "version_tag": V9_VERSION_TAG,
         "stage": target_stage.value,
         "fast_comp": fast_comp,
         "song": song_folder.name,
