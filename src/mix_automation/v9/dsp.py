@@ -751,6 +751,7 @@ def backing_guided_eq_profile(
         return [(float(grid96[k]), float(prom[k])) for k in chosen]
 
     # 1. Surgical low-mid boxy resonance control ONLY when vocal isn't already thin
+    has_box_cut = False
     if body_rel_db > -3.5 and prof.eq_lowmid_max_cut_db > 0.2:
         lm_peaks = _pick_peaks(260.0, 680.0, 1, 1.0 / 12.0, 1.0, 1.5)
         for hz, prom_db in lm_peaks:
@@ -759,6 +760,24 @@ def backing_guided_eq_profile(
             raw_cut = 1.0 + 0.45 * (prom_db - 1.5) + backing_push
             cut = -float(np.clip(raw_cut, 0.9, prof.eq_lowmid_max_cut_db))
             _add_band(hz, cut, 3.2, tag="lowmid_resonance")
+            if 340.0 <= hz <= 490.0:
+                has_box_cut = True
+
+    # 1b. Broad boxiness clarity pocket (360-460 Hz, Q=2.0 — learned from Studio One polish on dense mixes!)
+    if not has_box_cut and body_rel_db > -2.8 and prof.eq_box_pocket_max_db > 0.1:
+        box_e = _band_e(v_ltas, 355.0, 475.0)
+        chest_e = _band_e(v_ltas, 185.0, 295.0)
+        pres_e = _band_e(v_ltas, 1750.0, 3500.0)
+        box_vs_ref_db = float(10.0 * np.log10(box_e / np.sqrt(chest_e * pres_e + 1e-30)))
+        if box_vs_ref_db > 1.2:
+            box_sel = (freqs >= 360.0) & (freqs <= 465.0)
+            box_hz = (
+                float(np.sum(freqs[box_sel] * v_ltas[box_sel]) / (np.sum(v_ltas[box_sel]) + 1e-20))
+                if np.any(box_sel)
+                else 410.0
+            )
+            box_cut = -float(np.clip((box_vs_ref_db - 1.2) * 0.55, 0.65, prof.eq_box_pocket_max_db))
+            _add_band(float(np.clip(box_hz, 375.0, 450.0)), box_cut, 2.0, tag="boxiness_pocket")
 
     # 2. Automatic body/core warmth restoration when vocal (or high chorus) is lean in 180-700 Hz
     body_restore_db = 0.0

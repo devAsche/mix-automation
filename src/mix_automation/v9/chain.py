@@ -1721,6 +1721,8 @@ def v9_lead_sculpt_and_comp(
                     profile.section_balance_max_db,
                 )
             )
+            if rname == "verse":
+                fdr = max(fdr, float(profile.verse_fader_floor_db))
             role_faders_db[rname] = round(fdr, 2)
             sec_bal_rows.append(
                 {
@@ -2059,9 +2061,9 @@ def v9_build_sends(
         configure_early_room_phoenix(plug, size_m=room_size, rvb_time=plan.room_decay_s, predelay_ms=14.0)
         rec["params"] = v8_chain._changed(before, plug)
         room_roles_db = {
-            "verse": round(ref_send_c - 2.0, 2),
-            "prechorus": round(ref_send_c - 0.8, 2),
-            "chorus": ref_send_c,
+            "verse": round(ref_send_c - 2.6, 2),
+            "prechorus": round(ref_send_c - 1.0, 2),
+            "chorus": round(min(0.0, ref_send_c + 1.2), 2),
         }
         send_env = _role_send_envelope_lin(role_envs, chorus_env, n, room_roles_db)
         wet = v8_chain.run_plugin(plug, (stereo_in * send_env[None, :]).astype(np.float32), sr)
@@ -2374,6 +2376,66 @@ def v9_build_sends(
             }
         )
     return sends
+
+
+def v9_vocal_bus_clipper(
+    vb_stereo: np.ndarray,
+    mask: np.ndarray,
+    sr: int,
+    profile: V9Profile,
+    rack: V9PluginRack,
+    log: v8_chain.StageLog,
+    collector: PresetCollector | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Soft-knee Vocal Bus transient clipper (`kHs Clipper`) for flat forward vocal pinning."""
+    key = rack.vocal_bus_clipper
+    clip_gr = float(profile.vocal_bus_clip_gr_db)
+    if key == "none" or clip_gr <= 0.05:
+        return np.asarray(vb_stereo, dtype=np.float32), {"enabled": False}
+    if key != "khs_clipper":
+        raise ValueError(f"unsupported vocal_bus_clipper plugin: {key!r}")
+
+    pmap = get_plugin_map()
+    x = np.asarray(vb_stereo, dtype=np.float32)
+    n = x.shape[-1]
+    sm = np.zeros(n, dtype=bool)
+    for idx in np.flatnonzero(mask):
+        sm[idx * v8_dsp.HOP : min(n, idx * v8_dsp.HOP + v8_dsp.N_FFT)] = True
+    if int(np.count_nonzero(sm)) < sr // 4:
+        sm = np.abs(0.5 * (x[0] + x[1])) > 1.5e-3
+    if not np.any(sm):
+        return x, {"enabled": False}
+
+    p995_db = float(20.0 * np.log10(np.percentile(np.abs(x[:, sm]), 99.5) + 1e-12))
+    thr_db = float(np.clip(p995_db - clip_gr, -28.0, -0.5))
+    knee_db = float(profile.vocal_bus_clip_knee_db)
+
+    plug, rec0 = v8_chain.load_stage_plugin(pmap["khs_clipper"])
+    set_vst3_param_strict(plug, "bypass", False)
+    set_vst3_param_strict(plug, "input_gain", 0.0)
+    set_vst3_param_strict(plug, "output_gain", 0.0)
+    set_vst3_param_strict(plug, "knee", knee_db)
+    set_vst3_param_strict(plug, "threshold", thr_db)
+    y0 = v8_chain.run_plugin(plug, x, sr)
+
+    rms_in = float(np.sqrt(np.mean(x[:, sm].astype(np.float64) ** 2) + 1e-18))
+    rms_out = float(np.sqrt(np.mean(y0[:, sm].astype(np.float64) ** 2) + 1e-18))
+    makeup_db = float(np.clip(20.0 * np.log10(rms_in / max(rms_out, 1e-12)) + 0.25, -3.0, 4.0))
+    set_vst3_param_strict(plug, "output_gain", makeup_db)
+    y = (y0.astype(np.float64) * (10.0 ** (makeup_db / 20.0))).astype(np.float32)
+
+    pk_in = float(20.0 * np.log10(np.max(np.abs(x[:, sm])) + 1e-12))
+    pk_out = float(20.0 * np.log10(np.max(np.abs(y[:, sm])) + 1e-12))
+    measured = {
+        "threshold_db": round(thr_db, 2),
+        "knee_db": round(knee_db, 2),
+        "makeup_db": round(makeup_db, 2),
+        "peak_shaved_db": round(max(0.0, pk_in - pk_out), 2),
+    }
+    log.add({"stage": "vocal_bus_clipper", **rec0, "measured": measured})
+    if collector is not None:
+        collector.capture_plugin(CH_VOCAL_BUS, "vocal_bus_clipper", "khs_clipper", plug, meta=measured)
+    return y, {"enabled": True, "plugin": "khs_clipper", **measured}
 
 
 def v9_vocal_bus_glue(

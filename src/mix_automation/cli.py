@@ -236,6 +236,13 @@ def mix_song(
             help="v9: Studio One export mode: live (full VST3 inserts + FX sends, default) | stems",
         ),
     ] = "live",
+    v9_gen_harmonies: Annotated[
+        bool,
+        typer.Option(
+            "--v9-gen-harmonies",
+            help="v9: synthesize chord-safe Nectar 3 harmonies & clean HPF sub-octave into Harmony Bus when song has no recorded harmonies",
+        ),
+    ] = False,
 ) -> None:
     """Run full v6 ultra-precision automated vocal mixing (Stages ①-④) and generate true 1:1 Studio One 5 .song + Master WAV."""
     engine = engine.strip().lower()
@@ -258,6 +265,7 @@ def mix_song(
             fast_comp=v9_fast_comp,
             export_s1=v9_export_s1,
             s1_mode=v9_s1_mode,
+            gen_harmonies=v9_gen_harmonies,
             voice=voice,
             correction_eq_json=correction_eq,
         )

@@ -110,6 +110,7 @@ DEFAULT_S1_PLUGIN_SPECS: dict[str, S1PluginClassSpec] = {
     "waves_l1": S1PluginClassSpec("L1 limiter Stereo", "{5653544C-3143-536C-3120-6C696D697465}", "VST3/Dynamics", True),
     "waves_l1_mono": S1PluginClassSpec("L1 limiter Mono", "{5653544C-3143-4D6C-3120-6C696D697465}", "VST3/Dynamics", False),
     "khs_limiter": S1PluginClassSpec("kHs Limiter", "{ED816BFB-0061-412A-001C-14D000E85B14}", "VST3/Dynamics", True),
+    "khs_clipper": S1PluginClassSpec("kHs Clipper", "{8642B1C6-0037-4369-002F-D4CD00A3BD83}", "VST3/Distortion", True),
     "rx10_deess": S1PluginClassSpec("RX 10 De-ess", "{56535472-5A45-3052-5820-50726F204465}", "VST3/Restoration", True),
     "rx10_mouth_declick": S1PluginClassSpec("RX 10 Mouth De-click", "{56535472-5A55-3052-5820-50726F204D6F}", "VST3/Restoration", True),
     "rx10_voice_denoise": S1PluginClassSpec("RX 10 Voice De-noise", "{56535472-5A44-3052-5820-50726F20566F}", "VST3/Restoration", True),

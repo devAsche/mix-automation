@@ -25,6 +25,7 @@ ROLE_CHOICES: dict[str, tuple[str, ...]] = {
     "deesser": ("rx10_deess", "soothe2", "none"),
     "mid_saturator": ("saturation_knob", "izotope_trash2", "none"),
     "lead_limiter": ("khs_limiter", "waves_l1", "none"),
+    "vocal_bus_clipper": ("khs_clipper", "none"),
     "vocal_bus_glue": ("vca_compressor", "uad_la2a", "waves_rcomp", "none"),
     "doubler": ("vocal_doubler", "waves_doubler2", "none"),
     "room_reverb": ("phoenix_verb", "none"),
@@ -90,6 +91,7 @@ class V9PluginRack:
     deesser: str = "rx10_deess"
     mid_saturator: str = "none"
     lead_limiter: str = "khs_limiter"
+    vocal_bus_clipper: str = "khs_clipper"
     vocal_bus_glue: str = "vca_compressor"
     doubler: str = "vocal_doubler"
     room_reverb: str = "phoenix_verb"
@@ -138,6 +140,7 @@ V9_RACK_PRESETS: dict[str, V9PluginRack] = {
         deesser="soothe2",
         mid_saturator="none",
         lead_limiter="khs_limiter",
+        vocal_bus_clipper="none",
         vocal_bus_glue="uad_la2a",
         main_reverb="exponential_r2",
         delay="waves_h_delay",

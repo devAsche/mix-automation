@@ -926,21 +926,21 @@ def export_v9_song(
         files[TRACK_REF] = p_ref
 
     # Build Group Bus (`Vocal Bus`) & all active FX Channels routed into `Vocal Bus`
+    # (`vbus_spec` is appended AFTER upstream Lead A/B/C & Harmony buses for left-to-right console flow!)
     vbus_uid = v8_s1._uid()
     vbus_inserts = tuple((x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(BUS_VOCAL, []))
-    group_buses = [
-        BusChannelSpec(
-            kind="AudioGroupChannel",
-            uid=vbus_uid,
-            label=BUS_VOCAL,
-            color="FFE67E22",
-            gain_db=vbus_fader_db,
-            dest_uid=v8_s1.MASTER_UID,
-            dest_label=v8_s1.MASTER_LABEL,
-            solo_safe=False,
-            inserts=vbus_inserts,
-        )
-    ]
+    vbus_spec = BusChannelSpec(
+        kind="AudioGroupChannel",
+        uid=vbus_uid,
+        label=BUS_VOCAL,
+        color="FFE67E22",
+        gain_db=vbus_fader_db,
+        dest_uid=v8_s1.MASTER_UID,
+        dest_label=v8_s1.MASTER_LABEL,
+        solo_safe=False,
+        inserts=vbus_inserts,
+    )
+    group_buses: list[BusChannelSpec] = []
 
     fx_channels: list[BusChannelSpec] = []
     fx_uid_by_label: dict[str, str] = {}
@@ -1349,6 +1349,8 @@ def export_v9_song(
                 mute=True,
             )
         )
+
+    group_buses.append(vbus_spec)
 
     has_sc = bool(sc_report)
     has_auto = bool(auto_points_report)

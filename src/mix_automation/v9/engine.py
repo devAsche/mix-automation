@@ -99,6 +99,13 @@ def _render_stage_mix(
         vb0 = vb0_locked.astype(np.float64)
         stage2_lock_info = {"enabled": True, **lk}
 
+    vbus_clip_info: dict[str, Any] = {"enabled": False}
+    if flags.enable_2mix_glue and rack.vocal_bus_clipper != "none" and profile.vocal_bus_clip_gr_db > 0.05:
+        vb0_clipped, vbus_clip_info = v9_chain.v9_vocal_bus_clipper(
+            vb0, mask, sr, profile, rack, log, collector=collector
+        )
+        vb0 = vb0_clipped.astype(np.float64)
+
     vbus_glue_info: dict[str, Any] = {"enabled": False}
     if flags.enable_2mix_glue and rack.vocal_bus_glue != "none" and profile.vocal_bus_glue_gr_db > 0.05:
         vb0_glued, vbus_glue_info = v9_chain.v9_vocal_bus_glue(
@@ -131,7 +138,12 @@ def _render_stage_mix(
         lead_placed,
         inst_used,
         sends_placed,
-        {**mix_stats, "vocal_bus_glue": vbus_glue_info, "stage2_distance_lock": stage2_lock_info},
+        {
+            **mix_stats,
+            "vocal_bus_clipper": vbus_clip_info,
+            "vocal_bus_glue": vbus_glue_info,
+            "stage2_distance_lock": stage2_lock_info,
+        },
         {**bal_info, "post_place": bal_after},
     )
 
@@ -174,6 +186,7 @@ def run_v9_automix_for_song(
     fast_comp: bool = False,
     export_s1: bool = False,
     s1_mode: str = "live",
+    gen_harmonies: bool = False,
     voice: str = ceq.DEFAULT_VOICE,
     correction_eq_json: Path | None = None,
     **_options: object,
@@ -304,11 +317,25 @@ def run_v9_automix_for_song(
             }
         )
 
-        # Pitch-verified real recorded harmonies / sub-octave / choir (individual live Studio One tracks!)
+        # Pitch-verified real recorded harmonies / sub-octave / choir (or opt-in Nectar 3 chord-safe generation!)
         lead_for_sends = sec_bundle.get("lead_dry_only", lead_base)
         aux_tracks, harmony_dry_sum, aux_summary = v9_harmony.process_recorded_aux_tracks(
             list(assets["stems"]), lead_raw, lead_for_sends, SR, log, collector=collector
         )
+        if not aux_tracks and gen_harmonies:
+            midi_out = out_dir / f"{slug}_{V9_VERSION_TAG}_Director_Harmony_Guide.mid"
+            aux_tracks, harmony_dry_sum, aux_summary = v9_harmony.generate_and_process_auto_harmonies(
+                lead_clean,
+                lead_for_sends,
+                inst_work,
+                smap,
+                sec_bundle.get("role_envs"),
+                tempo_bpm,
+                SR,
+                midi_out,
+                log,
+                collector=collector,
+            )
         extra_room_in = (
             sum((t.room_send_stereo.astype(np.float64) for t in aux_tracks), np.zeros((2, n), dtype=np.float64)).astype(np.float32)
             if aux_tracks

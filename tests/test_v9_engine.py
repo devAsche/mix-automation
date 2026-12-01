@@ -1128,6 +1128,27 @@ def test_v9_8_1_unmerged_overlapping_main_stems_and_multilead_s1_export(tmp_path
         assert (media_dir / "Lead_01_main_1.wav").exists()
         assert (media_dir / "Lead_02_main_2.wav").exists()
         assert not (media_dir / "Vocal_Lead.wav").exists()
+        # Upstream Lead B/C Group Buses appear BEFORE Vocal Bus for left-to-right console flow
+        assert am.index('label="Lead B (Pre-Chorus)"') < am.index('label="Vocal Bus"')
+
+
+def test_v9_9_0_boxiness_pocket_and_khs_clipper_slot():
+    rng = np.random.default_rng(101)
+    t = np.arange(6 * SR) / SR
+    # Simulate boxy 410 Hz vocal buildup over normal chest (230 Hz) and presence (2400 Hz)
+    voice = (
+        0.04 * np.sin(2.0 * np.pi * 230.0 * t)
+        + 0.14 * np.sin(2.0 * np.pi * 410.0 * t)
+        + 0.03 * np.sin(2.0 * np.pi * 2400.0 * t)
+        + 0.003 * rng.standard_normal(len(t))
+    ).astype(np.float32)
+    inst = (rng.standard_normal((2, len(t))) * 0.04).astype(np.float32)
+    cfg = v9_dsp.backing_guided_eq_profile(voice, inst, SR)
+    cuts_400 = [
+        b for b in cfg["bands"] if b["type"] == "Peaking" and 360.0 <= b["frequency_hz"] <= 460.0 and b["gain_db"] < -0.5
+    ]
+    assert len(cuts_400) >= 1
+
 
 
 

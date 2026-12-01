@@ -246,6 +246,22 @@ def process_recorded_aux_tracks(
     if not classified:
         return [], zero_st, {"enabled": False, "tracks": []}
 
+    return _process_classified_aux_items(
+        classified, lead_dry_post, sr, log, collector=collector, skipped_dups=skipped_dups
+    )
+
+
+def _process_classified_aux_items(
+    classified: list[dict[str, Any]],
+    lead_dry_post: np.ndarray,
+    sr: int,
+    log: v8_chain.StageLog,
+    collector: PresetCollector | None = None,
+    skipped_dups: list[str] | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> tuple[list[ProcessedAuxTrack], np.ndarray, dict[str, Any]]:
+    """Shared live VST3 (`Persistent Q` + `Softube VCA`) & fader/pan/send calibrator for recorded or generated harmonies."""
+    n = len(lead_dry_post)
     # 3. Assign clean alternating L/R stereo pans per role group
     by_role: dict[str, list[dict[str, Any]]] = {}
     for item in classified:
@@ -255,11 +271,13 @@ def process_recorded_aux_tracks(
     for rname, group in by_role.items():
         w = role_pan_width.get(rname, 0.65)
         if len(group) == 1:
-            group[0]["pan_lr"] = 0.0 if rname == "sub_octave" else (0.35 if rname == "choir" else -0.45)
+            if "pan_lr" not in group[0]:
+                group[0]["pan_lr"] = 0.0 if rname == "sub_octave" else (0.35 if rname == "choir" else -0.45)
         else:
             pans = np.linspace(-w, w, len(group))
             for item, pan_v in zip(group, pans, strict=True):
-                item["pan_lr"] = round(float(pan_v), 3)
+                if "pan_lr" not in item:
+                    item["pan_lr"] = round(float(pan_v), 3)
 
     # 4. Calibrate real live VST3 inserts (`Persistent Q` + `Softube VCA`) per aux track!
     #    Role parameters validated in Round 2 Kokoronashi listening test:
@@ -319,8 +337,9 @@ def process_recorded_aux_tracks(
         role_counts[rname] = role_counts.get(rname, 0) + 1
         idx_r = role_counts[rname]
         st_lbl = f"{item['median_st']:+.0f}st" if abs(item["median_st"]) >= 0.5 else "0st"
-        tag = _short_stem_tag(item["path"])
-        ch_name = f"{role_prefix[rname]}{idx_r} ({st_lbl}) {tag}"
+        tag = str(item.get("custom_tag") or _short_stem_tag(item["path"]))
+        prefix = str(item.get("custom_prefix") or f"{role_prefix[rname]}{idx_r}")
+        ch_name = f"{prefix} ({st_lbl}) {tag}"
 
         sp = role_specs[rname]
         pre_m = item["pre_mono"]
@@ -395,10 +414,11 @@ def process_recorded_aux_tracks(
             )
         )
 
-    summary = {
+    summary: dict[str, Any] = {
         "enabled": bool(processed),
         "count": len(processed),
-        "skipped_duplicates": skipped_dups,
+        "skipped_duplicates": skipped_dups or [],
+        **(extra_meta or {}),
         "tracks": [
             {
                 "channel": t.channel_name,
@@ -415,3 +435,107 @@ def process_recorded_aux_tracks(
     }
     log.add({"stage": "recorded_harmonies_bus", "plugin": None, **summary})
     return processed, dry_sum.astype(np.float32), summary
+
+
+def generate_and_process_auto_harmonies(
+    lead_clean_mono: np.ndarray,
+    lead_dry_post: np.ndarray,
+    inst_stereo: np.ndarray,
+    smap: Any,
+    role_envs: dict[str, np.ndarray] | None,
+    tempo_bpm: float,
+    sr: int,
+    out_midi_path: Path,
+    log: v8_chain.StageLog,
+    collector: PresetCollector | None = None,
+) -> tuple[list[ProcessedAuxTrack], np.ndarray, dict[str, Any]]:
+    """Synthesize chord-safe Nectar 3 Upper/Lower harmonies + clean Chorus Sub-Octave into Harmony Bus."""
+    from mix_automation.creative.fx_and_harmony import (
+        _render_candidate_intervals_via_nectar3,
+        generate_nectar3_harmonies_and_plan,
+    )
+    from mix_automation.dsp.vst3_optimizer import SongSection
+
+    n = len(lead_dry_post)
+    zero_st = np.zeros((2, n), dtype=np.float32)
+    sections_list = [
+        SongSection(
+            index=i,
+            label=str(s.get("label", f"{i:02d}_Section")),
+            start_sec=float(s.get("t0", 0.0)),
+            end_sec=float(s.get("t1", n / sr)),
+            is_anchor=(s.get("type") == "chorus"),
+            inst_rms_db=-18.0,
+            clip_gain_db=0.0,
+            adjustment=None,
+        )
+        for i, s in enumerate(smap.sections)
+    ]
+    inst_mono = np.mean(inst_stereo[:, :n], axis=0, dtype=np.float32)
+    h_res = generate_nectar3_harmonies_and_plan(
+        lead_vocal_mono=lead_clean_mono[:n],
+        inst_mono=inst_mono,
+        sr=sr,
+        sections=sections_list,
+        existing_user_harmonies=None,
+        use_vst3=True,
+        out_midi_path=out_midi_path,
+        bpm=tempo_bpm,
+    )
+
+    sub_env = np.zeros(n, dtype=np.float32)
+    if role_envs is not None:
+        if "chorus" in role_envs:
+            sub_env = np.maximum(sub_env, v8_chain.fit_len(role_envs["chorus"], n))
+        if "prechorus" in role_envs:
+            sub_env = np.maximum(sub_env, 0.55 * v8_chain.fit_len(role_envs["prechorus"], n))
+    elif smap.chorus_env is not None:
+        sub_env = v8_chain.fit_len(smap.chorus_env, n).astype(np.float32)
+
+    sub_gated_in = (lead_clean_mono[:n] * sub_env).astype(np.float32)
+    sub_mono = np.zeros(n, dtype=np.float32)
+    if float(np.max(np.abs(sub_gated_in))) > 1e-4:
+        cands_sub, _ = _render_candidate_intervals_via_nectar3(
+            sub_gated_in, sr=sr, intervals=(-12,), use_vst3=True
+        )
+        if -12 in cands_sub:
+            sub_mono = (v8_chain.fit_len(cands_sub[-12], n) * sub_env).astype(np.float32)
+
+    classified: list[dict[str, Any]] = []
+    for raw_sig, role, med_st, c_pref, c_tag, pan_v in (
+        (h_res.upper_guide_mono, "melodic_harm", 4.0, "GenHarm1", "Upper3rd", -0.62),
+        (h_res.lower_guide_mono, "melodic_harm", -3.0, "GenHarm2", "Lower3rd", 0.62),
+        (sub_mono, "sub_octave", -12.0, "GenSubOct1", "OctDown", 0.0),
+    ):
+        gated = strip_silence_gate(v8_chain.fit_len(raw_sig, n), sr)
+        if float(np.max(np.abs(gated))) < 1e-4:
+            continue
+        pre_norm = _active_level_normalize(gated, target_active_rms_db=-18.0)
+        classified.append(
+            {
+                "path": Path(f"generated_{c_tag}.wav"),
+                "role": role,
+                "median_st": med_st,
+                "pre_mono": pre_norm,
+                "custom_prefix": c_pref,
+                "custom_tag": c_tag,
+                "pan_lr": pan_v,
+            }
+        )
+
+    if not classified:
+        return [], zero_st, {"enabled": False, "generated": True, "tracks": []}
+
+    return _process_classified_aux_items(
+        classified,
+        lead_dry_post,
+        sr,
+        log,
+        collector=collector,
+        extra_meta={
+            "generated": True,
+            "engine_used": h_res.engine_used,
+            "chord_clash_notes_rescued": h_res.chord_clash_notes_rescued,
+            "midi_guide_path": h_res.midi_guide_path,
+        },
+    )

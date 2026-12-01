@@ -13,8 +13,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.8.1"
-V9_VERSION_TAG = "v9_8_1"
+V9_VERSION = "v9.9.0"
+V9_VERSION_TAG = "v9_9_0"
 
 
 class V9Stage(str, Enum):
@@ -63,6 +63,7 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "hpf_min_hz": (65.0, 110.0),
     "hpf_max_hz": (95.0, 145.0),
     "eq_lowmid_max_cut_db": (0.0, 4.5),
+    "eq_box_pocket_max_db": (0.0, 2.5),
     "eq_notch_cut_db": (0.0, 3.0),
     "eq_dyn_lowmid_range_db": (0.0, 3.0),
     "eq_high_tame_max_cut_db": (0.0, 3.0),
@@ -83,6 +84,9 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "phrase_rider_max_cut_db": (0.0, 3.5),
     # Vocal bus cohesion glue (live Vocal Bus insert)
     "vocal_bus_glue_gr_db": (0.0, 3.0),
+    "vocal_bus_clip_gr_db": (0.0, 2.5),
+    "vocal_bus_clip_knee_db": (2.0, 12.0),
+    "verse_fader_floor_db": (-3.0, 0.0),
     # Section compressor drive & backing-coupled section balance
     "section_drive_scale": (0.0, 0.85),
     "section_drive_max_db": (0.0, 3.0),
@@ -147,6 +151,7 @@ class V9Profile:
     hpf_min_hz: float = 80.0
     hpf_max_hz: float = 105.0
     eq_lowmid_max_cut_db: float = 2.0
+    eq_box_pocket_max_db: float = 1.75
     eq_notch_cut_db: float = 1.4
     eq_dyn_lowmid_range_db: float = 1.5
     eq_high_tame_max_cut_db: float = 1.8
@@ -167,6 +172,9 @@ class V9Profile:
     phrase_rider_max_boost_db: float = 3.0
     phrase_rider_max_cut_db: float = 2.5
     vocal_bus_glue_gr_db: float = 1.5
+    vocal_bus_clip_gr_db: float = 1.4
+    vocal_bus_clip_knee_db: float = 6.0
+    verse_fader_floor_db: float = -1.15
 
     # 3. Section compressor drive & backing-coupled section balance
     section_drive_scale: float = 0.65

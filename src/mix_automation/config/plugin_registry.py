@@ -224,6 +224,13 @@ DEFAULT_PLUGIN_CATALOG: tuple[PluginSpec, ...] = (
         notes="Transparent lead vocal peak limiter (v8/v9 default).",
     ),
     PluginSpec(
+        key="khs_clipper",
+        name="Kilohearts kHs Clipper",
+        role=PluginRole.SATURATOR,
+        path=VST3_ROOT / "Kilohearts" / "kHs Clipper.vst3",
+        notes="Soft-knee vocal bus transient clipper for flat forward vocal pinning.",
+    ),
+    PluginSpec(
         key="uad_la2a",
         name="UAD Teletronix LA-2A Tube Compressor",
         role=PluginRole.OPTICAL_COMPRESSOR,
