@@ -762,11 +762,11 @@ def backing_guided_eq_profile(
 
     # 2. Automatic body/core warmth restoration when vocal (or high chorus) is lean in 180-700 Hz
     body_restore_db = 0.0
-    if body_rel_db < -0.8 and prof.eq_body_restore_max_db > 0.05:
+    if body_rel_db < -1.4 and prof.eq_body_restore_max_db > 0.05:
         body_restore_db = float(
-            np.clip((-0.8 - body_rel_db) * 0.55, 0.45, prof.eq_body_restore_max_db)
+            np.clip((-1.4 - body_rel_db) * 0.50, 0.4, prof.eq_body_restore_max_db)
         )
-        _add_band(275.0, body_restore_db, 0.78, tag="core_body_restore")
+        _add_band(245.0, body_restore_db, 0.85, tag="core_body_restore")
 
     # 2b. Clear muffled / nasal honk buildup (700-1450 Hz) + dynamic nasal stabilizer on belting
     nasal_cut_db = 0.0
@@ -815,20 +815,20 @@ def backing_guided_eq_profile(
     for hz, _prom_db in _pick_peaks(2000.0, 5000.0, 1, 1.0 / 16.0, 1.0, 2.0):
         _add_band(hz, -prof.eq_notch_cut_db, 5.0, tag="uppermid_narrow_ring")
 
-    # 3b. Pro-aligned forward core push (1.6-3.4 kHz -> target -4.0 dB rel core)
+    # 3b. Pro-aligned forward core push (1.6-3.4 kHz -> target -4.2 dB rel core)
     forward_push_db = 0.0
-    if push_rel_db < -4.2 and prof.eq_forward_push_max_db > 0.05:
-        raw_push = (-4.2 - push_rel_db) * 0.85 * sec_push_scale
+    if push_rel_db < -4.5 and prof.eq_forward_push_max_db > 0.05:
+        raw_push = (-4.5 - push_rel_db) * 0.78 * sec_push_scale
         forward_push_db = float(np.clip(raw_push, 0.45, prof.eq_forward_push_max_db))
         push_hz = 2250.0 if section_tag == "verse" else 2450.0
-        _add_band(push_hz, forward_push_db, 0.92, tag="forward_core_push")
+        _add_band(push_hz, forward_push_db, 0.95, tag="forward_core_push")
 
-    # 4. Automatic clean clarity / intelligibility restoration (3-6 kHz -> target -9.2 dB rel core)
+    # 4. Automatic clean clarity / intelligibility restoration (3-6 kHz -> target -9.5 dB rel core)
     clarity_restore_db = 0.0
-    if edge_rel_db < -9.4 and prof.eq_clarity_restore_max_db > 0.05:
-        raw_clar = (-9.4 - edge_rel_db) * 0.72 * sec_push_scale
+    if edge_rel_db < -9.8 and prof.eq_clarity_restore_max_db > 0.05:
+        raw_clar = (-9.8 - edge_rel_db) * 0.65 * sec_push_scale
         clarity_restore_db = float(np.clip(raw_clar, 0.45, prof.eq_clarity_restore_max_db))
-        _add_band(4500.0, clarity_restore_db, 0.92, tag="contour_clarity_restore")
+        _add_band(4500.0, clarity_restore_db, 0.95, tag="contour_clarity_restore")
 
     # 5. Narrow HF metallic ring control (8-14 kHz, strictly surgical Q=5.0)
     for hz, _prom_db in _pick_peaks(8000.0, 14000.0, 1, 1.0 / 48.0, 1.0 / 3.0, 0.8):

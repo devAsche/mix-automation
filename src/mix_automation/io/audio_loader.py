@@ -229,7 +229,10 @@ def _classify_filename_role(stem_name: str) -> str | None:
         return "harmony"
     if any(k in low for k in ("double", "dbl", "ダブル")):
         return "double"
-    if any(k in low for k in ("main", "lead", "メイン")) or re.search(r"(^|[^a-z])vo([^a-z]|$)", low):
+    if any(
+        k in low
+        for k in ("main", "lead", "メイン", "サビ", "aメロ", "bメロ", "cメロ", "落ち", "aデカ", "a小さ")
+    ) or re.search(r"(^|[\s_\-])([12]?[ab]|vo)($|[\s_\-(])", low):
         return "main"
     return None
 

@@ -805,4 +805,30 @@ def test_active_padded_spans_and_wet_return_fader_calibration():
     assert float(np.sqrt(np.mean(scaled**2))) > float(np.sqrt(np.mean(wet_too_quiet**2))) * 1.7
 
 
+def test_formant_mid_spectral_pocket_preserves_side_and_carves_mid():
+    from mix_automation.io.audio_loader import _classify_filename_role
+    from mix_automation.v9.slice_lab import formant_mid_spectral_pocket
+
+    assert _classify_filename_role("心做し開発用 - サビノイズなし") == "main"
+    assert _classify_filename_role("心做し開発用 - Aデカいとこ") == "main"
+    assert _classify_filename_role("心做し開発用 - hamori1") == "harmony"
+    assert _classify_filename_role("心做し開発用 - コーラス") == "choir"
+
+    rng = np.random.default_rng(13)
+    n = SR * 3
+    t = np.arange(n) / SR
+    mid_in = rng.standard_normal(n) * 0.06
+    side_in = rng.standard_normal(n) * 0.05
+    inst = np.stack([mid_in + side_in, mid_in - side_in]).astype(np.float32)
+    voc = (0.14 * np.sin(2.0 * np.pi * 1500.0 * t)).astype(np.float32)
+
+    out = formant_mid_spectral_pocket(inst, voc, SR, max_db=2.5)
+    side_out = 0.5 * (out[0] - out[1])
+    err_db = 10.0 * np.log10((np.sum((side_out - side_in) ** 2) + 1e-20) / (np.sum(side_in**2) + 1e-20))
+    assert err_db < -90.0
+    mid_out = 0.5 * (out[0] + out[1])
+    assert float(np.std(mid_out)) < float(np.std(mid_in))
+
+
+
 

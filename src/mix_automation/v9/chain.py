@@ -831,7 +831,7 @@ def _run_color_eq_slot(
             ("low_gain_db", float(np.clip(low_body_db, 0.0, 2.5))),
             ("mid_freq_hz", 2500.0),
             ("mid_gain_db", float(np.clip(mid_push_db, 0.0, 2.0))),
-            ("high_freq_hz", 7500.0),
+            ("high_freq_hz", 10000.0),
         ):
             if k in plug.parameters:
                 set_vst3_param_strict(plug, k, v)
@@ -897,16 +897,16 @@ def _run_resonance_tamer_slot(
 
     configure_soothe2_precision(
         plug,
-        depth=1.4,
-        sharpness=5.4,
-        selectivity=5.0,
-        attack=1.8,
-        release=1.6,
+        depth=1.8,
+        sharpness=5.2,
+        selectivity=4.8,
+        attack=0.7,
+        release=1.7,
         low_cut_hz=750.0,
         high_cut_hz=13500.0,
-        bite_sens_db=2.5,
-        sibilance_sens_db=4.0,
-        hf_sizzle_sens_db=3.0,
+        bite_sens_db=2.8,
+        sibilance_sens_db=4.2,
+        hf_sizzle_sens_db=3.2,
         mode="soft",
         resolution="high",
     )
@@ -1352,22 +1352,28 @@ def _run_role_lead_chain(
         rack.body_comp,
     )
 
-    # 5. Zero-Latency Analog Core Warmth + Forward Presence + Silky Air (`SlickEQ` Silky)
+    # 5. Zero-Latency Harmonic Core + Adaptive Silky Air (`SlickEQ` Silky, v9.6.0 tone anchor)
     eq_src = eq_cfg.get("source") or {}
     body_rel = float(eq_src.get("body_180_700_rel_db", 0.0))
     air_rel = float(eq_src.get("air_8k_14k_rel_db", -15.0))
-    sec_air_scale = 0.72 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0)
+    sec_air_scale = 0.70 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0)
     low_body_db = (
         float(np.clip((-0.5 - body_rel) * 0.42, 0.4, profile.slick_low_body_max_db))
-        if body_rel < -0.5
-        else (0.45 if rname == "chorus" else 0.0)
+        if (profile.slick_low_body_max_db > 0.05 and body_rel < -0.5)
+        else 0.0
     )
     mid_push_db = (
-        round(profile.slick_mid_push_max_db * (0.45 if rname == "verse" else (0.75 if rname == "prechorus" else 1.0)), 2)
+        round(
+            profile.slick_mid_push_max_db
+            * (0.45 if rname == "verse" else (0.75 if rname == "prechorus" else 1.0)),
+            2,
+        )
+        if profile.slick_mid_push_max_db > 0.05
+        else 0.0
     )
     air_gain_db = (
-        float(np.clip((-14.5 - air_rel) * 0.48 * sec_air_scale, 0.0, profile.slick_air_max_db))
-        if air_rel < -14.5
+        float(np.clip((-15.0 - air_rel) * 0.42 * sec_air_scale, 0.0, profile.slick_air_max_db))
+        if air_rel < -15.0
         else 0.0
     )
     _apply_live_stage(
