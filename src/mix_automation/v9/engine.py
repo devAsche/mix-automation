@@ -226,11 +226,28 @@ def run_v9_automix_for_song(
             }
         )
 
-        lead_clean, _ = v9_chain.v9_lead_clean(lead_raw, SR, log)
-        smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm)
-        lead_front, mask, micro_stats = v9_chain.v9_lead_micro_level(
-            lead_clean, smap, SR, profile, log
+        from mix_automation.v9 import lead_stems as v9_lead_stems
+
+        ind_mains, _ind_skipped = v9_lead_stems.discover_individual_main_stems(
+            list(assets["stems"]), SR, n
         )
+        ind_pre_audios: list[np.ndarray] | None = None
+        if len(ind_mains) >= 2:
+            cleaned_ind, lead_clean, _ = v9_lead_stems.clean_individual_main_stems(
+                ind_mains, SR, log
+            )
+            smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm)
+            ind_pre_audios, lead_front, mask, micro_stats = (
+                v9_lead_stems.micro_level_individual_main_stems(
+                    cleaned_ind, smap, SR, profile, log
+                )
+            )
+        else:
+            lead_clean, _ = v9_chain.v9_lead_clean(lead_raw, SR, log)
+            smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm)
+            lead_front, mask, micro_stats = v9_chain.v9_lead_micro_level(
+                lead_clean, smap, SR, profile, log
+            )
 
         lead_base, eq_cfg, sec_rows, sec_bal_rows, sec_bundle = v9_chain.v9_lead_sculpt_and_comp(
             lead_front,
@@ -245,6 +262,8 @@ def run_v9_automix_for_song(
             collector=collector,
             fast_comp=fast_comp,
             voice=voice,
+            individual_main_stems=ind_mains if len(ind_mains) >= 2 else None,
+            individual_pre_audios=ind_pre_audios,
         )
 
         if not ceq.is_flat(polish_cfg):
@@ -401,6 +420,42 @@ def run_v9_automix_for_song(
     _write(out_dir / "stems" / "inst_work.wav", inst_work, SR, "FLOAT")
     for k, w in sends_placed.items():
         _write(out_dir / "stems" / f"wet_{k}.wav", w, SR, "FLOAT")
+
+    # Save unmerged individual main stems + unbroken phrase clips for zero-overlap Studio One editing!
+    lead_stem_manifest: list[dict[str, Any]] = []
+    if len(ind_mains) >= 2 and ind_pre_audios is not None and sec_bundle.get("multi_stem_lead"):
+        stem_clips = sec_bundle.get("lead_stem_clips") or []
+        for s_obj, s_pre in zip(ind_mains, ind_pre_audios, strict=True):
+            swav = out_dir / "stems" / f"lead_stem_{s_obj.index:02d}_pre.wav"
+            _write(swav, s_pre, SR, "FLOAT")
+            s_clips = [
+                {
+                    "role": c.role,
+                    "start_s": c.start_s,
+                    "end_s": c.end_s,
+                    "pre_trim_db": c.pre_trim_db,
+                    "label": c.label,
+                }
+                for c in stem_clips
+                if c.stem_index == s_obj.index
+            ]
+            lead_stem_manifest.append(
+                {
+                    "index": s_obj.index,
+                    "tag": s_obj.tag,
+                    "source_file": s_obj.source_file,
+                    "pre_wav": str(swav),
+                    "clips": s_clips,
+                }
+            )
+        (out_dir / "v9_lead_stems.json").write_text(
+            json.dumps(
+                {"format": "v9_lead_stems/1", "stems": lead_stem_manifest},
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
 
     aux_manifest_entries: list[dict[str, Any]] = []
     if aux_tracks:

@@ -624,12 +624,13 @@ def _run_level_comp_slot(
     *,
     channel: str = CH_LEAD,
     stage_prefix: str = "lead",
+    use_stereo_bus: bool = False,
 ) -> np.ndarray:
     if plugin_key == "none":
         return x
     pmap = get_plugin_map()
-    actual_key = lead_mono_plugin_key(plugin_key)
-    mono_only = is_mono_only_plugin(actual_key)
+    actual_key = plugin_key if use_stereo_bus else lead_mono_plugin_key(plugin_key)
+    mono_only = False if use_stereo_bus else is_mono_only_plugin(actual_key)
     plug, rec0 = v8_chain.load_stage_plugin(pmap[actual_key])
     if plugin_key == "waves_rcomp":
         y, rec = _calibrate_rcomp(
@@ -668,12 +669,13 @@ def _run_body_comp_slot(
     channel: str = CH_LEAD,
     stage_prefix: str = "lead",
     target_gr_override: float | None = None,
+    use_stereo_bus: bool = False,
 ) -> np.ndarray:
     if plugin_key == "none":
         return x
     pmap = get_plugin_map()
-    actual_key = lead_mono_plugin_key(plugin_key)
-    mono_only = is_mono_only_plugin(actual_key)
+    actual_key = plugin_key if use_stereo_bus else lead_mono_plugin_key(plugin_key)
+    mono_only = False if use_stereo_bus else is_mono_only_plugin(actual_key)
     plug, rec = v8_chain.load_stage_plugin(pmap[actual_key])
     gr_other = float(target_gr_override if target_gr_override is not None else profile.la2a_gr_other_db)
     gr_chorus_tgt = float(target_gr_override if target_gr_override is not None else profile.la2a_gr_chorus_db)
@@ -1037,6 +1039,7 @@ def _run_lead_limiter_slot(
     channel: str = CH_LEAD,
     stage_prefix: str = "lead",
     target_peak_gr_override: float | None = None,
+    use_stereo_bus: bool = False,
 ) -> np.ndarray:
     tgt_gr = float(
         target_peak_gr_override if target_peak_gr_override is not None else profile.lead_limiter_peak_gr_db
@@ -1044,8 +1047,8 @@ def _run_lead_limiter_slot(
     if plugin_key == "none" or tgt_gr <= 0.0:
         return x
     pmap = get_plugin_map()
-    actual_key = lead_mono_plugin_key(plugin_key)
-    mono_only = is_mono_only_plugin(actual_key)
+    actual_key = plugin_key if use_stereo_bus else lead_mono_plugin_key(plugin_key)
+    mono_only = False if use_stereo_bus else is_mono_only_plugin(actual_key)
     spec = pmap.get(actual_key, v8_chain.KHS_LIMITER)
     plug, rec = v8_chain.load_stage_plugin(spec)
     before = v8_chain._snapshot(plug)
@@ -1207,13 +1210,19 @@ def _run_role_lead_chain(
     collector: PresetCollector | None,
     voice: str,
     role_env: np.ndarray | None = None,
+    use_stereo_bus: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Calibrate and render one role's live VST3 chain (`Lead A` / `Lead B` / `Lead C`)."""
     pmap = get_plugin_map()
     ch = ROLE_CHANNEL_NAMES[rname]
     prefix = f"lead_{rname}"
     n = len(lead_staged)
-    active_spans = _active_padded_spans(role_env, n, sr, pad_s=1.5)
+    span_guide = (
+        np.maximum(role_env, (np.abs(lead_staged) > 1e-5).astype(np.float32))
+        if (use_stereo_bus and role_env is not None)
+        else role_env
+    )
+    active_spans = _active_padded_spans(span_guide, n, sr, pad_s=1.5)
 
     # Role-specific dynamics scaling (all derived deterministically from V9Profile)
     if rname == "verse":
@@ -1282,10 +1291,16 @@ def _run_role_lead_chain(
         x_cal = role_slot_fn(x_cal)
         if plugin_key == "none":
             return x_cal, x_full
-        actual_key = lead_mono_plugin_key(plugin_key) if is_mono_role else plugin_key
+        actual_key = (
+            lead_mono_plugin_key(plugin_key) if (is_mono_role and not use_stereo_bus) else plugin_key
+        )
         plug, _ = v8_chain.load_stage_plugin(pmap[actual_key])
         x_full = _run_plug_on_spans(
-            plug, x_full, active_spans, sr, mono_only=is_mono_only_plugin(actual_key)
+            plug,
+            x_full,
+            active_spans,
+            sr,
+            mono_only=False if use_stereo_bus else is_mono_only_plugin(actual_key),
         )
         return x_cal, x_full
 
@@ -1310,6 +1325,7 @@ def _run_role_lead_chain(
             collector,
             channel=ch,
             stage_prefix=prefix,
+            use_stereo_bus=use_stereo_bus,
         ),
         rack.level_comp1,
     )
@@ -1330,6 +1346,7 @@ def _run_role_lead_chain(
             collector,
             channel=ch,
             stage_prefix=prefix,
+            use_stereo_bus=use_stereo_bus,
         ),
         rack.level_comp2,
     )
@@ -1348,6 +1365,7 @@ def _run_role_lead_chain(
             channel=ch,
             stage_prefix=prefix,
             target_gr_override=body_gr,
+            use_stereo_bus=use_stereo_bus,
         ),
         rack.body_comp,
     )
@@ -1448,6 +1466,7 @@ def _run_role_lead_chain(
             channel=ch,
             stage_prefix=prefix,
             target_peak_gr_override=lim_gr,
+            use_stereo_bus=use_stereo_bus,
         ),
         rack.lead_limiter,
     )
@@ -1471,10 +1490,23 @@ def _role_chain_mp_worker(
         str,
         np.ndarray,
         bool,
+        bool,
     ],
 ) -> tuple[str, np.ndarray, dict[str, Any], list[dict[str, Any]], dict[str, bytes], list[Any]]:
     """Isolated multi-core worker running one role chain (bit-identical to serial)."""
-    rname, lead_staged, inst_work, role_rows, sr, profile, rack, voice, role_env, capture = args
+    (
+        rname,
+        lead_staged,
+        inst_work,
+        role_rows,
+        sr,
+        profile,
+        rack,
+        voice,
+        role_env,
+        capture,
+        use_stereo_bus,
+    ) = args
     w_log = v8_chain.StageLog()
     w_col = PresetCollector() if capture else None
     with v8_chain.plugin_cache():
@@ -1490,6 +1522,7 @@ def _role_chain_mp_worker(
             w_col,
             voice,
             role_env=role_env,
+            use_stereo_bus=use_stereo_bus,
         )
     return (
         rname,
@@ -1515,9 +1548,15 @@ def v9_lead_sculpt_and_comp(
     collector: PresetCollector | None = None,
     fast_comp: bool = False,
     voice: str = "ryo",
+    individual_main_stems: list[Any] | None = None,
+    individual_pre_audios: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """v9.5 3-section adaptive lead processing: Verse / Pre-Chorus / Chorus live chains + shared Parallel Crush."""
     from mix_automation.v8.sections import RAMP_BEATS, ramped_steps
+    from mix_automation.v9.lead_stems import (
+        build_role_inputs_from_clips,
+        extract_unbroken_phrase_clips,
+    )
 
     pmap = get_plugin_map()
     n = len(lead_front)
@@ -1546,6 +1585,25 @@ def v9_lead_sculpt_and_comp(
     if not active_roles:
         active_roles = ["verse"]
 
+    multi_stem_lead = bool(
+        individual_main_stems
+        and individual_pre_audios
+        and len(individual_main_stems) >= 2
+    )
+    lead_stem_clips: list[Any] = []
+    role_inputs: dict[str, np.ndarray] = {}
+    if multi_stem_lead and individual_main_stems and individual_pre_audios:
+        lead_stem_clips = extract_unbroken_phrase_clips(
+            individual_main_stems, individual_pre_audios, role_rows, sr
+        )
+        role_inputs = build_role_inputs_from_clips(
+            individual_pre_audios, lead_stem_clips, active_roles, n, sr
+        )
+        # Keep only roles that actually own at least one unbroken clip
+        active_with_clips = [r for r in active_roles if any(c.role == r for c in lead_stem_clips)]
+        if active_with_clips:
+            active_roles = active_with_clips
+
     role_audio: dict[str, np.ndarray] = {}
     role_eq_cfgs: dict[str, dict[str, Any]] = {}
     use_parallel = (
@@ -1559,7 +1617,7 @@ def v9_lead_sculpt_and_comp(
             tasks = [
                 (
                     rname,
-                    lead_staged,
+                    role_inputs[rname] if multi_stem_lead else lead_staged,
                     inst_work,
                     role_rows,
                     sr,
@@ -1568,6 +1626,7 @@ def v9_lead_sculpt_and_comp(
                     voice,
                     role_envs[rname],
                     collector is not None,
+                    multi_stem_lead,
                 )
                 for rname in active_roles
             ]
@@ -1593,7 +1652,7 @@ def v9_lead_sculpt_and_comp(
         for rname in active_roles:
             y_role, eq_r = _run_role_lead_chain(
                 rname,
-                lead_staged,
+                role_inputs[rname] if multi_stem_lead else lead_staged,
                 inst_work,
                 role_rows,
                 sr,
@@ -1603,6 +1662,7 @@ def v9_lead_sculpt_and_comp(
                 collector,
                 voice,
                 role_env=role_envs[rname],
+                use_stereo_bus=multi_stem_lead,
             )
             role_audio[rname] = y_role
             role_eq_cfgs[rname] = eq_r
@@ -1610,10 +1670,13 @@ def v9_lead_sculpt_and_comp(
     # Primary EQ config for backward-compatible top-level report (prefer chorus or first active role)
     primary_eq_cfg = role_eq_cfgs.get("chorus") or role_eq_cfgs[active_roles[0]]
 
-    # Seamless raised-cosine combination of the 3 post-chain role tracks (before post-comp faders)
+    # Combine post-chain role tracks (in multi-stem mode each clip belongs exclusively to 1 bus -> direct sum!)
     lead_pre_fader = np.zeros(n, dtype=np.float64)
     for rname, y_r in role_audio.items():
-        lead_pre_fader += y_r.astype(np.float64) * role_envs[rname].astype(np.float64)
+        if multi_stem_lead:
+            lead_pre_fader += y_r.astype(np.float64)
+        else:
+            lead_pre_fader += y_r.astype(np.float64) * role_envs[rname].astype(np.float64)
     lead_pre_fader_f32 = lead_pre_fader.astype(np.float32)
 
     # 3. Compute post-comp role channel faders (`Lead A` / `Lead B` / `Lead C`) against backing!
@@ -1669,11 +1732,17 @@ def v9_lead_sculpt_and_comp(
                 }
             )
 
-    # Apply post-comp role faders smoothly
-    fader_env_db = np.zeros(n, dtype=np.float64)
-    for rname in active_roles:
-        fader_env_db += role_faders_db[rname] * role_envs[rname].astype(np.float64)
-    lead_dry_faded = (lead_pre_fader * (10.0 ** (fader_env_db / 20.0))).astype(np.float32)
+    # Apply post-comp role faders smoothly (exact 1:1 bus sum in multi-stem mode!)
+    if multi_stem_lead:
+        lead_dry_faded_acc = np.zeros(n, dtype=np.float64)
+        for rname, y_r in role_audio.items():
+            lead_dry_faded_acc += y_r.astype(np.float64) * (10.0 ** (role_faders_db[rname] / 20.0))
+        lead_dry_faded = lead_dry_faded_acc.astype(np.float32)
+    else:
+        fader_env_db = np.zeros(n, dtype=np.float64)
+        for rname in active_roles:
+            fader_env_db += role_faders_db[rname] * role_envs[rname].astype(np.float64)
+        lead_dry_faded = (lead_pre_fader * (10.0 ** (fader_env_db / 20.0))).astype(np.float32)
 
     # 3b. Backing-coupled phrase/word-level distance rider (post-insert, pre-sends -> 1:1 with Studio One .envelopex!)
     lead_dry_ridden, role_auto_s_db, phrase_rider_stats = v9_dsp.compute_phrase_distance_automation(
@@ -1810,6 +1879,8 @@ def v9_lead_sculpt_and_comp(
         "par_comp": {k: v for k, v in par_comp_info.items() if k != "wet"},
         "lead_dry_only": lead_dry_ridden,
         "par_comp_wet": par_comp_info.get("wet"),
+        "multi_stem_lead": multi_stem_lead,
+        "lead_stem_clips": lead_stem_clips,
     }
     return lead_with_par, primary_eq_cfg, role_rows, sec_bal_rows, section_bundle
 

@@ -13,8 +13,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.8.0"
-V9_VERSION_TAG = "v9_8_0"
+V9_VERSION = "v9.8.1"
+V9_VERSION_TAG = "v9_8_1"
 
 
 class V9Stage(str, Enum):

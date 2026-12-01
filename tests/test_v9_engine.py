@@ -981,6 +981,156 @@ def test_v9_harmony_bus_and_per_stem_pan_s1_export(tmp_path):
         assert f'friendlyName="{v9_harmony.BUS_HARMONY}"' in am
 
 
+def test_v9_8_1_unmerged_overlapping_main_stems_and_multilead_s1_export(tmp_path):
+    import itertools
+    import json
+    import zipfile
+    from pathlib import Path
+
+    import soundfile as sf
+
+    from mix_automation.io.song_builder import DEFAULT_S1_PLUGIN_SPECS, create_vstpreset_bytes
+    from mix_automation.v9 import chain as v9_chain
+    from mix_automation.v9 import lead_stems as v9_ls
+    from mix_automation.v9.config import V9_VERSION_TAG
+    from mix_automation.v9.plugin_slots import PresetCollector, V9PluginRack, s1_spec_key_for
+    from mix_automation.v9.s1_export import check_song_v9, export_v9_song
+
+    # Two overlapping main vocal stems (simulating Eva 2:42 overlap between main 1 and main 2!)
+    dur_s = 8.0
+    m1 = _harmonic_voice([(0.5, 2.8, 1.0), (5.2, 7.6, 1.0)], dur_s, f0=220.0)
+    m2 = _harmonic_voice([(2.4, 4.9, 1.0)], dur_s, f0=260.0)  # overlaps m1 on 2.4..2.8s!
+    stems = [
+        v9_ls.IndividualMainStem(1, "main 1", "song - main 1.wav", m1),
+        v9_ls.IndividualMainStem(2, "main 2", "song - main 2.wav", m2),
+    ]
+    role_rows = [
+        {"label": "01_B", "mix_role": "prechorus", "t0": 0.0, "t1": 5.0, "pre_trim_db": 0.5},
+        {"label": "02_C", "mix_role": "chorus", "t0": 5.0, "t1": 8.0, "pre_trim_db": -0.4},
+    ]
+    clips = v9_ls.extract_unbroken_phrase_clips(stems, [m1, m2], role_rows, SR)
+    m1_b = [c for c in clips if c.stem_index == 1 and c.role == "prechorus"]
+    m2_b = [c for c in clips if c.stem_index == 2 and c.role == "prechorus"]
+    m1_c = [c for c in clips if c.stem_index == 1 and c.role == "chorus"]
+    assert len(m1_b) == 1 and len(m2_b) == 1 and len(m1_c) == 1
+    # Overlapping phrases stay on separate stems with full overlap range preserved!
+    assert m1_b[0].end_s > 2.8 and m2_b[0].start_s < 2.4
+    # Adjacent clips of the SAME stem must never overlap each other
+    by_stem: dict[int, list[v9_ls.StemPhraseClip]] = {}
+    for c in clips:
+        by_stem.setdefault(c.stem_index, []).append(c)
+    for sc in by_stem.values():
+        sc.sort(key=lambda x: x.start_s)
+        for a, b in itertools.pairwise(sc):
+            assert a.end_s <= b.start_s + 1e-4
+
+    # Verify Studio One multi-lead Section Group Bus export passes check_song_v9 cleanly
+    v9_dir = tmp_path / "demo_multilead"
+    stems_dir = v9_dir / "stems"
+    stems_dir.mkdir(parents=True)
+    sf.write(str(stems_dir / "lead_pre_chain.wav"), (m1 + m2), SR, subtype="FLOAT")
+    sf.write(str(stems_dir / "lead_dry.wav"), np.stack([m1 + m2, m1 + m2]).T, SR, subtype="FLOAT")
+    sf.write(str(stems_dir / "inst_unmasked.wav"), np.zeros((len(m1), 2), dtype=np.float32), SR, subtype="FLOAT")
+    sf.write(str(stems_dir / "lead_stem_01_pre.wav"), m1, SR, subtype="FLOAT")
+    sf.write(str(stems_dir / "lead_stem_02_pre.wav"), m2, SR, subtype="FLOAT")
+
+    collector = PresetCollector()
+
+    def _add(ch: str, role: str, reg_key: str, meta: dict | None = None) -> None:
+        s1_k = s1_spec_key_for(reg_key)
+        blob = create_vstpreset_bytes(DEFAULT_S1_PLUGIN_SPECS[s1_k].class_id, f"ML_{role}".encode())
+        collector.capture_bytes(ch, role, reg_key, blob, meta=meta)
+
+    for rname in ("prechorus", "chorus"):
+        _add(v9_chain.ROLE_CHANNEL_NAMES[rname], "sculpt_eq", "persistent_q")
+        _add(v9_chain.ROLE_CHANNEL_NAMES[rname], "level_comp1", "waves_rcomp")
+    _add(
+        v9_chain.CH_FX_PLATE,
+        "main_reverb",
+        "rev_plate_140",
+        {"fx_fader_db": -2.0, "sc_duck": {"threshold_db": -24.0, "ratio": 4.5, "attack_ms": 8.0, "release_ms": 140.0}},
+    )
+    _add("メイン", "master_limiter", "wave_breaker")
+    collector.save_to_dir(v9_dir / "s1_presets")
+
+    ls_manifest = {
+        "format": "v9_lead_stems/1",
+        "stems": [
+            {
+                "index": s.index,
+                "tag": s.tag,
+                "source_file": s.source_file,
+                "pre_wav": str(stems_dir / f"lead_stem_{s.index:02d}_pre.wav"),
+                "clips": [
+                    {
+                        "role": c.role,
+                        "start_s": c.start_s,
+                        "end_s": c.end_s,
+                        "pre_trim_db": c.pre_trim_db,
+                        "label": c.label,
+                    }
+                    for c in clips
+                    if c.stem_index == s.index
+                ],
+            }
+            for s in stems
+        ],
+    }
+    (v9_dir / "v9_lead_stems.json").write_text(json.dumps(ls_manifest), encoding="utf-8")
+    (v9_dir / "v9_phrase_automation.json").write_text(
+        json.dumps(
+            {
+                "format": "v9_phrase_automation/1",
+                "tempo_bpm": 120.0,
+                "role_faders_db": {"prechorus": -0.5, "chorus": 0.8},
+                "role_breakpoints_s_db": {
+                    "prechorus": [[0.0, -0.5], [2.5, 0.2], [5.0, -0.5]],
+                    "chorus": [[5.0, 0.8], [6.5, 1.4], [8.0, 0.8]],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (v9_dir / "mix_report.json").write_text(
+        json.dumps(
+            {
+                "song": "DemoMultiLead",
+                "sr": SR,
+                "tempo_bpm": 120.0,
+                "plugin_rack": V9PluginRack().to_dict(),
+                "balance": {"applied_gain_db": -1.0},
+                "space_plan": {"plate_send_db": -16.0},
+                "sections": {
+                    "active_roles": ["prechorus", "chorus"],
+                    "role_faders_db": {"prechorus": -0.5, "chorus": 0.8},
+                    "drive": role_rows,
+                },
+                "stages": [{"stage": "mix_work_gain", "gain_db": 1.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    exp = export_v9_song(v9_dir, mode="live", load_presets_check=False)
+    assert exp["check_issues"] == []
+    assert check_song_v9(exp["song"], load_presets=False) == []
+    assert f"{V9_VERSION_TAG}_live_3sec_sc_auto_multilead.song" in exp["song"]
+    assert len(exp["multi_stem_lead_tracks"]) == 3  # Lead B [1] main 1, Lead B [2] main 2, Lead C [1] main 1
+
+    with zipfile.ZipFile(exp["song"]) as z:
+        am = z.read("Devices/audiomixer.xml").decode("utf-8")
+        assert 'label="Lead B [1] main 1"' in am
+        assert 'label="Lead B [2] main 2"' in am
+        assert '<AudioGroupChannel' in am and 'label="Lead B (Pre-Chorus)"' in am
+        assert am.count("/AudioInput01") == 2  # Lead B Bus + Lead C Bus sidechain sends
+        # Pure unmerged WAVs exist for main 1 and main 2 independently
+        media_dir = Path(exp["out_dir"]) / "s1_media"
+        assert (media_dir / "Lead_01_main_1.wav").exists()
+        assert (media_dir / "Lead_02_main_2.wav").exists()
+        assert not (media_dir / "Vocal_Lead.wav").exists()
+
+
+
 
 
 

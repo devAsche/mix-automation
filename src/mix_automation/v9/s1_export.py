@@ -46,6 +46,7 @@ from mix_automation.v8 import s1_export as v8_s1
 from mix_automation.v8 import s1_preset as sp
 from mix_automation.v9 import chain as v9_chain
 from mix_automation.v9 import harmony as v9_harmony
+from mix_automation.v9 import lead_stems as v9_lead_stems
 from mix_automation.v9 import s1_automation as v9_auto
 from mix_automation.v9.config import V9_VERSION_TAG
 from mix_automation.v9.plugin_slots import (
@@ -126,6 +127,7 @@ class BusChannelSpec:
     dest_label: str = v8_s1.MASTER_LABEL
     solo_safe: bool = False
     inserts: tuple[tuple[str, str], ...] = ()  # (s1_spec_key, preset_path)
+    sends: tuple[SendSpec, ...] = ()
     sc_comp: tuple[str, str, str] | None = None  # (fx_uid, dev_uid, preset_path)
 
 
@@ -358,13 +360,21 @@ def _bus_channel_xml(b: BusChannelSpec, idx: int, specs: dict[str, Any]) -> str:
         )
     ins = "\n".join([*slots, '\t\t\t\t\t<Attributes x:id="Presets" pname="デフォルト" dirty="0"/>'])
     gain_lin = _db_to_s1_fader_gain(b.gain_db)
-    sends_block = (
-        '\t\t\t\t<Attributes x:id="Sends">\n'
-        '\t\t\t\t\t<Attributes x:id="Presets" pname="デフォルト" dirty="0"/>\n'
-        "\t\t\t\t</Attributes>\n"
-        if b.kind == "AudioGroupChannel"
-        else ""
-    )
+    if b.kind == "AudioGroupChannel":
+        bus_send_blocks = [
+            f'\t\t\t\t\t<Attributes name="Send{i + 1:02d}" bypass="0" prefader="0" '
+            f'level="{_db_to_s1_fader_gain(s.level_db)}" pan="0.5">\n'
+            f'\t\t\t\t\t\t<Connection x:id="destination" objectID="{s.dest_uid}/{s.dest_port}" '
+            f'friendlyName="{v8_s1._attr(s.dest_label)}"/>\n'
+            f"\t\t\t\t\t</Attributes>"
+            for i, s in enumerate(b.sends)
+        ]
+        bus_sends_inner = "\n".join(
+            [*bus_send_blocks, '\t\t\t\t\t<Attributes x:id="Presets" pname="デフォルト" dirty="0"/>']
+        )
+        sends_block = f'\t\t\t\t<Attributes x:id="Sends">\n{bus_sends_inner}\n\t\t\t\t</Attributes>\n'
+    else:
+        sends_block = ""
     return (
         f'\t\t\t<{b.kind} gain="{gain_lin}" pan="0.5" name="Channel{idx:02d}" '
         f'label="{v8_s1._attr(b.label)}" mute="0" solo="0" soloSafe="{int(b.solo_safe)}" color="{b.color}">\n'
@@ -846,16 +856,30 @@ def export_v9_song(
     media = out / "s1_media"
     media.mkdir(parents=True, exist_ok=True)
 
+    # Optional unmerged multi-stem lead manifest (prevents baking overlapping main 1/2/3 takes!)
+    lead_stems_entries: list[dict[str, Any]] = []
+    lead_stems_json_path = d / "v9_lead_stems.json"
+    if lead_stems_json_path.exists():
+        raw_ls = json.loads(lead_stems_json_path.read_text(encoding="utf-8"))
+        lead_stems_entries = raw_ls.get("stems") or []
+    active_roles_preview = [
+        r
+        for r in ((rep.get("sections") or {}).get("active_roles") or [])
+        if v9_chain.ROLE_CHANNEL_NAMES.get(r) in inserts_by_ch
+    ]
+    is_multi_stem_lead = bool(active_roles_preview and len(lead_stems_entries) >= 2)
+
     files: dict[str, Path] = {}
-    # 1. Vocal Lead is a TRUE 1-channel Mono track entering its live chain at -18 dBFS
-    p_lead = media / f"{v8_s1._env_dir(TRACK_LEAD)}.wav"
-    sf.write(
-        str(p_lead),
-        lead_pre_mono * np.float32(10.0 ** (vbus_resid_db / 20.0)),
-        sr,
-        subtype="FLOAT",
-    )
-    files[TRACK_LEAD] = p_lead
+    # 1. Single-stem Vocal Lead WAV (skipped in multi-stem mode where each unmerged stem has its own WAV)
+    if not is_multi_stem_lead:
+        p_lead = media / f"{v8_s1._env_dir(TRACK_LEAD)}.wav"
+        sf.write(
+            str(p_lead),
+            lead_pre_mono * np.float32(10.0 ** (vbus_resid_db / 20.0)),
+            sr,
+            subtype="FLOAT",
+        )
+        files[TRACK_LEAD] = p_lead
 
     # 2. Optional baked DSP delay only when user explicitly chose delay="dsp_delay"
     dsp_delay_wav = stems_dir / "wet_delay.wav"
@@ -1009,7 +1033,121 @@ def export_v9_song(
     live_tracks: list[LiveTrackSpec] = []
     role_sends_report: dict[str, list[dict[str, Any]]] = {}
     auto_points_report: dict[str, int] = {}
-    if is_3sec_mode:
+    multi_stem_report: list[dict[str, Any]] = []
+    if is_multi_stem_lead:
+        role_faders = (rep.get("sections") or {}).get("role_faders_db") or {}
+        # Write each unmerged original main stem WAV ONCE into s1_media/ (pure single-take Mono!)
+        stem_media_wavs: dict[int, Path] = {}
+        for entry in lead_stems_entries:
+            s_idx = int(entry.get("index", 0))
+            s_tag = str(entry.get("tag") or f"main_{s_idx}")
+            pre_src = Path(str(entry.get("pre_wav") or ""))
+            if not pre_src.exists():
+                pre_src = stems_dir / f"lead_stem_{s_idx:02d}_pre.wav"
+            if not pre_src.exists():
+                continue
+            s_mono = _fit_mono(_read_mono(pre_src))
+            slug_tag = v8_s1._env_dir(s_tag)
+            wav_stem_name = f"Lead_{s_idx:02d}_{slug_tag}" if slug_tag else f"Lead_{s_idx:02d}"
+            p_stem = media / f"{wav_stem_name}.wav"
+            sf.write(
+                str(p_stem),
+                s_mono * np.float32(10.0 ** (vbus_resid_db / 20.0)),
+                sr,
+                subtype="FLOAT",
+            )
+            stem_media_wavs[s_idx] = p_stem
+            files[f"Lead Stem [{s_idx}] ({s_tag})"] = p_stem
+
+        for rname in active_roles:
+            ch_lbl = v9_chain.ROLE_CHANNEL_NAMES[rname]
+            r_ins = tuple((x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(ch_lbl, []))
+            r_sends: list[SendSpec] = []
+            for fx_label, _fx_col in FX_CHANNEL_ORDER:
+                if fx_label not in fx_uid_by_label:
+                    continue
+                lv_db = _role_send_level_db(fx_label, rname, rep, inserts_by_ch)
+                r_sends.append(
+                    SendSpec(dest_uid=fx_uid_by_label[fx_label], dest_label=fx_label, level_db=lv_db)
+                )
+            r_sends.extend(sc_sends)
+            role_sends_report[ch_lbl] = [
+                {"dest": s.dest_label, "level_db": round(s.level_db, 2), "port": s.dest_port}
+                for s in r_sends
+            ]
+
+            role_fdr_db = float(np.clip(float(role_faders.get(rname, 0.0)), -12.0, 6.0))
+            role_bus_uid = v8_s1._uid()
+            group_buses.append(
+                BusChannelSpec(
+                    kind="AudioGroupChannel",
+                    uid=role_bus_uid,
+                    label=ch_lbl,
+                    color=ROLE_TRACK_COLORS.get(rname, "FFDD6105"),
+                    gain_db=role_fdr_db,
+                    dest_uid=vbus_uid,
+                    dest_label=BUS_VOCAL,
+                    solo_safe=False,
+                    inserts=r_ins,
+                    sends=tuple(r_sends),
+                )
+            )
+
+            # Child lanes receive delta automation centered around 0.0 dB (Section Bus holds role_fdr_db)
+            pts_s = role_auto_s_db.get(rname)
+            delta_env_bytes: bytes | None = None
+            auto_on = False
+            if pts_s:
+                pts_beats = [(t_s / spb, db_v - role_fdr_db) for t_s, db_v in pts_s]
+                delta_env_bytes = v9_auto.encode_envelopex(pts_beats)
+                auto_on = True
+
+            short_r = v9_lead_stems.ROLE_SHORT_PREFIX.get(rname, "Lead")
+            for entry in lead_stems_entries:
+                s_idx = int(entry.get("index", 0))
+                if s_idx not in stem_media_wavs:
+                    continue
+                role_clips = [
+                    ClipEventSpec(
+                        start_s=max(0.0, min(float(c["start_s"]), dur_s)),
+                        end_s=max(0.0, min(float(c["end_s"]), dur_s)),
+                        gain_db=float(np.clip(float(c.get("pre_trim_db", 0.0)), -6.0, 6.0)),
+                        label=str(c.get("label") or f"{rname}_{s_idx}"),
+                    )
+                    for c in (entry.get("clips") or [])
+                    if c.get("role") == rname and float(c["end_s"]) - float(c["start_s"]) >= 0.08
+                ]
+                if not role_clips:
+                    continue
+                s_tag = str(entry.get("tag") or f"main {s_idx}")
+                lane_name = f"{short_r} [{s_idx}] {s_tag}"
+                if auto_on and pts_s:
+                    auto_points_report[lane_name] = len(pts_s)
+                live_tracks.append(
+                    LiveTrackSpec(
+                        name=lane_name,
+                        wav=stem_media_wavs[s_idx],
+                        color=ROLE_TRACK_COLORS.get(rname, "FFDD6105"),
+                        stereo=False,
+                        gain_db=0.0,
+                        dest_uid=role_bus_uid,
+                        dest_label=ch_lbl,
+                        inserts=(),
+                        sends=(),
+                        events=tuple(role_clips),
+                        automation_read=auto_on,
+                        volume_envelopex=delta_env_bytes,
+                    )
+                )
+                multi_stem_report.append(
+                    {
+                        "track": lane_name,
+                        "dest_bus": ch_lbl,
+                        "source_file": entry.get("source_file"),
+                        "clips": len(role_clips),
+                    }
+                )
+    elif is_3sec_mode:
         role_faders = (rep.get("sections") or {}).get("role_faders_db") or {}
         for rname in active_roles:
             ch_lbl = v9_chain.ROLE_CHANNEL_NAMES[rname]
@@ -1219,6 +1357,8 @@ def export_v9_song(
         suffix = "live_3sec_sc_auto" if (has_sc and has_auto) else "live_3sec_mono"
     else:
         suffix = "live_mono"
+    if is_multi_stem_lead:
+        suffix += "_multilead"
     if has_harm:
         suffix += "_harm"
     name = f"{slug}_{tag}_{suffix}" if tag == EXPORT_TAG else f"{slug}_{tag}"
@@ -1275,6 +1415,7 @@ def export_v9_song(
         },
         "sidechain_ducking": sc_report,
         "phrase_automation_points": auto_points_report,
+        "multi_stem_lead_tracks": multi_stem_report,
         "harmony_bus_tracks": aux_tracks_report,
         "lead_sends": (
             role_sends_report
