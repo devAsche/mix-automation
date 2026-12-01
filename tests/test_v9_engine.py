@@ -42,12 +42,14 @@ def _harmonic_voice(
 
 def test_v9_default_profile_passes_guardrails():
     prof = validate_v9_profile(V9Profile())
-    assert prof.inst_unmask_max_db <= 1.5
-    assert prof.rcomp_release_ms >= 50.0
-    assert prof.rcomp1_gr_db <= 3.5 and prof.rcomp2_gr_db <= 3.5
-    assert prof.doubler_max_send_db <= -14.5
+    assert prof.inst_unmask_max_db <= 2.5
+    assert prof.rcomp_release_ms >= 40.0
+    assert prof.rcomp1_attack_ms < prof.rcomp_attack_ms  # fast peak-catch -> articulation-safe body
+    assert prof.rcomp1_gr_db <= 4.5 and prof.rcomp2_gr_db <= 4.5
+    assert prof.doubler_max_send_db <= -9.5
     assert prof.eq_punch_db == 0.0
-    assert prof.vocal_target_offset_lu < 0.0
+    assert prof.vocal_target_offset_lu > 0.5
+    assert prof.eq_body_restore_max_db > 0.0
 
 
 def test_v9_guardrails_reject_runaway_values():
@@ -158,14 +160,14 @@ def test_balance_sections_to_backing_fixes_chorus_burial_and_verse_float():
     assert c_vi > v_vi - 0.5
 
 
-def test_backing_guided_eq_finds_resonances_never_boosts_and_validates():
+def test_backing_guided_eq_finds_resonances_preserves_body_and_validates():
     rng = np.random.default_rng(99)
     t = np.arange(8 * SR) / SR
     base = sum(np.sin(2.0 * np.pi * 220.0 * k * t) / (k**1.2) for k in range(1, 25))
     voice = (
         0.08 * base
-        + 0.07 * np.sin(2.0 * np.pi * 3200.0 * t)
-        + 0.03 * np.sin(2.0 * np.pi * 9200.0 * t)
+        + 0.09 * np.sin(2.0 * np.pi * 3200.0 * t)
+        + 0.04 * np.sin(2.0 * np.pi * 9200.0 * t)
         + 0.005 * rng.standard_normal(len(t))
     ).astype(np.float32)
     sos_dark = signal.butter(2, 2500.0, btype="lowpass", fs=SR, output="sos")
@@ -177,12 +179,45 @@ def test_backing_guided_eq_finds_resonances_never_boosts_and_validates():
 
     bands = validated["bands"]
     assert bands[0]["type"] == "Highpass"
-    assert 90.0 <= bands[0]["frequency_hz"] <= 125.0
-    assert all(b["gain_db"] <= 0.0 for b in bands)
+    assert 80.0 <= bands[0]["frequency_hz"] <= 105.0
     freqs = [b["frequency_hz"] for b in bands if b["type"] == "Peaking" and b["gain_db"] < 0]
     assert any(abs(np.log2(f / 3200.0)) < 0.15 for f in freqs)
     assert any(abs(np.log2(f / 9200.0)) < 0.10 for f in freqs)
-    assert any(b["extra"].get("dynamic") is True for b in bands)
+
+    # Thin high-register chorus voice must trigger core_body_restore (never hollow out!)
+    thin_voice = (
+        0.10 * np.sin(2.0 * np.pi * 1000.0 * t)
+        + 0.05 * np.sin(2.0 * np.pi * 2000.0 * t)
+        + 0.004 * rng.standard_normal(len(t))
+    ).astype(np.float32)
+    cfg_thin = v9_dsp.backing_guided_eq_profile(thin_voice, inst, SR, section_tag="chorus")
+    tags = [p["tag"] for p in cfg_thin["source"]["peaks"]]
+    assert "core_body_restore" in tags
+    assert cfg_thin["source"]["body_restore_db"] > 0.5
+
+
+def test_classify_section_roles_separates_verse_prechorus_and_chorus():
+    lead = _harmonic_voice(
+        [(0.5, 9.5, 0.5), (10.5, 19.5, 0.8), (20.5, 29.5, 1.5), (30.5, 39.5, 0.4)], 40.0
+    )
+    spans = [
+        (0.0, 10.0, "01_Verse_PreChorus"),
+        (10.0, 20.0, "02_Verse_PreChorus"),
+        (20.0, 30.0, "03_Chorus"),
+        (30.0, 40.0, "04_Quiet_Bridge_Verse"),
+    ]
+    smap = sections.build_section_map_from_spans(lead, SR, 120.0, spans)
+    rng = np.random.default_rng(7)
+    inst = rng.standard_normal((2, len(lead))).astype(np.float32) * 0.04
+    inst[:, 10 * SR : 20 * SR] *= 1.4
+    inst[:, 20 * SR : 30 * SR] *= 2.0
+
+    rows, envs = v9_dsp.classify_section_roles(lead, inst, smap, SR, tempo_bpm=120.0)
+    assert [r["mix_role"] for r in rows] == ["verse", "prechorus", "chorus", "verse"]
+    wsum = envs["verse"] + envs["prechorus"] + envs["chorus"]
+    assert np.allclose(wsum, 1.0, atol=1e-4)
+    # Pre-comp trim should normalize quiet sections up and loud chorus down toward -18 dBFS
+    assert rows[3]["pre_trim_db"] > rows[2]["pre_trim_db"] + 3.0
 
 
 def test_reversible_punch_eq_only_lifts_target_midband():
@@ -218,7 +253,7 @@ def test_adaptive_mid_unmask_preserves_side_and_caps_mid_cut():
     vocal[m] = (0.15 * np.sin(2.0 * np.pi * 1800.0 * t[m])).astype(np.float32)
 
     out, stats = v9_dsp.adaptive_mid_unmask(inst, vocal, SR, max_db=5.0)
-    assert stats["max_db"] == pytest.approx(1.5)
+    assert stats["max_db"] == pytest.approx(2.5)
 
     side_out = 0.5 * (out[0] - out[1])
     side_err_db = 10.0 * np.log10(
@@ -238,7 +273,7 @@ def test_adaptive_mid_unmask_preserves_side_and_caps_mid_cut():
         np.mean(m_out_bp[int(0.2 * SR) : int(0.8 * SR)] ** 2)
         / np.mean(m_in_bp[int(0.2 * SR) : int(0.8 * SR)] ** 2)
     )
-    assert -1.7 <= sing_diff_db <= -0.4
+    assert -2.8 <= sing_diff_db <= -0.8
     assert abs(sil_diff_db) < 0.15
 
 
@@ -473,11 +508,121 @@ def test_v9_live_song_export_builds_full_vst3_inserts_fx_buses_and_split_clips(t
     spk = next(e for e in lead_ch if e.get(sp.XID) == "speakerType")
     assert spk.get("type") == "Mono"
     assert sf.info(exp["tracks"][v9_chain.CH_LEAD]).channels == 1
-    assert "v9_4_1_live_mono.song" in exp["song"]
-    # Nonlinear parallel FX must be sent at 0 dB and blended via their FX faders
-    sends_by_dest = {s["dest"]: s["level_db"] for s in exp["lead_sends"]}
-    assert sends_by_dest[v9_chain.CH_FX_PAR_COMP] == pytest.approx(0.0)
-    assert sends_by_dest[v9_chain.CH_FX_MID_SAT] == pytest.approx(0.0)
-    assert exp["fx_faders_db"][v9_chain.CH_FX_PAR_COMP] == pytest.approx(-16.5)
-    assert exp["fx_faders_db"][v9_chain.CH_FX_MID_SAT] == pytest.approx(-17.0)
+    from mix_automation.v9.config import V9_VERSION_TAG
+
+    assert f"{V9_VERSION_TAG}_live_mono.song" in exp["song"]
+
+
+def test_v9_live_3sec_song_export_builds_verse_prechorus_chorus_tracks(tmp_path):
+    import json
+
+    import soundfile as sf
+
+    from mix_automation.io.song_builder import DEFAULT_S1_PLUGIN_SPECS, create_vstpreset_bytes
+    from mix_automation.v8 import s1_preset as sp
+    from mix_automation.v9 import chain as v9_chain
+    from mix_automation.v9.config import V9_VERSION_TAG
+    from mix_automation.v9.plugin_slots import PresetCollector, V9PluginRack, s1_spec_key_for
+    from mix_automation.v9.s1_export import check_song_v9, export_v9_song
+
+    v9_dir = tmp_path / "demo_v95"
+    stems = v9_dir / "stems"
+    stems.mkdir(parents=True)
+    n = SR * 12
+    stereo = np.zeros((2, n), dtype=np.float32)
+    stereo[0, :SR] = 0.05
+    stereo[1, :SR] = 0.05
+    for fname in ("lead_pre_chain.wav", "lead_dry.wav", "lead_raw_backup.wav", "inst_unmasked.wav", "inst_work.wav"):
+        sf.write(str(stems / fname), stereo.T, SR, subtype="FLOAT")
+
+    collector = PresetCollector()
+
+    def _add(ch: str, role: str, reg_key: str, meta: dict | None = None) -> None:
+        s1_k = s1_spec_key_for(reg_key)
+        blob = create_vstpreset_bytes(DEFAULT_S1_PLUGIN_SPECS[s1_k].class_id, f"STATE_{role}".encode())
+        collector.capture_bytes(ch, role, reg_key, blob, meta=meta)
+
+    for rname in ("verse", "prechorus", "chorus"):
+        ch = v9_chain.ROLE_CHANNEL_NAMES[rname]
+        _add(ch, "sculpt_eq", "persistent_q")
+        _add(ch, "level_comp1", "waves_rcomp_mono")
+        _add(ch, "level_comp2", "waves_rcomp_mono")
+        _add(ch, "body_comp", "uad_la2a")
+        _add(ch, "color_eq", "slick_eq")
+        _add(ch, "deesser", "rx10_deess")
+        _add(ch, "lead_limiter", "khs_limiter")
+        _add(ch, "user_polish_eq", "persistent_q")
+
+    _add(
+        v9_chain.CH_FX_PAR_COMP,
+        "parallel_comp",
+        "waves_cla76",
+        {"live_send_db": -11.5, "role_sends_db": {"verse": -6.7, "prechorus": -2.7, "chorus": 0.0}},
+    )
+    _add(
+        v9_chain.CH_FX_DOUBLER,
+        "doubler",
+        "vocal_doubler",
+        {"role_sends_db": {"verse": -20.0, "prechorus": -15.5, "chorus": -12.5}},
+    )
+    _add(v9_chain.CH_FX_DOUBLER, "doubler_post_eq", "persistent_q")
+    _add(
+        v9_chain.CH_FX_PLATE,
+        "main_reverb",
+        "exponential_r2",
+        {"role_sends_db": {"verse": -20.0, "prechorus": -18.0, "chorus": -16.0}},
+    )
+    _add(v9_chain.CH_FX_PLATE, "plate_post_eq", "persistent_q")
+    _add(v9_chain.CH_MASTER, "master_saturator", "saturation_knob")
+    _add(v9_chain.CH_MASTER, "master_glue", "vca_compressor")
+    _add(v9_chain.CH_MASTER, "master_limiter", "wave_breaker")
+    collector.save_to_dir(v9_dir / "s1_presets")
+
+    rep = {
+        "song": "Demo3Sec",
+        "sr": SR,
+        "tempo_bpm": 120.0,
+        "plugin_rack": V9PluginRack().to_dict(),
+        "balance": {"applied_gain_db": -1.5},
+        "space_plan": {"doubler_send_db": -13.5, "room_send_db": -15.5, "plate_send_db": -16.0, "delay_send_db": -21.0},
+        "sections": {
+            "active_roles": ["verse", "prechorus", "chorus"],
+            "role_faders_db": {"verse": -0.5, "prechorus": 0.0, "chorus": 0.8},
+            "drive": [
+                {"label": "01_A", "mix_role": "verse", "t0": 0.0, "t1": 4.0, "pre_trim_db": 2.5},
+                {"label": "02_B", "mix_role": "prechorus", "t0": 4.0, "t1": 8.0, "pre_trim_db": 0.5},
+                {"label": "03_C", "mix_role": "chorus", "t0": 8.0, "t1": 12.0, "pre_trim_db": -1.2},
+            ],
+        },
+        "stages": [{"stage": "mix_work_gain", "gain_db": 1.8}],
+    }
+    (v9_dir / "mix_report.json").write_text(json.dumps(rep), encoding="utf-8")
+
+    exp = export_v9_song(v9_dir, mode="live", load_presets_check=False)
+    assert exp["mode"] == "live_3sec"
+    assert exp["check_issues"] == []
+    assert f"{V9_VERSION_TAG}_live_3sec_mono.song" in exp["song"]
+    assert check_song_v9(exp["song"], load_presets=False) == []
+    assert set(exp["lead_tracks"]) == {
+        v9_chain.CH_LEAD_VERSE,
+        v9_chain.CH_LEAD_PRECHORUS,
+        v9_chain.CH_LEAD_CHORUS,
+    }
+    members = sp.read_song_members(exp["song"])
+    mixer = sp.parse_s1_xml(members["Devices/audiomixer.xml"])
+    ins = sp.channel_inserts(mixer)
+    for rname in ("verse", "prechorus", "chorus"):
+        ch_lbl = v9_chain.ROLE_CHANNEL_NAMES[rname]
+        assert len(ins[ch_lbl]) == 8
+        ch = next(c for c in mixer.iter("AudioTrackChannel") if c.get("label") == ch_lbl)
+        spk = next(e for e in ch if e.get(sp.XID) == "speakerType")
+        assert spk.get("type") == "Mono"
+    # Verify section-differentiated sends: Chorus drives Parallel Comp at 0 dB, Verse/Pre lower!
+    chorus_sends = {s["dest"]: s["level_db"] for s in exp["lead_sends"][v9_chain.CH_LEAD_CHORUS]}
+    verse_sends = {s["dest"]: s["level_db"] for s in exp["lead_sends"][v9_chain.CH_LEAD_VERSE]}
+    assert chorus_sends[v9_chain.CH_FX_PAR_COMP] == pytest.approx(0.0)
+    assert verse_sends[v9_chain.CH_FX_PAR_COMP] == pytest.approx(-6.7)
+    assert chorus_sends[v9_chain.CH_FX_DOUBLER] > verse_sends[v9_chain.CH_FX_DOUBLER] + 5.0
+    assert chorus_sends[v9_chain.CH_FX_PLATE] > verse_sends[v9_chain.CH_FX_PLATE] + 3.0
+    assert exp["fx_faders_db"][v9_chain.CH_FX_PAR_COMP] == pytest.approx(-11.5)
 

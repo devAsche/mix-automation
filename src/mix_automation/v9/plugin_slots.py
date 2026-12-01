@@ -83,13 +83,13 @@ class V9PluginRack:
     level_comp2: str = "waves_rcomp"
     parallel_comp: str = "waves_cla76"
     body_comp: str = "uad_la2a"
-    color_eq: str = "none"
+    color_eq: str = "slick_eq"
     deesser: str = "rx10_deess"
-    mid_saturator: str = "saturation_knob"
+    mid_saturator: str = "none"
     lead_limiter: str = "khs_limiter"
     doubler: str = "vocal_doubler"
     room_reverb: str = "phoenix_verb"
-    main_reverb: str = "rev_plate_140"
+    main_reverb: str = "exponential_r2"
     delay: str = "khs_dual_delay"
     master_saturator: str = "saturation_knob"
     master_glue: str = "vca_compressor"
@@ -118,7 +118,10 @@ V9_RACK_PRESETS: dict[str, V9PluginRack] = {
         level_comp2="waves_c1",
         parallel_comp="waves_cla76",
         body_comp="waves_cla3a",
+        color_eq="slick_eq",
+        mid_saturator="none",
         lead_limiter="waves_l1",
+        main_reverb="exponential_r2",
         delay="khs_dual_delay",
     ),
     "ballad_silky": V9PluginRack(
@@ -128,7 +131,7 @@ V9_RACK_PRESETS: dict[str, V9PluginRack] = {
         body_comp="uad_la2a",
         color_eq="slick_eq",
         deesser="soothe2",
-        mid_saturator="saturation_knob",
+        mid_saturator="none",
         lead_limiter="khs_limiter",
         main_reverb="exponential_r2",
         delay="waves_h_delay",
@@ -138,11 +141,11 @@ V9_RACK_PRESETS: dict[str, V9PluginRack] = {
         level_comp2="vca_compressor",
         parallel_comp="waves_cla76",
         body_comp="waves_cla3a",
-        color_eq="none",
+        color_eq="slick_eq",
         deesser="rx10_deess",
-        mid_saturator="saturation_knob",
+        mid_saturator="none",
         lead_limiter="waves_l1",
-        main_reverb="rev_plate_140",
+        main_reverb="exponential_r2",
         delay="khs_dual_delay",
     ),
     "fast_vca": V9PluginRack(
@@ -150,12 +153,13 @@ V9_RACK_PRESETS: dict[str, V9PluginRack] = {
         level_comp2="none",
         parallel_comp="none",
         body_comp="uad_la2a",
+        color_eq="slick_eq",
         deesser="rx10_deess",
-        mid_saturator="saturation_knob",
+        mid_saturator="none",
         lead_limiter="khs_limiter",
         doubler="vocal_doubler",
         room_reverb="phoenix_verb",
-        main_reverb="rev_plate_140",
+        main_reverb="exponential_r2",
         delay="khs_dual_delay",
     ),
 }

@@ -159,8 +159,15 @@ def _read_mono(path: Path) -> np.ndarray:
     return np.mean(a, axis=1, dtype=np.float32)
 
 
+ROLE_TRACK_COLORS: dict[str, str] = {
+    "verse": "FFE67E22",
+    "prechorus": "FFE74C3C",
+    "chorus": "FFDD6105",
+}
+
+
 def _section_clip_events(report: dict[str, Any], total_dur_s: float) -> tuple[ClipEventSpec, ...]:
-    """Build split timeline AudioEvents carrying v9 section balance adjustments."""
+    """Build split timeline AudioEvents carrying v9 section balance adjustments (legacy 1-track)."""
     secs = report.get("sections", {})
     table = secs.get("table") or []
     bal_rows = secs.get("balance") or []
@@ -177,6 +184,39 @@ def _section_clip_events(report: dict[str, Any], total_dur_s: float) -> tuple[Cl
         adj = float(np.clip(bal_by_lbl.get(lbl, 0.0), -4.0, 4.0))
         out.append(ClipEventSpec(start_s=t0, end_s=t1, gain_db=adj, label=f"Lead_{lbl}"))
     return tuple(out)
+
+
+def _role_clip_events(
+    report: dict[str, Any], role_name: str, total_dur_s: float
+) -> tuple[ClipEventSpec, ...]:
+    """Build split timeline AudioEvents belonging strictly to `role_name` with PRE-comp input trim."""
+    drive_rows = (report.get("sections") or {}).get("drive") or []
+    out: list[ClipEventSpec] = []
+    for row in drive_rows:
+        if row.get("mix_role") != role_name:
+            continue
+        t0 = max(0.0, min(float(row.get("t0", 0.0)), total_dur_s))
+        t1 = max(t0, min(float(row.get("t1", total_dur_s)), total_dur_s))
+        if t1 - t0 < 0.08:
+            continue
+        lbl = str(row.get("label", role_name))
+        pre_trim = float(np.clip(float(row.get("pre_trim_db") or 0.0), -6.0, 6.0))
+        out.append(ClipEventSpec(start_s=t0, end_s=t1, gain_db=pre_trim, label=f"{role_name}_{lbl}"))
+    return tuple(out)
+
+
+def _role_send_level_db(
+    channel: str,
+    role_name: str,
+    report: dict[str, Any],
+    inserts_by_ch: dict[str, list[CapturedInsert]],
+) -> float:
+    """Resolve section-specific post-fader send level (dB) from a role track to an FX channel."""
+    for ins in inserts_by_ch.get(channel, []):
+        rmap = ins.meta.get("role_sends_db")
+        if isinstance(rmap, dict) and role_name in rmap:
+            return float(np.clip(float(rmap[role_name]), -36.0, 0.0))
+    return _live_send_level_db(channel, report, inserts_by_ch)
 
 
 def _live_send_level_db(
@@ -748,12 +788,12 @@ def export_v9_song(
     for lst in inserts_by_ch.values():
         lst.sort(key=lambda x: x.slot)
 
-    # Optional explicit user correction_cfg overrides the final User Polish Persistent Q slot
+    # Optional explicit user correction_cfg overrides the final User Polish Persistent Q slot(s)
     if correction_cfg is not None:
-        lead_list = inserts_by_ch.get(TRACK_LEAD, [])
-        polish = next((x for x in lead_list if x.role == "user_polish_eq"), None)
-        if polish is not None:
-            captured_presets[polish.preset_rel_path] = v8_s1.correction_state(correction_cfg)
+        for ch_list in inserts_by_ch.values():
+            for ins in ch_list:
+                if ins.role == "user_polish_eq":
+                    captured_presets[ins.preset_rel_path] = v8_s1.correction_state(correction_cfg)
 
     stems_dir = d / "stems"
     lead_pre_mono = _read_mono(pre_chain_wav)
@@ -840,15 +880,22 @@ def export_v9_song(
     ]
 
     fx_channels: list[BusChannelSpec] = []
+    fx_uid_by_label: dict[str, str] = {}
     lead_sends: list[SendSpec] = []
+    active_roles = [
+        r
+        for r in ((rep.get("sections") or {}).get("active_roles") or [])
+        if v9_chain.ROLE_CHANNEL_NAMES.get(r) in inserts_by_ch
+    ]
+    is_3sec_mode = bool(active_roles)
+
     for fx_label, fx_color in FX_CHANNEL_ORDER:
         fx_ins_list = inserts_by_ch.get(fx_label, [])
         if not fx_ins_list:
             continue
         fx_uid = v8_s1._uid()
+        fx_uid_by_label[fx_label] = fx_uid
         target_level_db = _live_send_level_db(fx_label, rep, inserts_by_ch)
-        # Nonlinear parallel processors (CLA-76 / Saturation Knob) must receive full 0 dB drive
-        # on the send so their thresholds/saturation match Python; blend via the FX channel fader!
         if fx_label in NONLINEAR_PARALLEL_FX:
             send_db = 0.0
             fx_fader_db = target_level_db
@@ -870,27 +917,60 @@ def export_v9_song(
         )
         lead_sends.append(SendSpec(dest_uid=fx_uid, dest_label=fx_label, level_db=send_db))
 
-    lead_inserts = tuple(
-        (x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(TRACK_LEAD, [])
-    )
     master_inserts = [
         (x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(v8_s1.MASTER_LABEL, [])
     ]
 
-    live_tracks: list[LiveTrackSpec] = [
-        LiveTrackSpec(
-            name=TRACK_LEAD,
-            wav=files[TRACK_LEAD],
-            color="FFDD6105",
-            stereo=False,
-            gain_db=0.0,
-            dest_uid=vbus_uid,
-            dest_label=BUS_VOCAL,
-            inserts=lead_inserts,
-            sends=tuple(lead_sends),
-            events=_section_clip_events(rep, dur_s),
+    live_tracks: list[LiveTrackSpec] = []
+    role_sends_report: dict[str, list[dict[str, Any]]] = {}
+    if is_3sec_mode:
+        role_faders = (rep.get("sections") or {}).get("role_faders_db") or {}
+        for rname in active_roles:
+            ch_lbl = v9_chain.ROLE_CHANNEL_NAMES[rname]
+            r_ins = tuple((x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(ch_lbl, []))
+            r_sends: list[SendSpec] = []
+            for fx_label, _fx_col in FX_CHANNEL_ORDER:
+                if fx_label not in fx_uid_by_label:
+                    continue
+                lv_db = _role_send_level_db(fx_label, rname, rep, inserts_by_ch)
+                r_sends.append(
+                    SendSpec(dest_uid=fx_uid_by_label[fx_label], dest_label=fx_label, level_db=lv_db)
+                )
+            role_sends_report[ch_lbl] = [
+                {"dest": s.dest_label, "level_db": round(s.level_db, 2)} for s in r_sends
+            ]
+            live_tracks.append(
+                LiveTrackSpec(
+                    name=ch_lbl,
+                    wav=files[TRACK_LEAD],
+                    color=ROLE_TRACK_COLORS.get(rname, "FFDD6105"),
+                    stereo=False,
+                    gain_db=float(np.clip(float(role_faders.get(rname, 0.0)), -12.0, 6.0)),
+                    dest_uid=vbus_uid,
+                    dest_label=BUS_VOCAL,
+                    inserts=r_ins,
+                    sends=tuple(r_sends),
+                    events=_role_clip_events(rep, rname, dur_s),
+                )
+            )
+    else:
+        lead_inserts = tuple(
+            (x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(TRACK_LEAD, [])
         )
-    ]
+        live_tracks.append(
+            LiveTrackSpec(
+                name=TRACK_LEAD,
+                wav=files[TRACK_LEAD],
+                color="FFDD6105",
+                stereo=False,
+                gain_db=0.0,
+                dest_uid=vbus_uid,
+                dest_label=BUS_VOCAL,
+                inserts=lead_inserts,
+                sends=tuple(lead_sends),
+                events=_section_clip_events(rep, dur_s),
+            )
+        )
     if use_dsp_delay_track:
         live_tracks.append(
             LiveTrackSpec(
@@ -938,7 +1018,8 @@ def export_v9_song(
             )
         )
 
-    name = f"{slug}_{tag}_live_mono" if tag == EXPORT_TAG else f"{slug}_{tag}"
+    suffix = "live_3sec_mono" if is_3sec_mode else "live_mono"
+    name = f"{slug}_{tag}_{suffix}" if tag == EXPORT_TAG else f"{slug}_{tag}"
     song_path = write_live_song(
         out / f"{name}.song",
         live_tracks,
@@ -956,8 +1037,8 @@ def export_v9_song(
     issues = check_song_v9(song_path, template, load_presets=load_presets_check)
 
     export_rep = {
-        "format": "v9_s1_export/2",
-        "mode": "live",
+        "format": "v9_s1_export/3" if is_3sec_mode else "v9_s1_export/2",
+        "mode": "live_3sec" if is_3sec_mode else "live",
         "created": datetime.now().isoformat(timespec="seconds"),
         "v9_dir": str(d),
         "song": str(song_path),
@@ -966,16 +1047,33 @@ def export_v9_song(
         "vocal_bus_fader_db": round(vbus_fader_db, 3),
         "plugin_rack": rep.get("plugin_rack"),
         "tracks": {k: str(p) for k, p in files.items()},
-        "lead_inserts": [x.plugin_display_name for x in inserts_by_ch.get(TRACK_LEAD, [])],
+        "lead_inserts": (
+            [x.plugin_display_name for x in inserts_by_ch.get(v9_chain.ROLE_CHANNEL_NAMES[active_roles[0]], [])]
+            if is_3sec_mode
+            else [x.plugin_display_name for x in inserts_by_ch.get(TRACK_LEAD, [])]
+        ),
+        "lead_tracks": (
+            {
+                v9_chain.ROLE_CHANNEL_NAMES[r]: [
+                    x.plugin_display_name
+                    for x in inserts_by_ch.get(v9_chain.ROLE_CHANNEL_NAMES[r], [])
+                ]
+                for r in active_roles
+            }
+            if is_3sec_mode
+            else {TRACK_LEAD: [x.plugin_display_name for x in inserts_by_ch.get(TRACK_LEAD, [])]}
+        ),
         "fx_channels": {
             b.label: [x.plugin_display_name for x in inserts_by_ch.get(b.label, [])]
             for b in fx_channels
         },
-        "lead_sends": [
-            {"dest": s.dest_label, "level_db": round(s.level_db, 2)} for s in lead_sends
-        ],
+        "lead_sends": (
+            role_sends_report
+            if is_3sec_mode
+            else [{"dest": s.dest_label, "level_db": round(s.level_db, 2)} for s in lead_sends]
+        ),
         "fx_faders_db": {b.label: round(b.gain_db, 2) for b in fx_channels},
-        "section_clip_events": len(live_tracks[0].events),
+        "section_clip_events": sum(len(t.events) for t in live_tracks if not t.stereo and not t.mute),
         "master_inserts": [x.plugin_display_name for x in inserts_by_ch.get(v8_s1.MASTER_LABEL, [])],
         "live_inserts_count": len(captured_inserts),
         "omitted": [],

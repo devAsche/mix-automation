@@ -114,8 +114,10 @@ def _render_stage_mix(
 def _capture_user_polish_eq(
     collector: PresetCollector,
     polish_cfg: dict[str, Any] | None,
+    *,
+    channel: str = v9_chain.CH_LEAD,
 ) -> None:
-    """Capture the final user polish Persistent Q slot on Vocal Lead."""
+    """Capture the final user polish Persistent Q slot on a lead channel."""
     from mix_automation.dsp.vst3_adapter import set_vst3_param_strict
     from mix_automation.v9.s1_export import default_disabled_punch_eq
 
@@ -126,7 +128,7 @@ def _capture_user_polish_eq(
     cfg = polish_cfg if (polish_cfg is not None and not ceq.is_flat(polish_cfg)) else default_disabled_punch_eq()
     ceq.write_to_plugin(plug, cfg)
     collector.capture_plugin(
-        v9_chain.CH_LEAD,
+        channel,
         "user_polish_eq",
         "persistent_q",
         plug,
@@ -205,7 +207,7 @@ def run_v9_automix_for_song(
             lead_clean, smap, SR, profile, log
         )
 
-        lead_base, eq_cfg, sec_rows, sec_bal_rows = v9_chain.v9_lead_sculpt_and_comp(
+        lead_base, eq_cfg, sec_rows, sec_bal_rows, sec_bundle = v9_chain.v9_lead_sculpt_and_comp(
             lead_front,
             mask,
             inst_work,
@@ -222,7 +224,10 @@ def run_v9_automix_for_song(
 
         if not ceq.is_flat(polish_cfg):
             lead_base = v8_chain.correction_eq(lead_base, SR, polish_cfg, log)
-        _capture_user_polish_eq(collector, polish_cfg)
+        for rname in sec_bundle["active_roles"]:
+            _capture_user_polish_eq(
+                collector, polish_cfg, channel=v9_chain.ROLE_CHANNEL_NAMES[rname]
+            )
 
         # Chorus-weighted Mid-only adaptive unmasking (lighter in verses so vocal stays tucked)
         inst_unmasked, unmask_stats = v9_dsp.adaptive_mid_unmask(
@@ -243,9 +248,10 @@ def run_v9_automix_for_song(
         )
 
         need_space = ablation or AblationFlags.from_stage(target_stage).enable_space
+        lead_for_sends = sec_bundle.get("lead_dry_only", lead_base)
         sends_base = (
             v9_chain.v9_build_sends(
-                lead_base,
+                lead_for_sends,
                 SR,
                 space_plan,
                 profile,
@@ -253,6 +259,7 @@ def run_v9_automix_for_song(
                 log,
                 rack=rack,
                 collector=collector,
+                role_envs=sec_bundle.get("role_envs"),
             )
             if need_space
             else {}
@@ -339,6 +346,8 @@ def run_v9_automix_for_song(
 
     eq_path = out_dir / "v9_backing_guided_eq.json"
     ceq.save(eq_cfg, eq_path, overwrite=True)
+    for rname, r_eq in (sec_bundle.get("role_eq_cfgs") or {}).items():
+        ceq.save(r_eq, out_dir / f"v9_eq_{rname}.json", overwrite=True)
 
     metrics = v8_dsp.mix_metrics(vb_final, inst_used, master, SR)
     report: dict[str, Any] = {
@@ -367,6 +376,9 @@ def run_v9_automix_for_song(
             "table": smap.table(),
             "drive": sec_rows,
             "balance": sec_bal_rows,
+            "active_roles": sec_bundle.get("active_roles", []),
+            "role_faders_db": sec_bundle.get("role_faders_db", {}),
+            "par_comp": sec_bundle.get("par_comp", {}),
             **smap.info,
         },
         "backing_guided_eq_json": str(eq_path),
