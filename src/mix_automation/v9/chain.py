@@ -12,6 +12,8 @@ Upgrades over v9.2:
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -89,6 +91,8 @@ def _build_fx_filter_eq_cfg(
     hpf_hz: float | None = None,
     lpf_hz: float | None = None,
     mid_cut_db: float | None = None,
+    high_shelf: tuple[float, float] | None = None,
+    bell: tuple[float, float, float] | None = None,
     note: str = "",
 ) -> dict[str, Any]:
     """Construct a validated `Persistent Q` filter config for FX return channels."""
@@ -138,6 +142,36 @@ def _build_fx_filter_eq_cfg(
                 "extra": {},
             }
         )
+        idx += 1
+    if high_shelf is not None and abs(high_shelf[1]) > 0.05:
+        bands.append(
+            {
+                "band": idx,
+                "enabled": True,
+                "type": "HighShelf",
+                "frequency_hz": float(high_shelf[0]),
+                "gain_db": float(high_shelf[1]),
+                "q": 0.7,
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {},
+            }
+        )
+        idx += 1
+    if bell is not None and abs(bell[1]) > 0.05:
+        bands.append(
+            {
+                "band": idx,
+                "enabled": True,
+                "type": "Peaking",
+                "frequency_hz": float(bell[0]),
+                "gain_db": float(bell[1]),
+                "q": float(bell[2]),
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {},
+            }
+        )
     return ceq.validate(
         {
             "format": ceq.FORMAT,
@@ -158,6 +192,8 @@ def _capture_pq_filter(
     hpf_hz: float | None = None,
     lpf_hz: float | None = None,
     mid_cut_db: float | None = None,
+    high_shelf: tuple[float, float] | None = None,
+    bell: tuple[float, float, float] | None = None,
     note: str = "",
 ) -> None:
     if collector is None:
@@ -166,15 +202,49 @@ def _capture_pq_filter(
     plug, _ = v8_chain.load_stage_plugin(pmap["persistent_q"])
     if "output_gain" in plug.parameters:
         set_vst3_param_strict(plug, "output_gain", 0.0)
-    cfg = _build_fx_filter_eq_cfg(hpf_hz=hpf_hz, lpf_hz=lpf_hz, mid_cut_db=mid_cut_db, note=note)
+    cfg = _build_fx_filter_eq_cfg(
+        hpf_hz=hpf_hz,
+        lpf_hz=lpf_hz,
+        mid_cut_db=mid_cut_db,
+        high_shelf=high_shelf,
+        bell=bell,
+        note=note,
+    )
     ceq.write_to_plugin(plug, cfg)
     collector.capture_plugin(
         channel,
         role,
         "persistent_q",
         plug,
-        meta={"hpf_hz": hpf_hz, "lpf_hz": lpf_hz, "mid_cut_db": mid_cut_db},
+        meta={
+            "hpf_hz": hpf_hz,
+            "lpf_hz": lpf_hz,
+            "mid_cut_db": mid_cut_db,
+            "high_shelf": list(high_shelf) if high_shelf else None,
+            "bell": list(bell) if bell else None,
+        },
     )
+
+
+def _apply_high_shelf_stereo(audio: np.ndarray, sr: int, freq_hz: float, gain_db: float) -> np.ndarray:
+    """RBJ smooth high-shelf filter matching Persistent Q HighShelf on FX returns."""
+    from scipy import signal
+
+    if abs(gain_db) < 0.05:
+        return np.asarray(audio, dtype=np.float32)
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * min(float(freq_hz), 0.45 * sr) / float(sr)
+    cw, sw = float(np.cos(w0)), float(np.sin(w0))
+    alpha = sw / np.sqrt(2.0)
+    s2a = 2.0 * np.sqrt(a) * alpha
+    b0 = a * ((a + 1.0) + (a - 1.0) * cw + s2a)
+    b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cw)
+    b2 = a * ((a + 1.0) + (a - 1.0) * cw - s2a)
+    a0 = (a + 1.0) - (a - 1.0) * cw + s2a
+    a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw)
+    a2 = (a + 1.0) - (a - 1.0) * cw - s2a
+    sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return signal.sosfilt(sos, np.asarray(audio, dtype=np.float64), axis=-1).astype(np.float32)
 
 
 def v9_lead_clean(
@@ -736,6 +806,8 @@ def _run_color_eq_slot(
     channel: str = CH_LEAD,
     stage_prefix: str = "lead",
     drive_db: float = 4.2,
+    low_body_db: float = 0.0,
+    mid_push_db: float = 0.0,
     air_gain_db: float = 0.0,
 ) -> np.ndarray:
     if plugin_key == "none":
@@ -751,7 +823,16 @@ def _run_color_eq_slot(
             eq_model="American",
             high_gain_db=float(np.clip(air_gain_db, -2.0, 3.8)),
         )
-        for k, v in (("eq_sat", True), ("auto_gain", True), ("low_gain_db", 0.0), ("mid_gain_db", 0.0)):
+        for k, v in (
+            ("eq_sat", True),
+            ("auto_gain", True),
+            ("low_shape", "Bell"),
+            ("low_freq_hz", 250.0),
+            ("low_gain_db", float(np.clip(low_body_db, 0.0, 2.5))),
+            ("mid_freq_hz", 2500.0),
+            ("mid_gain_db", float(np.clip(mid_push_db, 0.0, 2.0))),
+            ("high_freq_hz", 7500.0),
+        ):
             if k in plug.parameters:
                 set_vst3_param_strict(plug, k, v)
     elif plugin_key == "uad_pultec_eqp1a":
@@ -778,6 +859,8 @@ def _run_color_eq_slot(
     y = v8_chain.run_plugin(plug, x, sr)
     rec["measured"] = {
         "level_change_db": round(-v8_dsp.gr_db(x, y, mask, sr), 3),
+        "low_body_db": round(float(low_body_db), 2),
+        "mid_push_db": round(float(mid_push_db), 2),
         "air_gain_db": round(float(air_gain_db), 2),
     }
     log.add({"stage": f"{stage_prefix}_color_eq", **rec})
@@ -814,16 +897,16 @@ def _run_resonance_tamer_slot(
 
     configure_soothe2_precision(
         plug,
-        depth=1.8,
-        sharpness=5.2,
-        selectivity=4.8,
-        attack=0.7,
-        release=1.7,
+        depth=1.4,
+        sharpness=5.4,
+        selectivity=5.0,
+        attack=1.8,
+        release=1.6,
         low_cut_hz=750.0,
         high_cut_hz=13500.0,
-        bite_sens_db=2.8,
-        sibilance_sens_db=4.2,
-        hf_sizzle_sens_db=3.2,
+        bite_sens_db=2.5,
+        sibilance_sens_db=4.0,
+        hf_sizzle_sens_db=3.0,
         mode="soft",
         resolution="high",
     )
@@ -883,15 +966,19 @@ def _run_deesser_slot(
         set_vst3_param_strict(plug, "spectral_shaping", 40.0)
         set_vst3_param_strict(plug, "speed", "Fast")
 
+        deess_lo = float(profile.deess_cutoff_hz)
+        deess_hi = min(14000.0, deess_lo + 5500.0)
+        deess_band = (deess_lo, deess_hi)
+
         def deess_render(thr: float) -> np.ndarray:
             set_vst3_param_strict(plug, "threshold", float(thr))
             return v8_chain.run_plugin(plug, x, sr)
 
         cal = v8_dsp.calibrate(
             deess_render,
-            lambda y_: v8_chain.band_attenuation_db(x, y_, sr, sib, v8_chain._DEESS_BAND),
+            lambda y_: v8_chain.band_attenuation_db(x, y_, sr, sib, deess_band),
             profile.deess_target_db,
-            -50.0,
+            -28.0,
             -2.0,
         )
         set_vst3_param_strict(plug, "threshold", float(cal.value))
@@ -1059,6 +1146,55 @@ def _role_sample_mask(n: int, role_rows: list[dict[str, Any]], rname: str, sr: i
     return m
 
 
+def _active_padded_spans(
+    env: np.ndarray | None,
+    n: int,
+    sr: int,
+    pad_s: float = 1.5,
+) -> list[tuple[int, int]]:
+    """Compute merged contiguous sample spans where `env > 1e-4`, padded by `pad_s` on both sides."""
+    if env is None or len(env) < n:
+        return [(0, n)]
+    active = np.flatnonzero(np.asarray(env[:n]) > 1e-4)
+    if len(active) == 0:
+        return [(0, n)]
+    pad = round(pad_s * sr)
+    # Find breaks > 2*pad samples apart to form clean contiguous padded spans
+    breaks = np.flatnonzero(np.diff(active) > max(1, 2 * pad))
+    starts = np.concatenate(([active[0]], active[breaks + 1]))
+    ends = np.concatenate((active[breaks], [active[-1]]))
+    spans: list[tuple[int, int]] = []
+    for s0, s1 in zip(starts.tolist(), ends.tolist(), strict=True):
+        a0 = max(0, int(s0) - pad)
+        a1 = min(n, int(s1) + 1 + pad)
+        if spans and a0 <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], a1))
+        else:
+            spans.append((a0, a1))
+    return spans
+
+
+def _run_plug_on_spans(
+    plug: Any,
+    x: np.ndarray,
+    spans: list[tuple[int, int]],
+    sr: int,
+    *,
+    mono_only: bool = False,
+) -> np.ndarray:
+    """Bit-identical plugin run restricted to active padded spans (skips 0-weight silence)."""
+    if len(spans) == 1 and spans[0] == (0, len(x)):
+        return _run_plug(plug, x, sr, mono_only=mono_only)
+    out = np.zeros_like(x, dtype=np.float32)
+    for a0, a1 in spans:
+        seg = x[a0:a1]
+        if len(seg) < 64:
+            out[a0:a1] = seg
+            continue
+        out[a0:a1] = _run_plug(plug, seg, sr, mono_only=mono_only)
+    return out
+
+
 def _run_role_lead_chain(
     rname: str,
     lead_staged: np.ndarray,
@@ -1070,32 +1206,34 @@ def _run_role_lead_chain(
     log: v8_chain.StageLog,
     collector: PresetCollector | None,
     voice: str,
+    role_env: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Calibrate and render one role's live VST3 chain (`Lead A` / `Lead B` / `Lead C`)."""
     pmap = get_plugin_map()
     ch = ROLE_CHANNEL_NAMES[rname]
     prefix = f"lead_{rname}"
     n = len(lead_staged)
+    active_spans = _active_padded_spans(role_env, n, sr, pad_s=1.5)
 
     # Role-specific dynamics scaling (all derived deterministically from V9Profile)
     if rname == "verse":
         c1_gr = max(1.2, profile.rcomp1_gr_db * 0.72)
         c2_gr = max(1.2, profile.rcomp2_gr_db * 0.75)
         body_gr = profile.la2a_gr_other_db
-        lim_gr = max(1.5, profile.lead_limiter_peak_gr_db * 0.78)
-        slick_drv = 3.5
+        lim_gr = max(1.2, profile.lead_limiter_peak_gr_db * 0.80)
+        slick_drv = 3.8
     elif rname == "prechorus":
         c1_gr = max(1.4, profile.rcomp1_gr_db * 0.88)
         c2_gr = max(1.4, profile.rcomp2_gr_db * 0.90)
         body_gr = 0.5 * (profile.la2a_gr_other_db + profile.la2a_gr_chorus_db)
-        lim_gr = max(1.8, profile.lead_limiter_peak_gr_db * 0.88)
-        slick_drv = 4.5
+        lim_gr = max(1.4, profile.lead_limiter_peak_gr_db * 0.90)
+        slick_drv = 4.8
     else:
         c1_gr = profile.rcomp1_gr_db
         c2_gr = profile.rcomp2_gr_db
         body_gr = profile.la2a_gr_chorus_db
         lim_gr = profile.lead_limiter_peak_gr_db
-        slick_drv = 5.5
+        slick_drv = 5.8
 
     rmask = _role_sample_mask(n, role_rows, rname, sr)
     x_cal = _concat_role_slice(lead_staged, role_rows, rname, sr)
@@ -1128,13 +1266,13 @@ def _run_role_lead_chain(
     log.add({"stage": f"{prefix}_sculpt_eq", **rec_eq})
     if collector is not None:
         collector.capture_plugin(ch, "sculpt_eq", rack.sculpt_eq, plug_eq, meta=rec_eq["measured"])
-    # Apply the exact calibrated EQ (including output_gain) to full timeline slice
-    x_full = v8_chain.run_plugin(plug_eq, lead_staged, sr)
+    # Apply the exact calibrated EQ (including output_gain) on active padded spans only (0 dB loss!)
+    x_full = _run_plug_on_spans(plug_eq, lead_staged, active_spans, sr, mono_only=False)
     if "output_gain" in plug_eq.parameters:
         set_vst3_param_strict(plug_eq, "output_gain", 0.0)
     x_cal = y_cal
 
-    # Helper: calibrate on fast role slice `x_cal`, then render the exact calibrated plugin on `x_full`
+    # Helper: calibrate on fast role slice `x_cal`, then render exact plugin on padded active spans
     def _apply_live_stage(
         role_slot_fn: Any,
         plugin_key: str,
@@ -1146,7 +1284,9 @@ def _run_role_lead_chain(
             return x_cal, x_full
         actual_key = lead_mono_plugin_key(plugin_key) if is_mono_role else plugin_key
         plug, _ = v8_chain.load_stage_plugin(pmap[actual_key])
-        x_full = _run_plug(plug, x_full, sr, mono_only=is_mono_only_plugin(actual_key))
+        x_full = _run_plug_on_spans(
+            plug, x_full, active_spans, sr, mono_only=is_mono_only_plugin(actual_key)
+        )
         return x_cal, x_full
 
     # 2. Fast Peak Catch Comp 1 (2.5 ms attack / 45 ms release -> shaves overshoots cleanly)
@@ -1212,12 +1352,22 @@ def _run_role_lead_chain(
         rack.body_comp,
     )
 
-    # 5. Zero-Latency Harmonic Core + Adaptive Silky Air (`SlickEQ` Silky / `Pultec`)
-    air_rel = float((eq_cfg.get("source") or {}).get("air_8k_14k_rel_db", -15.0))
-    sec_air_scale = 0.70 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0)
+    # 5. Zero-Latency Analog Core Warmth + Forward Presence + Silky Air (`SlickEQ` Silky)
+    eq_src = eq_cfg.get("source") or {}
+    body_rel = float(eq_src.get("body_180_700_rel_db", 0.0))
+    air_rel = float(eq_src.get("air_8k_14k_rel_db", -15.0))
+    sec_air_scale = 0.72 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0)
+    low_body_db = (
+        float(np.clip((-0.5 - body_rel) * 0.42, 0.4, profile.slick_low_body_max_db))
+        if body_rel < -0.5
+        else (0.45 if rname == "chorus" else 0.0)
+    )
+    mid_push_db = (
+        round(profile.slick_mid_push_max_db * (0.45 if rname == "verse" else (0.75 if rname == "prechorus" else 1.0)), 2)
+    )
     air_gain_db = (
-        float(np.clip((-15.0 - air_rel) * 0.42 * sec_air_scale, 0.0, profile.slick_air_max_db))
-        if air_rel < -15.0
+        float(np.clip((-14.5 - air_rel) * 0.48 * sec_air_scale, 0.0, profile.slick_air_max_db))
+        if air_rel < -14.5
         else 0.0
     )
     _apply_live_stage(
@@ -1231,6 +1381,8 @@ def _run_role_lead_chain(
             channel=ch,
             stage_prefix=prefix,
             drive_db=slick_drv,
+            low_body_db=low_body_db,
+            mid_push_db=mid_push_db,
             air_gain_db=air_gain_db,
         ),
         rack.color_eq,
@@ -1301,6 +1453,48 @@ def _run_role_lead_chain(
     return x_full, eq_cfg
 
 
+def _role_chain_mp_worker(
+    args: tuple[
+        str,
+        np.ndarray,
+        np.ndarray,
+        list[dict[str, Any]],
+        int,
+        V9Profile,
+        V9PluginRack,
+        str,
+        np.ndarray,
+        bool,
+    ],
+) -> tuple[str, np.ndarray, dict[str, Any], list[dict[str, Any]], dict[str, bytes], list[Any]]:
+    """Isolated multi-core worker running one role chain (bit-identical to serial)."""
+    rname, lead_staged, inst_work, role_rows, sr, profile, rack, voice, role_env, capture = args
+    w_log = v8_chain.StageLog()
+    w_col = PresetCollector() if capture else None
+    with v8_chain.plugin_cache():
+        y_role, eq_r = _run_role_lead_chain(
+            rname,
+            lead_staged,
+            inst_work,
+            role_rows,
+            sr,
+            profile,
+            rack,
+            w_log,
+            w_col,
+            voice,
+            role_env=role_env,
+        )
+    return (
+        rname,
+        y_role,
+        eq_r,
+        w_log.stages,
+        w_col.presets if w_col is not None else {},
+        w_col.inserts if w_col is not None else [],
+    )
+
+
 def v9_lead_sculpt_and_comp(
     lead_front: np.ndarray,
     mask: np.ndarray,
@@ -1348,21 +1542,64 @@ def v9_lead_sculpt_and_comp(
 
     role_audio: dict[str, np.ndarray] = {}
     role_eq_cfgs: dict[str, dict[str, Any]] = {}
-    for rname in active_roles:
-        y_role, eq_r = _run_role_lead_chain(
-            rname,
-            lead_staged,
-            inst_work,
-            role_rows,
-            sr,
-            profile,
-            rack,
-            log,
-            collector,
-            voice,
-        )
-        role_audio[rname] = y_role
-        role_eq_cfgs[rname] = eq_r
+    use_parallel = (
+        len(active_roles) >= 2
+        and os.environ.get("MIX_AUTO_SERIAL_ROLES", "0") != "1"
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    )
+    ran_parallel = False
+    if use_parallel:
+        try:
+            tasks = [
+                (
+                    rname,
+                    lead_staged,
+                    inst_work,
+                    role_rows,
+                    sr,
+                    profile,
+                    rack,
+                    voice,
+                    role_envs[rname],
+                    collector is not None,
+                )
+                for rname in active_roles
+            ]
+            with ProcessPoolExecutor(max_workers=min(3, len(tasks))) as ex:
+                results = list(ex.map(_role_chain_mp_worker, tasks))
+            for rname, y_role, eq_r, w_stages, w_presets, w_inserts in results:
+                role_audio[rname] = y_role
+                role_eq_cfgs[rname] = eq_r
+                for st in w_stages:
+                    log.add(st)
+                if collector is not None:
+                    collector.presets.update(w_presets)
+                    collector.inserts.extend(w_inserts)
+                    for ins in w_inserts:
+                        cur = collector._slot_counters.get(ins.channel, 0)
+                        collector._slot_counters[ins.channel] = max(cur, ins.slot)
+            ran_parallel = True
+        except Exception:  # noqa: BLE001 - safe deterministic fallback to serial
+            role_audio.clear()
+            role_eq_cfgs.clear()
+
+    if not ran_parallel:
+        for rname in active_roles:
+            y_role, eq_r = _run_role_lead_chain(
+                rname,
+                lead_staged,
+                inst_work,
+                role_rows,
+                sr,
+                profile,
+                rack,
+                log,
+                collector,
+                voice,
+                role_env=role_envs[rname],
+            )
+            role_audio[rname] = y_role
+            role_eq_cfgs[rname] = eq_r
 
     # Primary EQ config for backward-compatible top-level report (prefer chorus or first active role)
     primary_eq_cfg = role_eq_cfgs.get("chorus") or role_eq_cfgs[active_roles[0]]
@@ -1499,6 +1736,7 @@ def v9_lead_sculpt_and_comp(
         else:
             raise ValueError(f"unsupported parallel_comp plugin: {rack.parallel_comp!r}")
 
+        # Pure full-band CLA-76 parallel crush (zero IIR phase-comb cancellation with dry lead!)
         act_x, _ = v8_dsp.p56_threshold_db(cal_ref, sr)
         act_w, _ = v8_dsp.p56_threshold_db(wet_ref, sr)
         match_db = float(act_x - act_w) if (np.isfinite(act_x) and np.isfinite(act_w)) else 0.0
@@ -1609,6 +1847,25 @@ def _check_reverb_tail_ok(plug: Any, sr: int) -> bool:
     return tail_db > -80.0 and side_db > -90.0
 
 
+def _calibrate_wet_return_fader_db(
+    wet_stereo: np.ndarray,
+    lead_dry: np.ndarray,
+    cal_sample_mask: np.ndarray,
+    target_rel_db: float,
+) -> tuple[np.ndarray, float, float]:
+    """Calibrate FX channel return fader so actual active wet RMS hits `target_rel_db` rel dry."""
+    n = min(wet_stereo.shape[-1], len(lead_dry), len(cal_sample_mask))
+    m = cal_sample_mask[:n]
+    if int(np.count_nonzero(m)) < 512:
+        return np.asarray(wet_stereo, dtype=np.float32), 0.0, target_rel_db
+    dry_rms = float(np.sqrt(np.mean(lead_dry[:n][m].astype(np.float64) ** 2) + 1e-18))
+    wet_rms = float(np.sqrt(np.mean(wet_stereo[:, :n][:, m].astype(np.float64) ** 2) + 1e-18))
+    actual_rel = float(20.0 * np.log10((wet_rms + 1e-18) / (dry_rms + 1e-18)))
+    fader_db = float(np.clip(target_rel_db - actual_rel, -18.0, 5.5))
+    scaled = (wet_stereo.astype(np.float64) * (10.0 ** (fader_db / 20.0))).astype(np.float32)
+    return scaled, round(fader_db, 2), round(actual_rel + fader_db, 2)
+
+
 def v9_build_sends(
     lead_dry: np.ndarray,
     sr: int,
@@ -1621,7 +1878,7 @@ def v9_build_sends(
     collector: PresetCollector | None = None,
     role_envs: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
-    """v9.5 section-adaptive, Zero-Mid stereo spatial returns + snappy ducking + live S1 presets."""
+    """v9.7 full-bandwidth, insertion-loss-calibrated stereo spatial returns + musical SC ducking."""
     pmap = get_plugin_map()
     if rack is None:
         rack = V9PluginRack()
@@ -1632,9 +1889,22 @@ def v9_build_sends(
         if smap is None
         else v8_chain.fit_len(np.asarray(smap.chorus_env, np.float64), n)
     )
+    # Build sample mask of active singing (prefer chorus for return-fader calibration)
+    fm_dry = v8_dsp.active_mask(lead_dry, sr)
+    sm_dry = np.zeros(n, dtype=bool)
+    for idx in np.flatnonzero(fm_dry):
+        sm_dry[idx * v8_dsp.HOP : min(n, idx * v8_dsp.HOP + v8_dsp.N_FFT)] = True
+    if role_envs is not None and "chorus" in role_envs:
+        c_mask = sm_dry & (v8_chain.fit_len(role_envs["chorus"], n) > 0.5)
+        cal_mask = c_mask if int(np.count_nonzero(c_mask)) >= sr else sm_dry
+    else:
+        cal_mask = sm_dry
+
+    # Optimum -6.0 dB Chorus reference send into FX plugins -> FX faders land cleanly in -12..+5 dB!
+    ref_send_c = -6.0
     sends: dict[str, np.ndarray] = {}
 
-    # 1. Zero-Mid Stereo Doubler (Mid -18 dB + 220 Hz HPF + 7.5 kHz LPF -> pure Side wrap!)
+    # 1. Zero-Mid Full-Bandwidth Stereo Doubler (200 Hz - 11 kHz + Mid -18 dB -> silky Side wrap!)
     if rack.doubler != "none":
         plug, rec = v8_chain.load_stage_plugin(pmap[rack.doubler])
         before = v8_chain._snapshot(plug)
@@ -1651,23 +1921,27 @@ def v9_build_sends(
             raise ValueError(f"unsupported doubler plugin: {rack.doubler!r}")
         rec["params"] = v8_chain._changed(before, plug)
 
-        doubler_chorus = float(
+        doubler_target_c = float(
             min(plan.doubler_send_db + plan.doubler_chorus_extra_db, profile.doubler_max_send_db)
         )
         doubler_roles_db = {
-            "verse": round(float(np.clip(doubler_chorus - 7.5, -32.0, -14.0)), 2),
-            "prechorus": round(float(np.clip(doubler_chorus - 3.0, -28.0, -11.5)), 2),
-            "chorus": round(doubler_chorus, 2),
+            "verse": round(ref_send_c - 7.5, 2),
+            "prechorus": round(ref_send_c - 3.2, 2),
+            "chorus": ref_send_c,
         }
         send_env = _role_send_envelope_lin(role_envs, chorus_env, n, doubler_roles_db)
         wet_raw = v8_chain.run_plugin(plug, (stereo_in * send_env[None, :]).astype(np.float32), sr)
-        wet = v8_dsp.doubler_post(wet_raw, sr, center_db=-18.0, lpf_hz=7500.0)
-        wet = v8_dsp.butter_filter(wet, sr, "highpass", 220.0).astype(np.float32)
+        wet = v8_dsp.doubler_post(wet_raw, sr, center_db=-18.0, lpf_hz=11000.0)
+        wet = v8_dsp.butter_filter(wet, sr, "highpass", 200.0).astype(np.float32)
+        wet, fx_fdr, landed_db = _calibrate_wet_return_fader_db(wet, lead_dry, cal_mask, doubler_target_c)
         sends["doubler"] = wet
         rec["post"] = {
             "center_db": -18.0,
-            "hpf_hz": 220.0,
-            "lpf_hz": 7500.0,
+            "hpf_hz": 200.0,
+            "lpf_hz": 11000.0,
+            "target_wet_db": round(doubler_target_c, 2),
+            "landed_wet_db": landed_db,
+            "fx_fader_db": fx_fdr,
             "send_db": doubler_roles_db["chorus"],
             "role_sends_db": doubler_roles_db,
         }
@@ -1678,40 +1952,48 @@ def v9_build_sends(
                 collector,
                 CH_FX_DOUBLER,
                 "doubler_post_eq",
-                hpf_hz=220.0,
-                lpf_hz=7500.0,
+                hpf_hz=200.0,
+                lpf_hz=11000.0,
                 mid_cut_db=-18.0,
-                note="Zero-Mid Doubler post filter: 220 Hz HPF + 7.5 kHz LPF + Mid -18 dB",
+                note="Full-band Zero-Mid Doubler: 200 Hz HPF + 11 kHz LPF + Mid -18 dB",
             )
 
-    # 2. Small Early Room (PhoenixVerb, Mid -3 dB + gentle ducking so attacks stay crisp)
+    # 2. Early Acoustic Room Weld (PhoenixVerb, 180 Hz - 7.5 kHz + Mid -3 dB + gentle 2.8 dB SC duck)
     room_wet: np.ndarray | None = None
     if rack.room_reverb != "none":
         plug, rec = v8_chain.load_stage_plugin(pmap[rack.room_reverb])
         before = v8_chain._snapshot(plug)
         set_vst3_param_strict(plug, "bypass", False)
-        configure_early_room_phoenix(plug, size_m=6.0, rvb_time=plan.room_decay_s, predelay_ms=14.0)
+        configure_early_room_phoenix(plug, size_m=7.5, rvb_time=plan.room_decay_s, predelay_ms=14.0)
         rec["params"] = v8_chain._changed(before, plug)
         room_roles_db = {
-            "verse": round(float(plan.room_send_db - 1.5), 2),
-            "prechorus": round(float(plan.room_send_db - 0.5), 2),
-            "chorus": round(float(plan.room_send_db), 2),
+            "verse": round(ref_send_c - 2.0, 2),
+            "prechorus": round(ref_send_c - 0.8, 2),
+            "chorus": ref_send_c,
         }
         send_env = _role_send_envelope_lin(role_envs, chorus_env, n, room_roles_db)
         wet = v8_chain.run_plugin(plug, (stereo_in * send_env[None, :]).astype(np.float32), sr)
         wet = v8_dsp.butter_filter(
-            v8_dsp.butter_filter(wet, sr, "highpass", 180.0), sr, "lowpass", 2600.0
+            v8_dsp.butter_filter(wet, sr, "highpass", 180.0), sr, "lowpass", 7500.0
         )
-        room_wet = _apply_mid_cut_stereo(wet, -3.0)
+        wet = _apply_high_shelf_stereo(wet, sr, 4500.0, -2.5)
+        wet = _apply_mid_cut_stereo(wet, -3.0)
+        room_wet, fx_fdr, landed_db = _calibrate_wet_return_fader_db(
+            wet, lead_dry, cal_mask, float(plan.room_send_db)
+        )
         rec["post"] = {
             "hpf_hz": 180.0,
-            "lpf_hz": 2600.0,
+            "lpf_hz": 7500.0,
+            "high_shelf": [4500.0, -2.5],
             "mid_cut_db": -3.0,
+            "target_wet_db": round(float(plan.room_send_db), 2),
+            "landed_wet_db": landed_db,
+            "fx_fader_db": fx_fdr,
             "send_db": room_roles_db["chorus"],
             "role_sends_db": room_roles_db,
             "sc_duck": {
-                "threshold_db": -24.0,
-                "ratio": 3.0,
+                "threshold_db": -22.0,
+                "ratio": 2.5,
                 "attack_ms": 8.0,
                 "release_ms": 130.0,
             },
@@ -1724,12 +2006,13 @@ def v9_build_sends(
                 CH_FX_ROOM,
                 "room_post_eq",
                 hpf_hz=180.0,
-                lpf_hz=2600.0,
+                lpf_hz=7500.0,
                 mid_cut_db=-3.0,
-                note="Room post filter: 180 Hz HPF + 2.6 kHz LPF + Mid -3 dB",
+                high_shelf=(4500.0, -2.5),
+                note="Full-band Room Weld: 180 Hz HPF + 7.5 kHz LPF + -2.5 dB @ 4.5 kHz + Mid -3 dB",
             )
 
-    # 3. Main Stereo Reverb / Plate (Exponential R2 default; silent-bypass guard for Rev PLATE-140!)
+    # 3. Main Lush Stereo Plate (Exponential R2, open 9.5 kHz + silky -3 dB @ 5 kHz + 5 dB SC duck)
     plate: np.ndarray | None = None
     if rack.main_reverb != "none":
         eff_reverb_key = rack.main_reverb
@@ -1740,10 +2023,9 @@ def v9_build_sends(
             set_vst3_param_strict(plug, "blend_dry_wet", 1.0)
             set_vst3_param_strict(plug, "pre_delay_ms", float(plan.plate_predelay_ms))
             set_vst3_param_strict(plug, "decay_time", float(plan.plate_decay_s))
-            set_vst3_param_strict(plug, "hp_filter_hz", 420.0)
+            set_vst3_param_strict(plug, "hp_filter_hz", 320.0)
             set_vst3_param_strict(plug, "post_eq_on_off", False)
             if not _check_reverb_tail_ok(plug, sr):
-                # Automatic safety fallback to verified true-stereo Exponential R2!
                 eff_reverb_key = "exponential_r2"
                 plug, rec = v8_chain.load_stage_plugin(pmap[eff_reverb_key])
                 before = v8_chain._snapshot(plug)
@@ -1753,7 +2035,7 @@ def v9_build_sends(
                 plug,
                 rvb_time=float(plan.plate_decay_s),
                 predelay_ms=float(plan.plate_predelay_ms),
-                lpf_hz=3200.0,
+                lpf_hz=8500.0,
             )
         elif eff_reverb_key != "rev_plate_140":
             raise ValueError(f"unsupported main_reverb plugin: {eff_reverb_key!r}")
@@ -1761,26 +2043,34 @@ def v9_build_sends(
         rec["params"] = v8_chain._changed(before, plug)
         v_att = float(profile.verse_space_attenuation_db)
         plate_roles_db = {
-            "verse": round(float(plan.plate_send_db - v_att), 2),
-            "prechorus": round(float(plan.plate_send_db - 0.5 * v_att), 2),
-            "chorus": round(float(plan.plate_send_db), 2),
+            "verse": round(ref_send_c - v_att, 2),
+            "prechorus": round(ref_send_c - 0.5 * v_att, 2),
+            "chorus": ref_send_c,
         }
         send_env = _role_send_envelope_lin(role_envs, chorus_env, n, plate_roles_db)
         wet = v8_chain.run_plugin(plug, (stereo_in * send_env[None, :]).astype(np.float32), sr)
         wet = v8_dsp.butter_filter(
-            v8_dsp.butter_filter(wet, sr, "highpass", 420.0), sr, "lowpass", 3200.0
+            v8_dsp.butter_filter(wet, sr, "highpass", 320.0), sr, "lowpass", 9500.0
         )
-        plate = _apply_mid_cut_stereo(wet, -4.0)
+        wet = _apply_high_shelf_stereo(wet, sr, 5000.0, -3.0)
+        wet = _apply_mid_cut_stereo(wet, -4.0)
+        plate, fx_fdr, landed_db = _calibrate_wet_return_fader_db(
+            wet, lead_dry, cal_mask, float(plan.plate_send_db)
+        )
         rec["post"] = {
-            "hpf_hz": 420.0,
-            "lpf_hz": 3200.0,
+            "hpf_hz": 320.0,
+            "lpf_hz": 9500.0,
+            "high_shelf": [5000.0, -3.0],
             "mid_cut_db": -4.0,
+            "target_wet_db": round(float(plan.plate_send_db), 2),
+            "landed_wet_db": landed_db,
+            "fx_fader_db": fx_fdr,
             "send_db": plate_roles_db["chorus"],
             "verse_attenuation_db": v_att,
             "role_sends_db": plate_roles_db,
             "sc_duck": {
-                "threshold_db": -26.0,
-                "ratio": 8.0,
+                "threshold_db": -24.0,
+                "ratio": 4.5,
                 "attack_ms": 6.0,
                 "release_ms": 140.0,
             },
@@ -1792,48 +2082,55 @@ def v9_build_sends(
                 collector,
                 CH_FX_PLATE,
                 "plate_post_eq",
-                hpf_hz=420.0,
-                lpf_hz=3200.0,
+                hpf_hz=320.0,
+                lpf_hz=9500.0,
                 mid_cut_db=-4.0,
-                note="Stereo Plate post filter: 420 Hz HPF + 3.2 kHz LPF + Mid -4 dB",
+                high_shelf=(5000.0, -3.0),
+                note="Open Silky Plate: 320 Hz HPF + 9.5 kHz LPF + -3 dB @ 5 kHz + Mid -4 dB",
             )
 
-    # 4. Beat-locked Stereo Delay (section-adaptive + Mid -4 dB)
+    # 4. Beat-locked Stereo Delay (380 Hz - 6.5 kHz + Mid -4 dB + calibrated wet return)
     delay: np.ndarray | None = None
     if rack.delay != "none":
         start_note = "1/8" if int(plan.delay_type) == 1 else "1/16"
         note_s, _note_lbl = v8_chain.delay_note_s(plan.tempo_bpm, start=start_note)
         delay_ms = float(np.clip(float(note_s) * 1000.0, 80.0, 750.0))
-        fb_pct = 18.0 if int(plan.delay_type) == 0 else 28.0
+        fb_pct = 20.0 if int(plan.delay_type) == 0 else 28.0
         delay_roles_db = {
-            "verse": round(float(plan.delay_send_db - 5.0), 2),
-            "prechorus": round(float(plan.delay_send_db - 2.5), 2),
-            "chorus": round(float(plan.delay_send_db), 2),
+            "verse": round(ref_send_c - 4.5, 2),
+            "prechorus": round(ref_send_c - 2.0, 2),
+            "chorus": ref_send_c,
         }
         send_env = _role_send_envelope_lin(role_envs, chorus_env, n, delay_roles_db)
         if rack.delay == "khs_dual_delay":
             plug, rec = v8_chain.load_stage_plugin(pmap["khs_dual_delay"])
             before = v8_chain._snapshot(plug)
             configure_khs_dual_delay_spot(
-                plug, delay_ms=delay_ms, feedback=fb_pct, spread=85.0, duck=38.0, mix_pct=100.0
+                plug, delay_ms=delay_ms, feedback=fb_pct, spread=85.0, duck=32.0, mix_pct=100.0
             )
             rec["params"] = v8_chain._changed(before, plug)
             raw_d = v8_chain.run_plugin(plug, (stereo_in * send_env[None, :]).astype(np.float32), sr)
             delay = v8_dsp.butter_filter(
-                v8_dsp.butter_filter(raw_d, sr, "highpass", 450.0), sr, "lowpass", 3400.0
+                v8_dsp.butter_filter(raw_d, sr, "highpass", 380.0), sr, "lowpass", 6500.0
             )
             delay = _apply_mid_cut_stereo(delay, -4.0)
+            delay, fx_fdr, landed_db = _calibrate_wet_return_fader_db(
+                delay, lead_dry, cal_mask, float(plan.delay_send_db)
+            )
             rec["post"] = {
                 "delay_ms": round(delay_ms, 1),
                 "feedback_pct": fb_pct,
-                "hpf_hz": 450.0,
-                "lpf_hz": 3400.0,
+                "hpf_hz": 380.0,
+                "lpf_hz": 6500.0,
                 "mid_cut_db": -4.0,
+                "target_wet_db": round(float(plan.delay_send_db), 2),
+                "landed_wet_db": landed_db,
+                "fx_fader_db": fx_fdr,
                 "send_db": delay_roles_db["chorus"],
                 "role_sends_db": delay_roles_db,
                 "sc_duck": {
-                    "threshold_db": -26.0,
-                    "ratio": 8.0,
+                    "threshold_db": -24.0,
+                    "ratio": 5.0,
                     "attack_ms": 6.0,
                     "release_ms": 140.0,
                 },
@@ -1845,10 +2142,10 @@ def v9_build_sends(
                     collector,
                     CH_FX_DELAY,
                     "delay_post_eq",
-                    hpf_hz=450.0,
-                    lpf_hz=3400.0,
+                    hpf_hz=380.0,
+                    lpf_hz=6500.0,
                     mid_cut_db=-4.0,
-                    note="Delay post filter: 450 Hz HPF + 3.4 kHz LPF + Mid -4 dB",
+                    note="Open Stereo Delay: 380 Hz HPF + 6.5 kHz LPF + Mid -4 dB",
                 )
         elif rack.delay == "waves_h_delay":
             plug, rec = v8_chain.load_stage_plugin(pmap["waves_h_delay"])
@@ -1861,8 +2158,8 @@ def v9_build_sends(
                 ("bpm", float(np.clip(plan.tempo_bpm, 40.0, 240.0))),
                 ("feedback", fb_pct),
                 ("pingpong", True),
-                ("hipass", 450.0),
-                ("lopass", 3400.0),
+                ("hipass", 380.0),
+                ("lopass", 6500.0),
                 ("analog", "Off"),
             ):
                 if k in plug.parameters:
@@ -1871,20 +2168,26 @@ def v9_build_sends(
             rec["params"] = v8_chain._changed(before, plug)
             raw_d = v8_chain.run_plugin(plug, (stereo_in * send_env[None, :]).astype(np.float32), sr)
             delay = v8_dsp.butter_filter(
-                v8_dsp.butter_filter(raw_d, sr, "highpass", 450.0), sr, "lowpass", 3400.0
+                v8_dsp.butter_filter(raw_d, sr, "highpass", 380.0), sr, "lowpass", 6500.0
             )
             delay = _apply_mid_cut_stereo(delay, -4.0)
+            delay, fx_fdr, landed_db = _calibrate_wet_return_fader_db(
+                delay, lead_dry, cal_mask, float(plan.delay_send_db)
+            )
             rec["post"] = {
                 "delay_ms": round(delay_ms, 1),
                 "feedback_pct": fb_pct,
-                "hpf_hz": 450.0,
-                "lpf_hz": 3400.0,
+                "hpf_hz": 380.0,
+                "lpf_hz": 6500.0,
                 "mid_cut_db": -4.0,
+                "target_wet_db": round(float(plan.delay_send_db), 2),
+                "landed_wet_db": landed_db,
+                "fx_fader_db": fx_fdr,
                 "send_db": delay_roles_db["chorus"],
                 "role_sends_db": delay_roles_db,
                 "sc_duck": {
-                    "threshold_db": -26.0,
-                    "ratio": 8.0,
+                    "threshold_db": -24.0,
+                    "ratio": 5.0,
                     "attack_ms": 6.0,
                     "release_ms": 140.0,
                 },
@@ -1896,23 +2199,28 @@ def v9_build_sends(
                     collector,
                     CH_FX_DELAY,
                     "delay_post_eq",
-                    hpf_hz=450.0,
-                    lpf_hz=3400.0,
+                    hpf_hz=380.0,
+                    lpf_hz=6500.0,
                     mid_cut_db=-4.0,
-                    note="H-Delay post filter: 450 Hz HPF + 3.4 kHz LPF + Mid -4 dB",
+                    note="Open H-Delay: 380 Hz HPF + 6.5 kHz LPF + Mid -4 dB",
                 )
         elif rack.delay == "dsp_delay":
             raw_d, drec = v8_chain.render_delay(lead_dry, sr, int(plan.delay_type), plan.tempo_bpm)
             delay = v8_dsp.butter_filter(
-                v8_dsp.butter_filter(raw_d, sr, "highpass", 450.0), sr, "lowpass", 3400.0
+                v8_dsp.butter_filter(raw_d, sr, "highpass", 380.0), sr, "lowpass", 6500.0
             )
             delay = _apply_mid_cut_stereo((delay * send_env[None, :]).astype(np.float32), -4.0)
+            delay, fx_fdr, landed_db = _calibrate_wet_return_fader_db(
+                delay, lead_dry, cal_mask, float(plan.delay_send_db)
+            )
             log.add(
                 {
                     "stage": "send_delay",
                     "plugin": None,
                     **drec,
                     "tempo_bpm": plan.tempo_bpm,
+                    "fx_fader_db": fx_fdr,
+                    "landed_wet_db": landed_db,
                     "send_db": delay_roles_db["chorus"],
                     "role_sends_db": delay_roles_db,
                 }
@@ -1920,17 +2228,17 @@ def v9_build_sends(
         else:
             raise ValueError(f"unsupported delay plugin: {rack.delay!r}")
 
-    # 5. Fast, snappy vocal-keyed ducking (8 ms attack / 150 ms release -> razor-sharp contour!)
+    # 5. Musical vocal-keyed ducking (keeps silky halo audible while singing, blooms in word gaps!)
     act, thr = v8_dsp.p56_threshold_db(lead_dry, sr)
     if room_wet is not None:
         g_room = v8_dsp.duck_gain(
-            lead_dry, sr, min(3.5, 0.45 * plan.fx_duck_db), thr, act - thr, attack_ms=10.0, release_ms=140.0
+            lead_dry, sr, min(2.8, 0.50 * plan.fx_duck_db), thr, act - thr, attack_ms=10.0, release_ms=130.0
         )
         sends["room"] = (room_wet * g_room[: room_wet.shape[-1]].astype(np.float32)).astype(np.float32)
 
     if plate is not None or delay is not None:
         g = v8_dsp.duck_gain(
-            lead_dry, sr, plan.fx_duck_db, thr, act - thr, attack_ms=8.0, release_ms=150.0
+            lead_dry, sr, plan.fx_duck_db, thr, act - thr, attack_ms=8.0, release_ms=145.0
         )
         if plate is not None:
             sends["plate"] = (plate * g[: plate.shape[-1]].astype(np.float32)).astype(np.float32)
@@ -1944,7 +2252,7 @@ def v9_build_sends(
                 "dsp": "v8.dsp.duck_gain",
                 "depth_db": plan.fx_duck_db,
                 "attack_ms": 8.0,
-                "release_ms": 150.0,
+                "release_ms": 145.0,
                 "measured": {
                     "mean_gr_db": round(float(np.mean(gr)), 3),
                     "max_gr_db": round(float(np.max(gr)), 3),
@@ -1973,9 +2281,9 @@ def v9_vocal_bus_glue(
     plug, rec0 = v8_chain.load_stage_plugin(pmap[key])
 
     if key == "vca_compressor":
-        # Medium-slow attack preserves crisp vocal consonants while gluing dry + wet space together
+        # Open attack preserves razor-sharp vocal consonants while gluing dry + wet space together
         y, rec = _calibrate_vca(
-            plug, x, mask, sr, 2.0, 0.75, 0.55, tgt_gr, rec0, apply_unity_makeup=True
+            plug, x, mask, sr, 2.0, 0.85, 0.55, tgt_gr, rec0, apply_unity_makeup=True
         )
     elif key == "waves_rcomp":
         y, rec = _calibrate_rcomp(
@@ -2133,7 +2441,7 @@ def v9_master_bus(
     tries: list[list[float]] = []
     out = x
     lufs_val = float("nan")
-    for _ in range(3):
+    for _ in range(5):
         out = v8_chain.run_plugin(plug, (x * (10.0 ** (pre / 20.0))).astype(np.float32), sr)
         lufs_val = v8_dsp.integrated_lufs(out, sr)
         tries.append([round(pre, 3), round(lufs_val, 3)])

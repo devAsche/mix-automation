@@ -784,3 +784,25 @@ def test_v9_live_export_wires_native_sidechain_envelopex_and_vocal_bus_glue(tmp_
         sp.check_class(fx_bytes, sa.S1_NATIVE_COMP_CID)
 
 
+def test_active_padded_spans_and_wet_return_fader_calibration():
+    from mix_automation.v9 import chain as v9_chain
+
+    n = SR * 20
+    env = np.zeros(n, dtype=np.float32)
+    env[2 * SR : 5 * SR] = 1.0
+    env[14 * SR : 17 * SR] = 1.0
+    spans = v9_chain._active_padded_spans(env, n, SR, pad_s=1.0)
+    assert spans == [(1 * SR, 6 * SR), (13 * SR, 18 * SR)]
+
+    dry = np.ones(SR * 2, dtype=np.float32) * 0.2
+    wet_too_quiet = np.stack([dry, dry]) * (10.0 ** (-24.0 / 20.0))
+    cal_mask = np.ones(SR * 2, dtype=bool)
+    scaled, fader_db, landed_db = v9_chain._calibrate_wet_return_fader_db(
+        wet_too_quiet, dry, cal_mask, target_rel_db=-19.0
+    )
+    assert fader_db == pytest.approx(5.0, abs=0.1)
+    assert landed_db == pytest.approx(-19.0, abs=0.1)
+    assert float(np.sqrt(np.mean(scaled**2))) > float(np.sqrt(np.mean(wet_too_quiet**2))) * 1.7
+
+
+

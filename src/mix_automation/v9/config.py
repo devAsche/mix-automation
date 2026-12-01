@@ -13,8 +13,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.6.0"
-V9_VERSION_TAG = "v9_6_0"
+V9_VERSION = "v9.7.2"
+V9_VERSION_TAG = "v9_7_2"
 
 
 class V9Stage(str, Enum):
@@ -69,8 +69,10 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "eq_body_restore_max_db": (0.0, 3.0),
     "eq_nasal_max_cut_db": (0.0, 3.0),
     "eq_dyn_nasal_range_db": (0.0, 3.5),
-    "eq_forward_push_max_db": (0.0, 3.2),
+    "eq_forward_push_max_db": (0.0, 3.5),
     "eq_clarity_restore_max_db": (0.0, 3.5),
+    "slick_low_body_max_db": (0.0, 2.5),
+    "slick_mid_push_max_db": (0.0, 2.0),
     "slick_air_max_db": (0.0, 3.8),
     "eq_punch_hz": (1200.0, 2600.0),
     "eq_punch_db": (0.0, 2.0),
@@ -114,11 +116,12 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     # Backing Mid-only adaptive unmasking (strict <= 2.5 dB ceiling)
     "inst_unmask_max_db": (0.0, 2.5),
     "inst_unmask_verse_scale": (0.2, 1.0),
-    # Space guardrails (Zero-Mid Doubler allows clean stereo width up to -9.5 dB)
+    # Space guardrails (Zero-Mid Doubler & calibrated full-bandwidth room/plate/delay)
     "doubler_max_send_db": (-22.0, -9.5),
     "verse_space_attenuation_db": (0.0, 8.0),
     "fx_duck_min_db": (1.5, 9.0),
     "fx_duck_max_db": (3.0, 12.0),
+    "space_wet_trim_db": (-6.0, 6.0),
     # Master bus & integrated vocal balance target (active K-LUFS vocal - inst)
     "vocal_target_offset_lu": (-2.0, 3.0),
     "master_sat_amount": (0.0, 1.2),
@@ -130,7 +133,7 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
 
 @dataclass(frozen=True)
 class V9Profile:
-    """Deterministic engineering defaults for v9.6 (phrase-ridden clarity, push, S1 SC & glue)."""
+    """Deterministic engineering defaults for v9.7 (crisp articulation, thick core, full-band calibrated space)."""
 
     # 1. Section-local consonant-safe syllable micro-levelling
     micro_level_strength: float = 0.72
@@ -144,12 +147,14 @@ class V9Profile:
     eq_notch_cut_db: float = 1.4
     eq_dyn_lowmid_range_db: float = 1.5
     eq_high_tame_max_cut_db: float = 1.8
-    eq_body_restore_max_db: float = 1.8
-    eq_nasal_max_cut_db: float = 1.6
+    eq_body_restore_max_db: float = 2.2
+    eq_nasal_max_cut_db: float = 1.7
     eq_dyn_nasal_range_db: float = 2.2
-    eq_forward_push_max_db: float = 2.4
-    eq_clarity_restore_max_db: float = 2.4
-    slick_air_max_db: float = 2.6
+    eq_forward_push_max_db: float = 2.8
+    eq_clarity_restore_max_db: float = 2.8
+    slick_low_body_max_db: float = 1.6
+    slick_mid_push_max_db: float = 1.0
+    slick_air_max_db: float = 3.0
     eq_punch_hz: float = 1800.0
     eq_punch_db: float = 0.0
     eq_punch_q: float = 1.0
@@ -165,46 +170,47 @@ class V9Profile:
     section_drive_max_db: float = 2.5
     section_restore_max_db: float = 1.0
     section_balance_follow: float = 0.85
-    section_chorus_lift_lu: float = 0.95
+    section_chorus_lift_lu: float = 1.05
     section_quiet_tuck_lu: float = -0.50
     section_balance_max_db: float = 3.2
 
-    # 4. Complementary pinning + articulation-safe lead dynamics
+    # 4. Crisp articulation-preserving pinning + warm parallel core thickness
     rcomp1_gr_db: float = 3.0
     rcomp2_gr_db: float = 3.2
-    rcomp1_ratio: float = 4.0
+    rcomp1_ratio: float = 3.8
     rcomp2_ratio: float = 3.0
-    rcomp1_attack_ms: float = 2.5
+    rcomp1_attack_ms: float = 7.5
     rcomp1_release_ms: float = 45.0
-    rcomp_attack_ms: float = 24.0
-    rcomp_release_ms: float = 65.0
+    rcomp_attack_ms: float = 26.0
+    rcomp_release_ms: float = 60.0
     fast_vca_gr_db: float = 3.5
     cla76_target_gr_db: float = 11.5
-    cla76_mix_other: float = 0.14
-    cla76_mix_chorus: float = 0.30
+    cla76_mix_other: float = 0.16
+    cla76_mix_chorus: float = 0.34
     la2a_gr_other_db: float = 2.4
     la2a_gr_chorus_db: float = 4.2
 
-    # 5. Dynamic resonance smoothing + high-cutoff de-esser + peak limiter
-    soothe_target_db: float = 0.75
-    deess_target_db: float = 2.2
-    deess_cutoff_hz: float = 6200.0
+    # 5. Articulation-safe resonance smoothing + accurately calibrated de-esser + clean peak catch
+    soothe_target_db: float = 0.55
+    deess_target_db: float = 1.6
+    deess_cutoff_hz: float = 6000.0
     mid_sat_amount: float = 0.0
     mid_sat_wet: float = 0.0
-    lead_limiter_peak_gr_db: float = 3.2
+    lead_limiter_peak_gr_db: float = 2.4
 
     # 6. Chorus-weighted Mid-only adaptive backing pocket (1.0-4.2 kHz)
-    inst_unmask_max_db: float = 2.10
+    inst_unmask_max_db: float = 2.15
     inst_unmask_verse_scale: float = 0.40
 
-    # 7. True-stereo space with Zero-Mid doubler & live S1 sidechain ducking
+    # 7. Calibrated full-bandwidth stereo space + musical SC ducking (never bone-dry!)
     doubler_max_send_db: float = -9.5
-    verse_space_attenuation_db: float = 4.5
-    fx_duck_min_db: float = 5.5
-    fx_duck_max_db: float = 8.5
+    verse_space_attenuation_db: float = 3.5
+    fx_duck_min_db: float = 3.8
+    fx_duck_max_db: float = 5.5
+    space_wet_trim_db: float = 0.0
 
     # 8. Pro-aligned forward vocal placement & commercial 2mix bus glue
-    vocal_target_offset_lu: float = 1.45
+    vocal_target_offset_lu: float = 1.75
     master_sat_amount: float = 0.75
     master_glue_gr_db: float = 3.2
     master_glue_wet: float = 0.36

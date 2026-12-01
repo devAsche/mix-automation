@@ -931,9 +931,16 @@ def export_v9_song(
         fx_uid = v8_s1._uid()
         fx_uid_by_label[fx_label] = fx_uid
         target_level_db = _live_send_level_db(fx_label, rep, inserts_by_ch)
+        meta_fx_fader = next(
+            (float(ins.meta["fx_fader_db"]) for ins in fx_ins_list if "fx_fader_db" in ins.meta),
+            None,
+        )
         if fx_label in NONLINEAR_PARALLEL_FX:
             send_db = 0.0
-            fx_fader_db = target_level_db
+            fx_fader_db = target_level_db if meta_fx_fader is None else float(np.clip(meta_fx_fader, -24.0, 6.0))
+        elif meta_fx_fader is not None:
+            send_db = -6.0
+            fx_fader_db = float(np.clip(meta_fx_fader, -24.0, 6.0))
         else:
             send_db = target_level_db
             fx_fader_db = 0.0
