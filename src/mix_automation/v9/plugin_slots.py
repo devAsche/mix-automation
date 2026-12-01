@@ -21,9 +21,11 @@ ROLE_CHOICES: dict[str, tuple[str, ...]] = {
     "parallel_comp": ("waves_cla76", "vca_compressor", "none"),
     "body_comp": ("uad_la2a", "waves_cla3a", "waves_rcomp", "none"),
     "color_eq": ("none", "slick_eq", "uad_pultec_eqp1a", "uad_pultec_meq5"),
+    "resonance_tamer": ("soothe2", "none"),
     "deesser": ("rx10_deess", "soothe2", "none"),
     "mid_saturator": ("saturation_knob", "izotope_trash2", "none"),
     "lead_limiter": ("khs_limiter", "waves_l1", "none"),
+    "vocal_bus_glue": ("vca_compressor", "uad_la2a", "waves_rcomp", "none"),
     "doubler": ("vocal_doubler", "waves_doubler2", "none"),
     "room_reverb": ("phoenix_verb", "none"),
     "main_reverb": ("rev_plate_140", "exponential_r2", "none"),
@@ -84,9 +86,11 @@ class V9PluginRack:
     parallel_comp: str = "waves_cla76"
     body_comp: str = "uad_la2a"
     color_eq: str = "slick_eq"
+    resonance_tamer: str = "soothe2"
     deesser: str = "rx10_deess"
     mid_saturator: str = "none"
     lead_limiter: str = "khs_limiter"
+    vocal_bus_glue: str = "vca_compressor"
     doubler: str = "vocal_doubler"
     room_reverb: str = "phoenix_verb"
     main_reverb: str = "exponential_r2"
@@ -130,9 +134,11 @@ V9_RACK_PRESETS: dict[str, V9PluginRack] = {
         parallel_comp="none",
         body_comp="uad_la2a",
         color_eq="slick_eq",
+        resonance_tamer="none",
         deesser="soothe2",
         mid_saturator="none",
         lead_limiter="khs_limiter",
+        vocal_bus_glue="uad_la2a",
         main_reverb="exponential_r2",
         delay="waves_h_delay",
     ),
@@ -154,9 +160,11 @@ V9_RACK_PRESETS: dict[str, V9PluginRack] = {
         parallel_comp="none",
         body_comp="uad_la2a",
         color_eq="slick_eq",
+        resonance_tamer="none",
         deesser="rx10_deess",
         mid_saturator="none",
         lead_limiter="khs_limiter",
+        vocal_bus_glue="vca_compressor",
         doubler="vocal_doubler",
         room_reverb="phoenix_verb",
         main_reverb="exponential_r2",
@@ -223,7 +231,15 @@ def resolve_v9_plugin_rack(
     if fast_comp:
         # Honor --v9-fast-comp for any Waves slots not explicitly overridden by the user
         fast_patch: dict[str, str] = {}
-        for role in ("level_comp1", "level_comp2", "parallel_comp", "body_comp", "lead_limiter", "delay"):
+        for role in (
+            "level_comp1",
+            "level_comp2",
+            "parallel_comp",
+            "body_comp",
+            "lead_limiter",
+            "vocal_bus_glue",
+            "delay",
+        ):
             if role in merged:
                 continue
             cur = getattr(rack, role)
@@ -234,6 +250,7 @@ def resolve_v9_plugin_rack(
                     "parallel_comp": "none",
                     "body_comp": "uad_la2a",
                     "lead_limiter": "khs_limiter",
+                    "vocal_bus_glue": "vca_compressor",
                     "delay": "khs_dual_delay",
                 }[role]
                 fast_patch[role] = fallback

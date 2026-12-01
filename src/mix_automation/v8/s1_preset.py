@@ -107,6 +107,13 @@ def load_vstpreset_into(plug: Any, data: bytes) -> None:
 
 def check_class(data: bytes, class_id: str) -> None:
     want = class_id.strip("{}").replace("-", "").upper()
+    head = data.lstrip(b"\xef\xbb\xbf \t\r\n")[:256]
+    if head.startswith(b"<?xml") or b"<AudioEffectPreset" in head:
+        root = parse_s1_xml(data)
+        got = (root.get("cid") or "").strip("{}").replace("-", "").upper()
+        if got != want:
+            raise S1PresetError(f".fxpreset class {got} is not the expected {want}")
+        return
     got = parse_vstpreset(data)["class_id"].upper()
     if got != want:
         raise S1PresetError(f".vstpreset class {got} is not the expected {want}")

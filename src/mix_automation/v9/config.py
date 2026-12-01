@@ -13,8 +13,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.5.0"
-V9_VERSION_TAG = "v9_5_0"
+V9_VERSION = "v9.6.0"
+V9_VERSION_TAG = "v9_6_0"
 
 
 class V9Stage(str, Enum):
@@ -67,10 +67,20 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "eq_dyn_lowmid_range_db": (0.0, 3.0),
     "eq_high_tame_max_cut_db": (0.0, 3.0),
     "eq_body_restore_max_db": (0.0, 3.0),
-    "eq_clarity_restore_max_db": (0.0, 2.5),
+    "eq_nasal_max_cut_db": (0.0, 3.0),
+    "eq_dyn_nasal_range_db": (0.0, 3.5),
+    "eq_forward_push_max_db": (0.0, 3.2),
+    "eq_clarity_restore_max_db": (0.0, 3.5),
+    "slick_air_max_db": (0.0, 3.8),
     "eq_punch_hz": (1200.0, 2600.0),
     "eq_punch_db": (0.0, 2.0),
     "eq_punch_q": (0.7, 2.0),
+    # Backing-coupled phrase/word-level distance rider (live Studio One .envelopex)
+    "phrase_rider_strength": (0.0, 0.85),
+    "phrase_rider_max_boost_db": (0.0, 4.0),
+    "phrase_rider_max_cut_db": (0.0, 3.5),
+    # Vocal bus cohesion glue (live Vocal Bus insert)
+    "vocal_bus_glue_gr_db": (0.0, 3.0),
     # Section compressor drive & backing-coupled section balance
     "section_drive_scale": (0.0, 0.85),
     "section_drive_max_db": (0.0, 3.0),
@@ -94,7 +104,8 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "cla76_mix_chorus": (0.0, 0.38),
     "la2a_gr_other_db": (1.0, 4.0),
     "la2a_gr_chorus_db": (1.5, 5.5),
-    # Single-stage de-ess, optional inline/mid saturation, peak limiter
+    # Single-stage resonance guard + de-ess, optional inline/mid saturation, peak limiter
+    "soothe_target_db": (0.0, 2.5),
     "deess_target_db": (0.0, 4.0),
     "deess_cutoff_hz": (4500.0, 8500.0),
     "mid_sat_amount": (0.0, 2.5),
@@ -119,25 +130,35 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
 
 @dataclass(frozen=True)
 class V9Profile:
-    """Deterministic engineering defaults for v9.5 (pinned forward core, crisp contour, 3-section)."""
+    """Deterministic engineering defaults for v9.6 (phrase-ridden clarity, push, S1 SC & glue)."""
 
     # 1. Section-local consonant-safe syllable micro-levelling
     micro_level_strength: float = 0.72
     micro_level_max_cut_db: float = 5.0
     micro_level_max_boost_db: float = 4.5
 
-    # 2. Body-preserving, register-aware EQ (protects 180-700 Hz core & 3-5 kHz contour)
+    # 2. Body-preserving, clarity-forward, nasal-stabilized register-aware EQ
     hpf_min_hz: float = 80.0
     hpf_max_hz: float = 105.0
     eq_lowmid_max_cut_db: float = 2.0
-    eq_notch_cut_db: float = 1.5
+    eq_notch_cut_db: float = 1.4
     eq_dyn_lowmid_range_db: float = 1.5
     eq_high_tame_max_cut_db: float = 1.8
-    eq_body_restore_max_db: float = 2.0
-    eq_clarity_restore_max_db: float = 1.6
+    eq_body_restore_max_db: float = 1.8
+    eq_nasal_max_cut_db: float = 1.6
+    eq_dyn_nasal_range_db: float = 2.2
+    eq_forward_push_max_db: float = 2.4
+    eq_clarity_restore_max_db: float = 2.4
+    slick_air_max_db: float = 2.6
     eq_punch_hz: float = 1800.0
     eq_punch_db: float = 0.0
     eq_punch_q: float = 1.0
+
+    # 2b. Phrase/word-level backing-coupled distance rider + Vocal Bus cohesion glue
+    phrase_rider_strength: float = 0.65
+    phrase_rider_max_boost_db: float = 3.0
+    phrase_rider_max_cut_db: float = 2.5
+    vocal_bus_glue_gr_db: float = 1.5
 
     # 3. Section compressor drive & backing-coupled section balance
     section_drive_scale: float = 0.65
@@ -158,35 +179,36 @@ class V9Profile:
     rcomp_attack_ms: float = 24.0
     rcomp_release_ms: float = 65.0
     fast_vca_gr_db: float = 3.5
-    cla76_target_gr_db: float = 10.5
-    cla76_mix_other: float = 0.12
-    cla76_mix_chorus: float = 0.26
-    la2a_gr_other_db: float = 2.2
-    la2a_gr_chorus_db: float = 3.8
+    cla76_target_gr_db: float = 11.5
+    cla76_mix_other: float = 0.14
+    cla76_mix_chorus: float = 0.30
+    la2a_gr_other_db: float = 2.4
+    la2a_gr_chorus_db: float = 4.2
 
-    # 5. Clean high-cutoff de-esser, zero-phase inline harmonics (mid_sat parallel off by default), limiter
-    deess_target_db: float = 2.0
-    deess_cutoff_hz: float = 5800.0
+    # 5. Dynamic resonance smoothing + high-cutoff de-esser + peak limiter
+    soothe_target_db: float = 0.75
+    deess_target_db: float = 2.2
+    deess_cutoff_hz: float = 6200.0
     mid_sat_amount: float = 0.0
     mid_sat_wet: float = 0.0
     lead_limiter_peak_gr_db: float = 3.2
 
-    # 6. Chorus-weighted Mid-only adaptive backing pocket
-    inst_unmask_max_db: float = 1.65
+    # 6. Chorus-weighted Mid-only adaptive backing pocket (1.0-4.2 kHz)
+    inst_unmask_max_db: float = 2.10
     inst_unmask_verse_scale: float = 0.40
 
-    # 7. True-stereo space with Zero-Mid doubler, real verse/chorus contrast & snappy ducking
-    doubler_max_send_db: float = -11.5
-    verse_space_attenuation_db: float = 4.0
+    # 7. True-stereo space with Zero-Mid doubler & live S1 sidechain ducking
+    doubler_max_send_db: float = -9.5
+    verse_space_attenuation_db: float = 4.5
     fx_duck_min_db: float = 5.5
     fx_duck_max_db: float = 8.5
 
-    # 8. Pro-aligned forward vocal placement & clean 2mix bus glue
-    vocal_target_offset_lu: float = 1.35
-    master_sat_amount: float = 0.7
-    master_glue_gr_db: float = 2.8
-    master_glue_wet: float = 0.32
-    master_target_lufs: float = -9.2
+    # 8. Pro-aligned forward vocal placement & commercial 2mix bus glue
+    vocal_target_offset_lu: float = 1.45
+    master_sat_amount: float = 0.75
+    master_glue_gr_db: float = 3.2
+    master_glue_wet: float = 0.36
+    master_target_lufs: float = -8.6
 
     def to_dict(self) -> dict[str, float]:
         return asdict(self)

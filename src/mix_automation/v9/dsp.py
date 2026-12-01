@@ -666,14 +666,23 @@ def backing_guided_eq_profile(
     i24_n = i24 - float(np.mean(i24[norm_m]))
     excess_over_inst = v24_n - i24_n
 
-    # Measure true vocal body (180-700 Hz) & edge (3-6 kHz) relative to 700-3000 Hz core
+    # Measure true vocal body (180-700 Hz), nasal/muffle (700-1450 vs 1500-3500 Hz),
+    # forward push (1600-3400 Hz), clarity edge (3-6 kHz), and open air (8-14 kHz)
     def _band_e(spec: np.ndarray, lo: float, hi: float) -> float:
         sel = (freqs >= lo) & (freqs < hi)
         return float(np.sum(spec[sel]) + 1e-20)
 
     ref_core = _band_e(v_ltas, 700.0, 3000.0)
     body_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 180.0, 700.0) / ref_core))
+    nasal_vs_fwd_db = float(
+        10.0 * np.log10(_band_e(v_ltas, 700.0, 1450.0) / _band_e(v_ltas, 1500.0, 3500.0))
+    )
+    push_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 1600.0, 3400.0) / ref_core))
     edge_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 3000.0, 6000.0) / ref_core))
+    air_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 8000.0, 14000.0) / ref_core))
+
+    # Section energy scale for forward clarity (slightly more intimate in verse, full push in chorus)
+    sec_push_scale = 0.72 if section_tag == "verse" else (0.90 if section_tag == "prechorus" else 1.0)
 
     bands: list[dict[str, Any]] = [
         {
@@ -753,27 +762,77 @@ def backing_guided_eq_profile(
 
     # 2. Automatic body/core warmth restoration when vocal (or high chorus) is lean in 180-700 Hz
     body_restore_db = 0.0
-    if body_rel_db < -1.2 and prof.eq_body_restore_max_db > 0.05:
+    if body_rel_db < -1.4 and prof.eq_body_restore_max_db > 0.05:
         body_restore_db = float(
-            np.clip((-1.2 - body_rel_db) * 0.55, 0.4, prof.eq_body_restore_max_db)
+            np.clip((-1.4 - body_rel_db) * 0.50, 0.4, prof.eq_body_restore_max_db)
         )
         _add_band(245.0, body_restore_db, 0.85, tag="core_body_restore")
 
-    # 3. Strict narrow ringing notch in 2-5 kHz (never carve broad contour!)
-    for hz, _prom_db in _pick_peaks(2000.0, 5000.0, 1, 1.0 / 16.0, 1.0, 1.8):
-        _add_band(hz, -prof.eq_notch_cut_db, 4.5, tag="uppermid_narrow_ring")
-
-    # 4. Automatic clean clarity restoration when 3-6 kHz contour is deeply recessed
-    clarity_restore_db = 0.0
-    if edge_rel_db < -12.5 and prof.eq_clarity_restore_max_db > 0.05:
-        clarity_restore_db = float(
-            np.clip((-12.5 - edge_rel_db) * 0.48, 0.35, prof.eq_clarity_restore_max_db)
+    # 2b. Clear muffled / nasal honk buildup (700-1450 Hz) + dynamic nasal stabilizer on belting
+    nasal_cut_db = 0.0
+    if nasal_vs_fwd_db > 2.2 and prof.eq_nasal_max_cut_db > 0.05:
+        nasal_sel = (freqs >= 750.0) & (freqs <= 1380.0)
+        if np.any(nasal_sel):
+            nasal_centroid = float(
+                np.sum(freqs[nasal_sel] * v_ltas[nasal_sel]) / (np.sum(v_ltas[nasal_sel]) + 1e-20)
+            )
+            nasal_hz = float(np.clip(nasal_centroid, 780.0, 1320.0))
+        else:
+            nasal_hz = 1000.0
+        nasal_cut_db = -float(
+            np.clip((nasal_vs_fwd_db - 2.2) * 0.42, 0.5, prof.eq_nasal_max_cut_db)
         )
-        _add_band(3800.0, clarity_restore_db, 1.0, tag="contour_clarity_restore")
+        _add_band(nasal_hz, nasal_cut_db, 1.55, tag="nasal_muffle_clear")
 
-    # 5. Narrow HF metallic ring control (8-14 kHz)
+    if prof.eq_dyn_nasal_range_db > 0.2 and nasal_vs_fwd_db > 1.8:
+        best_nasal: tuple[float, float] | None = None
+        for fc in (860.0, 1060.0, 1260.0):
+            sel = (freqs >= fc / 1.18) & (freqs <= fc * 1.18)
+            if not np.any(sel):
+                continue
+            b_db = 10.0 * np.log10(pv[voiced][:, sel].sum(axis=1) + 1e-20)
+            swing = float(np.percentile(b_db, 92) - np.percentile(b_db, 50))
+            if best_nasal is None or swing > best_nasal[0]:
+                best_nasal = (swing, fc)
+        if best_nasal is not None:
+            _sw, dyn_nasal_hz = best_nasal
+            _add_band(
+                dyn_nasal_hz,
+                0.0,
+                2.2,
+                extra={
+                    "dynamic": True,
+                    "threshold": -20.0,
+                    "dynamic_range": round(prof.eq_dyn_nasal_range_db, 2),
+                    "ratio": 2.4,
+                    "attack": 10.0,
+                    "release": 75.0,
+                },
+                tag="dynamic_nasal_stabilizer",
+            )
+
+    # 3. Strict narrow ringing notch in 2-5 kHz (Q=5.0 so broad forward clarity stays intact!)
+    for hz, _prom_db in _pick_peaks(2000.0, 5000.0, 1, 1.0 / 16.0, 1.0, 2.0):
+        _add_band(hz, -prof.eq_notch_cut_db, 5.0, tag="uppermid_narrow_ring")
+
+    # 3b. Pro-aligned forward core push (1.6-3.4 kHz -> target -4.2 dB rel core)
+    forward_push_db = 0.0
+    if push_rel_db < -4.5 and prof.eq_forward_push_max_db > 0.05:
+        raw_push = (-4.5 - push_rel_db) * 0.78 * sec_push_scale
+        forward_push_db = float(np.clip(raw_push, 0.45, prof.eq_forward_push_max_db))
+        push_hz = 2250.0 if section_tag == "verse" else 2450.0
+        _add_band(push_hz, forward_push_db, 0.95, tag="forward_core_push")
+
+    # 4. Automatic clean clarity / intelligibility restoration (3-6 kHz -> target -9.5 dB rel core)
+    clarity_restore_db = 0.0
+    if edge_rel_db < -9.8 and prof.eq_clarity_restore_max_db > 0.05:
+        raw_clar = (-9.8 - edge_rel_db) * 0.65 * sec_push_scale
+        clarity_restore_db = float(np.clip(raw_clar, 0.45, prof.eq_clarity_restore_max_db))
+        _add_band(4500.0, clarity_restore_db, 0.95, tag="contour_clarity_restore")
+
+    # 5. Narrow HF metallic ring control (8-14 kHz, strictly surgical Q=5.0)
     for hz, _prom_db in _pick_peaks(8000.0, 14000.0, 1, 1.0 / 48.0, 1.0 / 3.0, 0.8):
-        _add_band(hz, -prof.eq_notch_cut_db, 4.0, tag="hf_narrow_ring")
+        _add_band(hz, -prof.eq_notch_cut_db, 5.0, tag="hf_narrow_ring")
 
     # 6. Dynamic low-mid mud guard ONLY when low-mid isn't already deficient
     if prof.eq_dyn_lowmid_range_db > 0.2 and body_rel_db >= -2.0:
@@ -807,7 +866,7 @@ def backing_guided_eq_profile(
     hi_mask = (grid24 >= 6000.0) & (grid24 < 16000.0)
     high_gap_db = float(np.mean(i24_n[hi_mask] - v24_n[hi_mask]))
     high_tame_db = 0.0
-    if high_gap_db < 3.5 and prof.eq_high_tame_max_cut_db > 0.0:
+    if high_gap_db < 3.5 and air_rel_db > -15.0 and prof.eq_high_tame_max_cut_db > 0.0:
         high_tame_db = -float(
             np.clip((3.5 - high_gap_db) * 0.40, 0.0, prof.eq_high_tame_max_cut_db)
         )
@@ -827,8 +886,13 @@ def backing_guided_eq_profile(
             "f0_median_hz": round(f0_hz, 1),
             "hpf_hz": round(hpf_hz, 1),
             "body_180_700_rel_db": round(body_rel_db, 2),
+            "nasal_vs_fwd_db": round(nasal_vs_fwd_db, 2),
+            "push_1k6_3k4_rel_db": round(push_rel_db, 2),
             "edge_3k_6k_rel_db": round(edge_rel_db, 2),
+            "air_8k_14k_rel_db": round(air_rel_db, 2),
             "body_restore_db": round(body_restore_db, 2),
+            "nasal_cut_db": round(nasal_cut_db, 2),
+            "forward_push_db": round(forward_push_db, 2),
             "clarity_restore_db": round(clarity_restore_db, 2),
             "backing_minus_vocal_high_gap_db": round(high_gap_db, 2),
             "high_tame_db": round(high_tame_db, 2),
@@ -863,8 +927,8 @@ def apply_punch_peaking_eq(
 
 # ---- 5. Mid-only, chorus-weighted adaptive backing unmasking
 
-UNMASK_BANDS_HZ: tuple[tuple[float, float], ...] = ((350.0, 900.0), (1000.0, 3500.0))
-UNMASK_WEIGHTS: tuple[float, float] = (0.45, 1.0)
+UNMASK_BANDS_HZ: tuple[tuple[float, float], ...] = ((350.0, 900.0), (1000.0, 4200.0))
+UNMASK_WEIGHTS: tuple[float, float] = (0.42, 1.0)
 UNMASK_HARD_CAP_DB = 2.5
 _UNMASK_NFFT = 2048
 _UNMASK_HOP = 512
@@ -1062,17 +1126,17 @@ def analyze_backing_space(
     else:
         archetype = "dry_tight"
 
-    # Zero-Mid stereo doubler (-18 dB Mid cut) + true-stereo R2 plate + snappy deep ducking
-    doubler_send = min(_lerp(-15.5, -13.8, density), prof.doubler_max_send_db - 1.5)
+    # Zero-Mid stereo doubler (-18 dB Mid cut) + true-stereo R2 plate + live S1 sidechain ducking
+    doubler_send = min(_lerp(-13.5, -11.8, density), prof.doubler_max_send_db - 1.5)
     doubler_extra = float(
-        np.clip(_lerp(1.5, 2.2, density), 0.0, prof.doubler_max_send_db - doubler_send)
+        np.clip(_lerp(1.5, 2.3, density), 0.0, prof.doubler_max_send_db - doubler_send)
     )
-    room_send = _lerp(-15.0, -16.2, density)
-    room_decay = _lerp(0.52, 0.38, density)
-    plate_send = _lerp(-15.5, -16.8, density)
-    plate_decay = _lerp(1.55, 1.15, density)
-    plate_predelay = _lerp(38.0, 50.0, density)
-    delay_send = _lerp(-20.0, -22.0, density)
+    room_send = _lerp(-14.0, -15.2, density)
+    room_decay = _lerp(0.54, 0.40, density)
+    plate_send = _lerp(-14.2, -15.4, density)
+    plate_decay = _lerp(1.58, 1.20, density)
+    plate_predelay = _lerp(38.0, 48.0, density)
+    delay_send = _lerp(-19.5, -21.2, density)
     delay_type = 1 if density < 0.55 else 0
     fx_duck = _lerp(prof.fx_duck_min_db, prof.fx_duck_max_db, density)
 
@@ -1203,3 +1267,204 @@ def normalize_lufs_for_listening(
     if peak > ceil:
         y = y * (ceil / peak)
     return y.astype(np.float32)
+
+
+# ---- 8. Phrase / word-level backing-coupled distance rider (1:1 live Studio One .envelopex)
+
+
+def compute_phrase_distance_automation(
+    lead_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    role_rows: Sequence[dict[str, Any]],
+    role_faders_db: dict[str, float],
+    sr: int,
+    *,
+    strength: float = 0.65,
+    max_boost_db: float = 3.0,
+    max_cut_db: float = 2.5,
+    window_ms: float = 320.0,
+    hop_ms: float = 20.0,
+    rise_ms: float = 110.0,
+    fall_ms: float = 180.0,
+    tol_db: float = 0.14,
+) -> tuple[np.ndarray, dict[str, list[tuple[float, float]]], dict[str, Any]]:
+    """Stabilize phrase/word-scale vocal distance against backing & spectral/nasal dips.
+
+    Measures BOTH K-weighted loudness (`0.55`) and competing forward-clarity band `1.2-4.5 kHz`
+    (`0.45`) on a 320 ms rolling window so momentary dips during belting/nasal shifts or backing
+    surges are smoothly lifted without pumping consonants or noise floors.
+
+    Returns:
+      - `ridden_mono`: lead audio multiplied by the EXACT piecewise-linear breakpoints
+        that Studio One plays back from `.envelopex` (1:1 parity!).
+      - `role_breakpoints_s_db`: `{role_name: [(time_s, total_fader_db), ...]}` ready for
+        `s1_automation.encode_envelopex` (carrying `role_fader_db + delta_db` inside each
+        role's active spans, anchored cleanly to `role_fader_db` outside).
+      - `stats`: quantitative before/after P10/IQR stability diagnostics.
+    """
+    from mix_automation.v9 import s1_automation as sa
+
+    x = np.asarray(lead_mono, dtype=np.float64)
+    n = len(x)
+    empty_pts = {r: [(0.0, round(float(f), 3))] for r, f in role_faders_db.items()}
+    if n < sr // 2 or strength <= 0.0 or (max_boost_db <= 0.0 and max_cut_db <= 0.0):
+        return x.astype(np.float32), empty_pts, {"enabled": False}
+
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    if inst.ndim == 1:
+        inst = np.stack([inst, inst])
+    inst = inst[:, :n] if inst.shape[1] >= n else np.pad(inst, ((0, 0), (0, n - inst.shape[1])))
+    inst_mono = 0.5 * (inst[0] + inst[1])
+
+    hop = max(128, round(sr * (hop_ms * 1e-3)))
+    n_frames = max(1, int(np.ceil(n / hop)))
+    dt = hop / float(sr)
+    pad_len = n_frames * hop - n
+
+    # Consonant protection + vowel/active mask at exact hop
+    vowel_mask, cons_mask, _ = compute_vowel_consonant_masks_safe(
+        x.astype(np.float32), sr=sr, hop_samples=hop
+    )
+    if len(vowel_mask) != n_frames:
+        vowel_mask = np.resize(vowel_mask, n_frames)
+        cons_mask = np.resize(cons_mask, n_frames)
+
+    # K-weighted loudness + 1.2-4.5 kHz forward clarity competing band
+    kv = v8_dsp.k_weight(np.stack([x, x]), sr)[0]
+    ki_st = v8_dsp.k_weight(inst, sr)
+    ki_e_samp = 0.5 * (ki_st[0] ** 2 + ki_st[1] ** 2)
+
+    fv = _safe_bandpass(x.astype(np.float32), 1200.0, 4500.0, sr).astype(np.float64)
+    fi = _safe_bandpass(inst_mono.astype(np.float32), 1200.0, 4500.0, sr).astype(np.float64)
+
+    def _frame_pow(sig_sq: np.ndarray) -> np.ndarray:
+        return np.mean(np.pad(sig_sq, (0, pad_len)).reshape(n_frames, hop), axis=1)
+
+    win_fr = max(3, round((window_ms * 1e-3) / dt))
+    ev_k = ndimage.uniform_filter1d(_frame_pow(kv**2), size=win_fr, mode="nearest")
+    ei_k = ndimage.uniform_filter1d(_frame_pow(ki_e_samp), size=win_fr, mode="nearest")
+    ev_f = ndimage.uniform_filter1d(_frame_pow(fv**2), size=win_fr, mode="nearest")
+    ei_f = ndimage.uniform_filter1d(_frame_pow(fi**2), size=win_fr, mode="nearest")
+
+    v_db_k = 10.0 * np.log10(ev_k + EPS)
+    k_vi = v_db_k - 10.0 * np.log10(ei_k + EPS)
+    fwd_vi = 10.0 * np.log10(ev_f + EPS) - 10.0 * np.log10(ei_f + EPS)
+    eff_vi = 0.55 * k_vi + 0.45 * fwd_vi
+
+    v_peak = float(np.percentile(v_db_k, 96))
+    active = (v_db_k >= (v_peak - 24.0)) & (vowel_mask | (~cons_mask))
+    if int(np.count_nonzero(active)) < 10:
+        return x.astype(np.float32), empty_pts, {"enabled": False, "reason": "too_few_active_frames"}
+
+    frame_t = (np.arange(n_frames) + 0.5) * dt
+    # Assign each frame to its role name
+    frame_role: list[str | None] = [None] * n_frames
+    role_spans: dict[str, list[tuple[float, float]]] = {}
+    for row in role_rows:
+        rn = row.get("mix_role")
+        if not rn:
+            continue
+        t0, t1 = float(row["t0"]), float(row["t1"])
+        role_spans.setdefault(rn, []).append((t0, t1))
+        m_span = (frame_t >= t0) & (frame_t < t1)
+        for idx in np.flatnonzero(m_span):
+            frame_role[int(idx)] = rn
+
+    global_ref = float(np.median(eff_vi[active]))
+    ref_curve = np.full(n_frames, global_ref, dtype=np.float64)
+    role_refs: dict[str, float] = {}
+    for rn in role_faders_db:
+        m_r = active & np.array([fr == rn for fr in frame_role], dtype=bool)
+        if int(np.count_nonzero(m_r)) >= 8:
+            r_med = float(np.median(eff_vi[m_r]))
+            role_refs[rn] = round(r_med, 2)
+            for idx in np.flatnonzero(np.array([fr == rn for fr in frame_role], dtype=bool)):
+                ref_curve[int(idx)] = r_med
+
+    # Raw phrase distance correction strictly on active voiced frames
+    raw_corr = np.zeros(n_frames, dtype=np.float64)
+    corr_val = np.clip(strength * (ref_curve - eff_vi), -max_cut_db, max_boost_db)
+    raw_corr[active] = corr_val[active]
+
+    # Bridge short <=140ms pauses between sung words so phrases glide smoothly
+    bridge = max(1, round(0.14 / dt))
+    near_sung = ndimage.binary_closing(active, structure=np.ones(bridge, dtype=bool))
+    gap = near_sung & (~active) & (~cons_mask)
+    if np.any(gap):
+        a_idx = np.flatnonzero(active)
+        g_idx = np.flatnonzero(gap)
+        raw_corr[g_idx] = np.interp(g_idx, a_idx, raw_corr[a_idx])
+
+    # Never lift consonants or silence/breaths
+    raw_corr[cons_mask] = np.minimum(raw_corr[cons_mask], 0.4)
+    raw_corr[~(active | gap | cons_mask)] = 0.0
+
+    # Smooth human-fader trajectory (causal asym + gentle zero-phase polish)
+    sm = _asym_smooth_1d(raw_corr, dt=dt, rise_ms=rise_ms, fall_ms=fall_ms)
+    sm = ndimage.uniform_filter1d(sm, size=max(3, round(0.16 / dt)), mode="nearest")
+    sm[cons_mask] = np.minimum(sm[cons_mask], 0.5)
+    sm = np.clip(sm, -max_cut_db, max_boost_db)
+
+    # Simplify into editable Studio One breakpoints per role AND evaluate exact 1:1 curve!
+    dur_s = n / float(sr)
+    sample_t = np.arange(n, dtype=np.float64) / float(sr)
+    applied_delta_db = np.zeros(n, dtype=np.float64)
+    role_breakpoints: dict[str, list[tuple[float, float]]] = {}
+    total_pts = 0
+
+    for rn, base_fdr in role_faders_db.items():
+        spans = role_spans.get(rn) or []
+        if not spans:
+            role_breakpoints[rn] = [(0.0, round(float(base_fdr), 3))]
+            continue
+        # Build masked curve: active delta inside this role's spans, 0.0 outside
+        in_role = np.zeros(n_frames, dtype=bool)
+        for t0, t1 in spans:
+            in_role |= (frame_t >= t0) & (frame_t < t1)
+        delta_role = np.where(in_role, sm, 0.0)
+        # Ensure clean boundary anchors at t=0 and t=dur_s
+        t_aug = np.concatenate(([0.0], frame_t, [dur_s]))
+        d_aug = np.concatenate(([0.0], delta_role, [0.0]))
+        pts_delta = sa.simplify_automation_points(
+            t_aug, d_aug, tol_db=tol_db, min_dt_s=0.10, max_points=650
+        )
+        # Total Studio One fader lane = base_fader_db + delta_db (clamped to Studio One [-24, +9.5] dB)
+        pts_total = [
+            (t_p, round(float(np.clip(float(base_fdr) + d_p, -24.0, 9.5)), 3))
+            for t_p, d_p in pts_delta
+        ]
+        role_breakpoints[rn] = pts_total
+        total_pts += len(pts_total)
+
+        # Evaluate the EXACT piecewise-linear delta inside this role's sample spans
+        eval_d = sa.eval_piecewise_linear_db(sample_t, pts_delta, default_db=0.0)
+        for t0, t1 in spans:
+            s0 = max(0, round(t0 * sr))
+            s1 = min(n, round(t1 * sr))
+            applied_delta_db[s0:s1] = eval_d[s0:s1]
+
+    out = (x * (10.0 ** (applied_delta_db / 20.0))).astype(np.float32)
+
+    # Diagnostics: before vs after effective VI spread over active vocal frames
+    d_fr = np.interp(frame_t, sample_t[:: max(1, hop // 4)], applied_delta_db[:: max(1, hop // 4)])
+    eff_after = eff_vi + d_fr
+    before_iqr = float(np.percentile(eff_vi[active], 90) - np.percentile(eff_vi[active], 10))
+    after_iqr = float(np.percentile(eff_after[active], 90) - np.percentile(eff_after[active], 10))
+    before_p10 = float(np.percentile(eff_vi[active], 10))
+    after_p10 = float(np.percentile(eff_after[active], 10))
+
+    stats = {
+        "enabled": True,
+        "strength": round(float(strength), 3),
+        "window_ms": round(float(window_ms), 1),
+        "before_eff_vi_p90_p10_db": round(before_iqr, 2),
+        "after_eff_vi_p90_p10_db": round(after_iqr, 2),
+        "before_eff_vi_p10_db": round(before_p10, 2),
+        "after_eff_vi_p10_db": round(after_p10, 2),
+        "max_boost_db": round(float(np.max(applied_delta_db)), 2),
+        "max_cut_db": round(float(-np.min(applied_delta_db)), 2),
+        "total_breakpoints": total_pts,
+        "breakpoints_per_role": {r: len(p) for r, p in role_breakpoints.items()},
+        "role_eff_vi_refs": role_refs,
+    }
+    return out, role_breakpoints, stats

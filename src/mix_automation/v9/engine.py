@@ -80,6 +80,12 @@ def _render_stage_mix(
     sends_used = sends_base if flags.enable_space else {}
 
     vb0 = v8_chain.vocal_bus(lead_base, sends_used, n)
+    vbus_glue_info: dict[str, Any] = {"enabled": False}
+    if flags.enable_2mix_glue and rack.vocal_bus_glue != "none" and profile.vocal_bus_glue_gr_db > 0.05:
+        vb0_glued, vbus_glue_info = v9_chain.v9_vocal_bus_glue(
+            vb0, mask, sr, profile, rack, log, collector=collector
+        )
+        vb0 = vb0_glued.astype(np.float64)
     target_lu = float(plan.vocal_target_offset_lu) + float(vocal_offset_delta_lu)
     gain_db, bal_info = v9_chain.solve_vocal_balance_gain_db(
         vb0, inst_used, sr, target_lu=target_lu, active_frame_mask=mask
@@ -106,7 +112,7 @@ def _render_stage_mix(
         lead_placed,
         inst_used,
         sends_placed,
-        mix_stats,
+        {**mix_stats, "vocal_bus_glue": vbus_glue_info},
         {**bal_info, "post_place": bal_after},
     )
 
@@ -349,6 +355,16 @@ def run_v9_automix_for_song(
     for rname, r_eq in (sec_bundle.get("role_eq_cfgs") or {}).items():
         ceq.save(r_eq, out_dir / f"v9_eq_{rname}.json", overwrite=True)
 
+    auto_path = out_dir / "v9_phrase_automation.json"
+    auto_payload = {
+        "format": "v9_phrase_automation/1",
+        "tempo_bpm": round(tempo_bpm, 4),
+        "role_faders_db": sec_bundle.get("role_faders_db", {}),
+        "role_breakpoints_s_db": sec_bundle.get("role_automation_s_db", {}),
+        "stats": sec_bundle.get("phrase_rider", {}),
+    }
+    auto_path.write_text(json.dumps(auto_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
     metrics = v8_dsp.mix_metrics(vb_final, inst_used, master, SR)
     report: dict[str, Any] = {
         **render_provenance(ENGINE_NAME, None),
@@ -381,6 +397,8 @@ def run_v9_automix_for_song(
             "par_comp": sec_bundle.get("par_comp", {}),
             **smap.info,
         },
+        "phrase_rider": sec_bundle.get("phrase_rider", {}),
+        "phrase_automation_json": str(auto_path),
         "backing_guided_eq_json": str(eq_path),
         "s1_presets_manifest": str(presets_manifest),
         "inst_unmask": unmask_stats,

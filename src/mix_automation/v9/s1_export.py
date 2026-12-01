@@ -45,6 +45,7 @@ from mix_automation.v8 import correction_eq as ceq
 from mix_automation.v8 import s1_export as v8_s1
 from mix_automation.v8 import s1_preset as sp
 from mix_automation.v9 import chain as v9_chain
+from mix_automation.v9 import s1_automation as v9_auto
 from mix_automation.v9.config import V9_VERSION_TAG
 from mix_automation.v9.plugin_slots import (
     CapturedInsert,
@@ -83,16 +84,17 @@ class ClipEventSpec:
 
 @dataclass(frozen=True)
 class SendSpec:
-    """One post-fader send from a track to an FX channel."""
+    """One post-fader send from a track to an FX channel or sidechain port."""
 
     dest_uid: str
     dest_label: str
     level_db: float
+    dest_port: str = "Input"
 
 
 @dataclass(frozen=True)
 class LiveTrackSpec:
-    """Extended Studio One audio track supporting Mono/Stereo, routing, sends, and split clips."""
+    """Extended Studio One audio track supporting Mono/Stereo, routing, sends, automation, and split clips."""
 
     name: str
     wav: Path
@@ -105,6 +107,8 @@ class LiveTrackSpec:
     inserts: tuple[tuple[str, str], ...] = ()  # (s1_spec_key, preset_path)
     sends: tuple[SendSpec, ...] = ()
     events: tuple[ClipEventSpec, ...] = ()
+    automation_read: bool = False
+    volume_envelopex: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,7 @@ class BusChannelSpec:
     dest_label: str = v8_s1.MASTER_LABEL
     solo_safe: bool = False
     inserts: tuple[tuple[str, str], ...] = ()  # (s1_spec_key, preset_path)
+    sc_comp: tuple[str, str, str] | None = None  # (fx_uid, dev_uid, preset_path)
 
 
 def default_disabled_punch_eq() -> dict[str, Any]:
@@ -274,12 +279,13 @@ def _media_track_xml_live(
         )
     events_xml = "\n".join(ev_blocks)
     trk_fmt = "Stereo" if t.stereo else "Mono"
+    arl_attrs = 'focusRegion="0" visible="0"' if t.automation_read else 'visible="0"'
     return (
         f'\t\t\t<MediaTrack mediaType="Audio" tempoFollow="0" materialMode="0" layersFollow="1" '
         f'version="1" trackID="{track_id}" timeFormat="2" name="{nm}" color="{t.color}">\n'
         f'\t\t\t\t<SpeakerSetup x:id="trackFormat" type="{trk_fmt}"/>\n'
         f'\t\t\t\t<UID x:id="channelID" uid="{chan_id}"/>\n'
-        f'\t\t\t\t<Attributes x:id="AutomationRegionList" visible="0">\n'
+        f'\t\t\t\t<Attributes x:id="AutomationRegionList" {arl_attrs}>\n'
         f'\t\t\t\t\t<AutomationRegion title="ボリューム" identity="param:///AudioMixer/{chan_id}/volume" '
         f'metaIdentity="AudioTrackChannel/volume" color="FFFFD829" mute="0">\n'
         f'\t\t\t\t\t\t<Url x:id="points" type="1" url="media:///Envelopes/{env}/ボリューム.envelopex"/>\n'
@@ -308,7 +314,7 @@ def _track_channel_xml_live(
     send_blocks = [
         f'\t\t\t\t\t<Attributes name="Send{i + 1:02d}" bypass="0" prefader="0" '
         f'level="{_db_to_s1_fader_gain(s.level_db)}" pan="0.5">\n'
-        f'\t\t\t\t\t\t<Connection x:id="destination" objectID="{s.dest_uid}/Input" '
+        f'\t\t\t\t\t\t<Connection x:id="destination" objectID="{s.dest_uid}/{s.dest_port}" '
         f'friendlyName="{v8_s1._attr(s.dest_label)}"/>\n'
         f"\t\t\t\t\t</Attributes>"
         for i, s in enumerate(t.sends)
@@ -318,6 +324,7 @@ def _track_channel_xml_live(
     )
     gain_lin = _db_to_s1_fader_gain(t.gain_db)
     spk = "Stereo" if t.stereo else "Mono"
+    auto_mode = 1 if t.automation_read else 0
     return (
         f'\t\t\t<AudioTrackChannel gain="{gain_lin}" pan="0.5" name="Channel{idx:02d}" '
         f'label="{v8_s1._attr(t.name)}" mute="{int(t.mute)}" solo="0" soloSafe="0" color="{t.color}">\n'
@@ -325,7 +332,7 @@ def _track_channel_xml_live(
         f'\t\t\t\t<UID x:id="uniqueID" uid="{chan_id}"/>\n'
         f'\t\t\t\t<Connection x:id="destination" objectID="{t.dest_uid}/Input" '
         f'friendlyName="{v8_s1._attr(t.dest_label)}"/>\n'
-        f'\t\t\t\t<Attributes x:id="Automation" mode="0"/>\n'
+        f'\t\t\t\t<Attributes x:id="Automation" mode="{auto_mode}"/>\n'
         f'\t\t\t\t<Attributes x:id="Inserts">\n{ins}\n\t\t\t\t</Attributes>\n'
         f'\t\t\t\t<Attributes x:id="CueMix">\n\t\t\t\t\t<Attributes x:id="slots" version="1"/>\n\t\t\t\t</Attributes>\n'
         f'\t\t\t\t<Attributes x:id="InputFX" gain="0" invertPhaseL="0" invertPhaseR="0"/>\n'
@@ -339,6 +346,13 @@ def _bus_channel_xml(b: BusChannelSpec, idx: int, specs: dict[str, Any]) -> str:
         _render_fx_slot_xml(i + 1, specs[k], path, stereo_channel=True)
         for i, (k, path) in enumerate(b.inserts)
     ]
+    if b.sc_comp is not None:
+        fx_uid, dev_uid, sc_preset_path = b.sc_comp
+        slots.append(
+            v9_auto.render_s1_native_sc_comp_slot_xml(
+                len(slots) + 1, fx_uid, dev_uid, sc_preset_path
+            )
+        )
     ins = "\n".join([*slots, '\t\t\t\t\t<Attributes x:id="Presets" pname="デフォルト" dirty="0"/>'])
     gain_lin = _db_to_s1_fader_gain(b.gain_db)
     sends_block = (
@@ -543,7 +557,8 @@ def write_live_song(
     ):
         members[k] = ("\ufeff" + v.lstrip("\ufeff")).replace("\n", "\r\n").encode("utf-8")
     for t in tracks:
-        members[f"Envelopes/{v8_s1._env_dir(t.name)}/ボリューム.envelopex"] = v8_s1.ENV_VOLUME
+        vol_env = t.volume_envelopex if t.volume_envelopex is not None else v8_s1.ENV_VOLUME
+        members[f"Envelopes/{v8_s1._env_dir(t.name)}/ボリューム.envelopex"] = vol_env
         members[f"Envelopes/{v8_s1._env_dir(t.name)}/パン.envelopex"] = v8_s1.ENV_PAN
     members.update(presets)
     song_path.parent.mkdir(parents=True, exist_ok=True)
@@ -568,21 +583,30 @@ def check_song_v9(
         if name.endswith(".vstpreset") and b"<VST3PluginState>" in data:
             issues.append(f"JUCE <VST3PluginState> leaked into {name}")
 
-    # 2. Verify all channel destinations & send destinations resolve to real mixer channels
+    # 2. Verify all channel destinations & send/sidechain destinations resolve to real mixer UIDs
     if "Devices/audiomixer.xml" in m:
         mixer = sp.parse_s1_xml(m["Devices/audiomixer.xml"])
         chan_uids: set[str] = set()
+        dev_uids: set[str] = set()
         for ch in mixer.iter():
             if ch.tag.endswith("Channel"):
                 u = next((e.get("uid") for e in ch if e.get(sp.XID) == "uniqueID"), None)
                 if u:
                     chan_uids.add(u)
+            elif ch.get(sp.XID) == "deviceData":
+                u = next((e.get("uid") for e in ch if e.get(sp.XID) == "uniqueID"), None)
+                if u:
+                    dev_uids.add(u)
         for conn in mixer.iter("Connection"):
             obj = conn.get("objectID") or ""
             if obj.endswith("/Input"):
                 target_uid = obj[:-6]
                 if target_uid not in chan_uids:
                     issues.append(f"dangling Connection destination {obj!r} ({conn.get('friendlyName')})")
+            elif obj.endswith("/AudioInput01"):
+                target_uid = obj[: -len("/AudioInput01")]
+                if target_uid not in dev_uids:
+                    issues.append(f"dangling Sidechain destination {obj!r} ({conn.get('friendlyName')})")
 
         if load_presets:
             specs = load_s1_plugin_specs()
@@ -592,7 +616,14 @@ def check_song_v9(
                     data = m.get(s["preset_path"] or "")
                     if data is None:
                         continue
-                    s1_key = by_class.get((s["class_id"] or "").upper())
+                    cid_u = (s["class_id"] or "").upper()
+                    if cid_u == v9_auto.S1_NATIVE_COMP_CID.upper():
+                        try:
+                            sp.check_class(data, s["class_id"] or "")
+                        except Exception as e:  # noqa: BLE001
+                            issues.append(f"{label} {s['slot']} ({s['plugin']}): {e}")
+                        continue
+                    s1_key = by_class.get(cid_u)
                     if s1_key is None:
                         issues.append(f"{label} {s['slot']}: unknown class {s['class_id']}")
                         continue
@@ -866,6 +897,7 @@ def export_v9_song(
 
     # Build Group Bus (`Vocal Bus`) & all active FX Channels routed into `Vocal Bus`
     vbus_uid = v8_s1._uid()
+    vbus_inserts = tuple((x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(BUS_VOCAL, []))
     group_buses = [
         BusChannelSpec(
             kind="AudioGroupChannel",
@@ -876,11 +908,14 @@ def export_v9_song(
             dest_uid=v8_s1.MASTER_UID,
             dest_label=v8_s1.MASTER_LABEL,
             solo_safe=False,
+            inserts=vbus_inserts,
         )
     ]
 
     fx_channels: list[BusChannelSpec] = []
     fx_uid_by_label: dict[str, str] = {}
+    sc_sends: list[SendSpec] = []
+    sc_report: dict[str, dict[str, Any]] = {}
     lead_sends: list[SendSpec] = []
     active_roles = [
         r
@@ -902,6 +937,32 @@ def export_v9_song(
         else:
             send_db = target_level_db
             fx_fader_db = 0.0
+
+        # Attach live Studio One native Sidechain Compressor when sc_duck metadata is present
+        sc_comp_spec: tuple[str, str, str] | None = None
+        sc_meta = next((ins.meta.get("sc_duck") for ins in fx_ins_list if ins.meta.get("sc_duck")), None)
+        if isinstance(sc_meta, dict):
+            sc_slot_idx = len(fx_ins_list) + 1
+            sc_fx_uid = v8_s1._uid()
+            sc_dev_uid = v8_s1._uid()
+            sc_preset_path = f"Presets/Channels/{fx_label}/{sc_slot_idx} - Compressor.fxpreset"
+            captured_presets[sc_preset_path] = v9_auto.render_s1_native_compressor_fxpreset(
+                threshold_db=float(sc_meta.get("threshold_db", -26.0)),
+                ratio=float(sc_meta.get("ratio", 8.0)),
+                attack_ms=float(sc_meta.get("attack_ms", 6.0)),
+                release_ms=float(sc_meta.get("release_ms", 140.0)),
+            )
+            sc_comp_spec = (sc_fx_uid, sc_dev_uid, sc_preset_path)
+            sc_sends.append(
+                SendSpec(
+                    dest_uid=sc_dev_uid,
+                    dest_label=f"{fx_label} · インサート · {sc_slot_idx} - Compressor/SC",
+                    level_db=0.0,
+                    dest_port="AudioInput01",
+                )
+            )
+            sc_report[fx_label] = {"slot": sc_slot_idx, **sc_meta}
+
         fx_channels.append(
             BusChannelSpec(
                 kind="AudioEffectChannel",
@@ -913,6 +974,7 @@ def export_v9_song(
                 dest_label=BUS_VOCAL,
                 solo_safe=True,
                 inserts=tuple((x.s1_spec_key, x.preset_rel_path) for x in fx_ins_list),
+                sc_comp=sc_comp_spec,
             )
         )
         lead_sends.append(SendSpec(dest_uid=fx_uid, dest_label=fx_label, level_db=send_db))
@@ -921,8 +983,19 @@ def export_v9_song(
         (x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(v8_s1.MASTER_LABEL, [])
     ]
 
+    # Optional phrase/word-level backing-coupled volume automation breakpoints (1:1 .envelopex!)
+    role_auto_s_db: dict[str, list[tuple[float, float]]] = {}
+    auto_json_path = d / "v9_phrase_automation.json"
+    if auto_json_path.exists():
+        raw_auto = json.loads(auto_json_path.read_text(encoding="utf-8"))
+        for rk, pts in (raw_auto.get("role_breakpoints_s_db") or {}).items():
+            if isinstance(pts, list) and len(pts) >= 2:
+                role_auto_s_db[str(rk)] = [(float(p[0]), float(p[1])) for p in pts]
+    spb = 60.0 / max(tempo_bpm, 40.0)
+
     live_tracks: list[LiveTrackSpec] = []
     role_sends_report: dict[str, list[dict[str, Any]]] = {}
+    auto_points_report: dict[str, int] = {}
     if is_3sec_mode:
         role_faders = (rep.get("sections") or {}).get("role_faders_db") or {}
         for rname in active_roles:
@@ -936,9 +1009,22 @@ def export_v9_song(
                 r_sends.append(
                     SendSpec(dest_uid=fx_uid_by_label[fx_label], dest_label=fx_label, level_db=lv_db)
                 )
+            # Wire live sidechain key sends from every Lead section track to FX Plate/Delay/Room
+            r_sends.extend(sc_sends)
             role_sends_report[ch_lbl] = [
-                {"dest": s.dest_label, "level_db": round(s.level_db, 2)} for s in r_sends
+                {"dest": s.dest_label, "level_db": round(s.level_db, 2), "port": s.dest_port}
+                for s in r_sends
             ]
+
+            pts_s = role_auto_s_db.get(rname)
+            vol_env_bytes: bytes | None = None
+            auto_on = False
+            if pts_s:
+                pts_beats = [(t_s / spb, db_v) for t_s, db_v in pts_s]
+                vol_env_bytes = v9_auto.encode_envelopex(pts_beats)
+                auto_on = True
+                auto_points_report[ch_lbl] = len(pts_beats)
+
             live_tracks.append(
                 LiveTrackSpec(
                     name=ch_lbl,
@@ -951,6 +1037,8 @@ def export_v9_song(
                     inserts=r_ins,
                     sends=tuple(r_sends),
                     events=_role_clip_events(rep, rname, dur_s),
+                    automation_read=auto_on,
+                    volume_envelopex=vol_env_bytes,
                 )
             )
     else:
@@ -967,7 +1055,7 @@ def export_v9_song(
                 dest_uid=vbus_uid,
                 dest_label=BUS_VOCAL,
                 inserts=lead_inserts,
-                sends=tuple(lead_sends),
+                sends=(*lead_sends, *sc_sends),
                 events=_section_clip_events(rep, dur_s),
             )
         )
@@ -1018,7 +1106,12 @@ def export_v9_song(
             )
         )
 
-    suffix = "live_3sec_mono" if is_3sec_mode else "live_mono"
+    has_sc = bool(sc_report)
+    has_auto = bool(auto_points_report)
+    if is_3sec_mode:
+        suffix = "live_3sec_sc_auto" if (has_sc and has_auto) else "live_3sec_mono"
+    else:
+        suffix = "live_mono"
     name = f"{slug}_{tag}_{suffix}" if tag == EXPORT_TAG else f"{slug}_{tag}"
     song_path = write_live_song(
         out / f"{name}.song",
@@ -1037,7 +1130,7 @@ def export_v9_song(
     issues = check_song_v9(song_path, template, load_presets=load_presets_check)
 
     export_rep = {
-        "format": "v9_s1_export/3" if is_3sec_mode else "v9_s1_export/2",
+        "format": "v9_s1_export/4" if (has_sc or has_auto) else ("v9_s1_export/3" if is_3sec_mode else "v9_s1_export/2"),
         "mode": "live_3sec" if is_3sec_mode else "live",
         "created": datetime.now().isoformat(timespec="seconds"),
         "v9_dir": str(d),
@@ -1045,6 +1138,7 @@ def export_v9_song(
         "song_orig": str(orig),
         "mix_work_gain_db": work_gain_db,
         "vocal_bus_fader_db": round(vbus_fader_db, 3),
+        "vocal_bus_inserts": [x.plugin_display_name for x in inserts_by_ch.get(BUS_VOCAL, [])],
         "plugin_rack": rep.get("plugin_rack"),
         "tracks": {k: str(p) for k, p in files.items()},
         "lead_inserts": (
@@ -1064,18 +1158,23 @@ def export_v9_song(
             else {TRACK_LEAD: [x.plugin_display_name for x in inserts_by_ch.get(TRACK_LEAD, [])]}
         ),
         "fx_channels": {
-            b.label: [x.plugin_display_name for x in inserts_by_ch.get(b.label, [])]
+            b.label: [
+                *[x.plugin_display_name for x in inserts_by_ch.get(b.label, [])],
+                *(["Compressor (Native SC)"] if b.sc_comp is not None else []),
+            ]
             for b in fx_channels
         },
+        "sidechain_ducking": sc_report,
+        "phrase_automation_points": auto_points_report,
         "lead_sends": (
             role_sends_report
             if is_3sec_mode
-            else [{"dest": s.dest_label, "level_db": round(s.level_db, 2)} for s in lead_sends]
+            else [{"dest": s.dest_label, "level_db": round(s.level_db, 2), "port": s.dest_port} for s in lead_sends]
         ),
         "fx_faders_db": {b.label: round(b.gain_db, 2) for b in fx_channels},
         "section_clip_events": sum(len(t.events) for t in live_tracks if not t.stereo and not t.mute),
         "master_inserts": [x.plugin_display_name for x in inserts_by_ch.get(v8_s1.MASTER_LABEL, [])],
-        "live_inserts_count": len(captured_inserts),
+        "live_inserts_count": len(captured_inserts) + len(sc_report),
         "omitted": [],
         "check_issues": issues,
         "out_dir": str(out),

@@ -80,6 +80,7 @@ CH_FX_DOUBLER = "FX Doubler"
 CH_FX_ROOM = "FX Room"
 CH_FX_PLATE = "FX Plate"
 CH_FX_DELAY = "FX Delay"
+CH_VOCAL_BUS = "Vocal Bus"
 CH_MASTER = "メイン"
 
 
@@ -735,6 +736,7 @@ def _run_color_eq_slot(
     channel: str = CH_LEAD,
     stage_prefix: str = "lead",
     drive_db: float = 4.2,
+    air_gain_db: float = 0.0,
 ) -> np.ndarray:
     if plugin_key == "none":
         return x
@@ -742,7 +744,13 @@ def _run_color_eq_slot(
     plug, rec = v8_chain.load_stage_plugin(pmap[plugin_key])
     before = v8_chain._snapshot(plug)
     if plugin_key == "slick_eq":
-        configure_slick_eq(plug, out_stage="Silky", drive_db=float(drive_db), eq_model="American", high_gain_db=0.0)
+        configure_slick_eq(
+            plug,
+            out_stage="Silky",
+            drive_db=float(drive_db),
+            eq_model="American",
+            high_gain_db=float(np.clip(air_gain_db, -2.0, 3.8)),
+        )
         for k, v in (("eq_sat", True), ("auto_gain", True), ("low_gain_db", 0.0), ("mid_gain_db", 0.0)):
             if k in plug.parameters:
                 set_vst3_param_strict(plug, k, v)
@@ -768,11 +776,82 @@ def _run_color_eq_slot(
 
     rec["params"] = v8_chain._changed(before, plug)
     y = v8_chain.run_plugin(plug, x, sr)
-    rec["measured"] = {"level_change_db": round(-v8_dsp.gr_db(x, y, mask, sr), 3)}
+    rec["measured"] = {
+        "level_change_db": round(-v8_dsp.gr_db(x, y, mask, sr), 3),
+        "air_gain_db": round(float(air_gain_db), 2),
+    }
     log.add({"stage": f"{stage_prefix}_color_eq", **rec})
     if collector is not None:
         collector.capture_plugin(channel, "color_eq", plugin_key, plug, meta=rec["measured"])
     y_norm, _ = v8_chain._level_to(y, sr, LEAD_WORK_LEVEL_DB)
+    return y_norm
+
+
+def _run_resonance_tamer_slot(
+    plugin_key: str,
+    x: np.ndarray,
+    mask: np.ndarray,
+    sr: int,
+    profile: V9Profile,
+    log: v8_chain.StageLog,
+    collector: PresetCollector | None,
+    *,
+    channel: str = CH_LEAD,
+    stage_prefix: str = "lead",
+    target_atten_override: float | None = None,
+) -> np.ndarray:
+    """Smooth piercing nasal / belting / HF resonances cleanly (Oeksound Soothe2)."""
+    tgt = float(
+        target_atten_override if target_atten_override is not None else profile.soothe_target_db
+    )
+    if plugin_key == "none" or tgt <= 0.05:
+        return x
+    pmap = get_plugin_map()
+    plug, rec = v8_chain.load_stage_plugin(pmap[plugin_key])
+    before = v8_chain._snapshot(plug)
+    if plugin_key != "soothe2":
+        raise ValueError(f"unsupported resonance_tamer plugin: {plugin_key!r}")
+
+    configure_soothe2_precision(
+        plug,
+        depth=1.8,
+        sharpness=5.2,
+        selectivity=4.8,
+        attack=0.7,
+        release=1.7,
+        low_cut_hz=750.0,
+        high_cut_hz=13500.0,
+        bite_sens_db=2.8,
+        sibilance_sens_db=4.2,
+        hf_sizzle_sens_db=3.2,
+        mode="soft",
+        resolution="high",
+    )
+
+    def soothe_render(depth_v: float) -> np.ndarray:
+        set_vst3_param_strict(plug, "depth", float(depth_v))
+        return v8_chain.run_plugin(plug, x, sr)
+
+    cal = v8_dsp.calibrate(
+        soothe_render,
+        lambda y_: v8_chain.band_attenuation_db(x, y_, sr, mask, (800.0, 12000.0)),
+        tgt,
+        0.4,
+        4.5,
+        iters=4,
+        tol=0.12,
+    )
+    set_vst3_param_strict(plug, "depth", float(cal.value))
+    rec["params"] = v8_chain._changed(before, plug)
+    rec["calibration"] = cal.summary()
+    rec["measured"] = {
+        "resonance_atten_db": round(cal.measured, 3),
+        "target_atten_db": round(tgt, 3),
+    }
+    log.add({"stage": f"{stage_prefix}_resonance_tamer", **rec})
+    if collector is not None:
+        collector.capture_plugin(channel, "resonance_tamer", plugin_key, plug, meta=rec["measured"])
+    y_norm, _ = v8_chain._level_to(cal.audio, sr, LEAD_WORK_LEVEL_DB)
     return y_norm
 
 
@@ -1133,7 +1212,14 @@ def _run_role_lead_chain(
         rack.body_comp,
     )
 
-    # 5. Zero-Latency Harmonic Core (`SlickEQ` Silky / `Pultec`)
+    # 5. Zero-Latency Harmonic Core + Adaptive Silky Air (`SlickEQ` Silky / `Pultec`)
+    air_rel = float((eq_cfg.get("source") or {}).get("air_8k_14k_rel_db", -15.0))
+    sec_air_scale = 0.70 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0)
+    air_gain_db = (
+        float(np.clip((-15.0 - air_rel) * 0.42 * sec_air_scale, 0.0, profile.slick_air_max_db))
+        if air_rel < -15.0
+        else 0.0
+    )
     _apply_live_stage(
         lambda s: _run_color_eq_slot(
             rack.color_eq,
@@ -1145,10 +1231,35 @@ def _run_role_lead_chain(
             channel=ch,
             stage_prefix=prefix,
             drive_db=slick_drv,
+            air_gain_db=air_gain_db,
         ),
         rack.color_eq,
         is_mono_role=False,
     )
+
+    # 5b. Dynamic Resonance Smoother (`Soothe2` — smooths nasal/belting spikes & harshness cleanly)
+    if rack.resonance_tamer != "none" and rack.resonance_tamer != rack.deesser:
+        soothe_tgt = (
+            profile.soothe_target_db * 0.78
+            if rname == "verse"
+            else (profile.soothe_target_db * 0.90 if rname == "prechorus" else profile.soothe_target_db)
+        )
+        _apply_live_stage(
+            lambda s: _run_resonance_tamer_slot(
+                rack.resonance_tamer,
+                s,
+                cal_mask,
+                sr,
+                profile,
+                log,
+                collector,
+                channel=ch,
+                stage_prefix=prefix,
+                target_atten_override=soothe_tgt,
+            ),
+            rack.resonance_tamer,
+            is_mono_role=False,
+        )
 
     # 6. Clean High-Cutoff De-esser (5800 Hz -> preserves 3-5 kHz contour!)
     _apply_live_stage(
@@ -1321,12 +1432,32 @@ def v9_lead_sculpt_and_comp(
         fader_env_db += role_faders_db[rname] * role_envs[rname].astype(np.float64)
     lead_dry_faded = (lead_pre_fader * (10.0 ** (fader_env_db / 20.0))).astype(np.float32)
 
+    # 3b. Backing-coupled phrase/word-level distance rider (post-insert, pre-sends -> 1:1 with Studio One .envelopex!)
+    lead_dry_ridden, role_auto_s_db, phrase_rider_stats = v9_dsp.compute_phrase_distance_automation(
+        lead_dry_faded,
+        inst_work,
+        role_rows,
+        role_faders_db,
+        sr,
+        strength=profile.phrase_rider_strength,
+        max_boost_db=profile.phrase_rider_max_boost_db,
+        max_cut_db=profile.phrase_rider_max_cut_db,
+    )
+    log.add(
+        {
+            "stage": "lead_phrase_distance_rider",
+            "plugin": None,
+            "dsp": "v9.dsp.compute_phrase_distance_automation",
+            **phrase_rider_stats,
+        }
+    )
+
     # 4. Shared Live `FX Parallel Comp` (post-fader send from Lead A/B/C -> CLA-76 8:1 crush!)
     par_comp_info: dict[str, Any] = {"enabled": False}
     if rack.parallel_comp != "none" and profile.cla76_mix_chorus > 0.0:
         plug_p, rec_p = v8_chain.load_stage_plugin(pmap[rack.parallel_comp])
         cal_ref = _concat_role_slice(
-            lead_dry_faded, role_rows, "chorus" if "chorus" in active_roles else active_roles[0], sr
+            lead_dry_ridden, role_rows, "chorus" if "chorus" in active_roles else active_roles[0], sr
         )
         cal_ref_mask = v8_dsp.active_mask(cal_ref, sr)
         if rack.parallel_comp == "waves_cla76":
@@ -1389,7 +1520,7 @@ def v9_lead_sculpt_and_comp(
             + (10.0 ** (role_par_send_db["prechorus"] / 20.0)) * role_envs["prechorus"].astype(np.float64)
             + 1.0 * role_envs["chorus"].astype(np.float64)
         )
-        par_in = (lead_dry_faded.astype(np.float64) * send_lin_env).astype(np.float32)
+        par_in = (lead_dry_ridden.astype(np.float64) * send_lin_env).astype(np.float32)
         par_wet_full = v8_chain.run_plugin(plug_p, par_in, sr).astype(np.float64)
         par_wet_out = (par_wet_full * (10.0 ** (par_fader_db / 20.0))).astype(np.float32)
 
@@ -1418,10 +1549,10 @@ def v9_lead_sculpt_and_comp(
     # Combine Lead Dry + Parallel Crush for unified mono/stereo Vocal Bus downstream
     if par_comp_info.get("enabled"):
         lead_with_par = (
-            lead_dry_faded.astype(np.float64) + par_comp_info["wet"].astype(np.float64)
+            lead_dry_ridden.astype(np.float64) + par_comp_info["wet"].astype(np.float64)
         ).astype(np.float32)
     else:
-        lead_with_par = lead_dry_faded
+        lead_with_par = lead_dry_ridden
 
     log.add({"stage": "lead_section_balance", "plugin": None, "sections": sec_bal_rows})
     section_bundle: dict[str, Any] = {
@@ -1430,8 +1561,10 @@ def v9_lead_sculpt_and_comp(
         "role_envs": role_envs,
         "role_faders_db": role_faders_db,
         "role_eq_cfgs": role_eq_cfgs,
+        "role_automation_s_db": role_auto_s_db,
+        "phrase_rider": phrase_rider_stats,
         "par_comp": {k: v for k, v in par_comp_info.items() if k != "wet"},
-        "lead_dry_only": lead_dry_faded,
+        "lead_dry_only": lead_dry_ridden,
         "par_comp_wet": par_comp_info.get("wet"),
     }
     return lead_with_par, primary_eq_cfg, role_rows, sec_bal_rows, section_bundle
@@ -1576,6 +1709,12 @@ def v9_build_sends(
             "mid_cut_db": -3.0,
             "send_db": room_roles_db["chorus"],
             "role_sends_db": room_roles_db,
+            "sc_duck": {
+                "threshold_db": -24.0,
+                "ratio": 3.0,
+                "attack_ms": 8.0,
+                "release_ms": 130.0,
+            },
         }
         log.add({"stage": "send_room", **rec})
         if collector is not None:
@@ -1639,6 +1778,12 @@ def v9_build_sends(
             "send_db": plate_roles_db["chorus"],
             "verse_attenuation_db": v_att,
             "role_sends_db": plate_roles_db,
+            "sc_duck": {
+                "threshold_db": -26.0,
+                "ratio": 8.0,
+                "attack_ms": 6.0,
+                "release_ms": 140.0,
+            },
         }
         log.add({"stage": "send_plate", **rec})
         if collector is not None:
@@ -1686,6 +1831,12 @@ def v9_build_sends(
                 "mid_cut_db": -4.0,
                 "send_db": delay_roles_db["chorus"],
                 "role_sends_db": delay_roles_db,
+                "sc_duck": {
+                    "threshold_db": -26.0,
+                    "ratio": 8.0,
+                    "attack_ms": 6.0,
+                    "release_ms": 140.0,
+                },
             }
             log.add({"stage": "send_delay", **rec})
             if collector is not None:
@@ -1731,6 +1882,12 @@ def v9_build_sends(
                 "mid_cut_db": -4.0,
                 "send_db": delay_roles_db["chorus"],
                 "role_sends_db": delay_roles_db,
+                "sc_duck": {
+                    "threshold_db": -26.0,
+                    "ratio": 8.0,
+                    "attack_ms": 6.0,
+                    "release_ms": 140.0,
+                },
             }
             log.add({"stage": "send_delay", **rec})
             if collector is not None:
@@ -1795,6 +1952,70 @@ def v9_build_sends(
             }
         )
     return sends
+
+
+def v9_vocal_bus_glue(
+    vb_stereo: np.ndarray,
+    mask: np.ndarray,
+    sr: int,
+    profile: V9Profile,
+    rack: V9PluginRack,
+    log: v8_chain.StageLog,
+    collector: PresetCollector | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Gentle Vocal Bus cohesion glue fusing Lead + Parallel + Space (1:1 live Vocal Bus insert)."""
+    key = rack.vocal_bus_glue
+    tgt_gr = float(profile.vocal_bus_glue_gr_db)
+    if key == "none" or tgt_gr <= 0.05:
+        return np.asarray(vb_stereo, dtype=np.float32), {"enabled": False}
+    pmap = get_plugin_map()
+    x = np.asarray(vb_stereo, dtype=np.float32)
+    plug, rec0 = v8_chain.load_stage_plugin(pmap[key])
+
+    if key == "vca_compressor":
+        # Medium-slow attack preserves crisp vocal consonants while gluing dry + wet space together
+        y, rec = _calibrate_vca(
+            plug, x, mask, sr, 2.0, 0.75, 0.55, tgt_gr, rec0, apply_unity_makeup=True
+        )
+    elif key == "waves_rcomp":
+        y, rec = _calibrate_rcomp(
+            plug, x, mask, sr, 2.0, 22.0, 120.0, tgt_gr, rec0, apply_unity_makeup=True, mono_only=False
+        )
+    elif key == "uad_la2a":
+        configure_uad_la2a(plug, peak_reduct=0.0, gain=35.0, mode="Comp")
+        neutral = v8_chain.run_plugin(plug, x, sr)
+        cal = _calibrate_la2a_gr(plug, x, neutral, mask, sr, tgt_gr)
+        set_vst3_param_strict(plug, "peak_reduct", round(cal.value))
+        act_in, _ = v8_dsp.p56_threshold_db(x.mean(axis=0), sr)
+        if np.isfinite(act_in):
+            cal_g = v8_dsp.calibrate(
+                lambda gv: (
+                    set_vst3_param_strict(plug, "gain", round(float(gv))),
+                    v8_chain.run_plugin(plug, x, sr),
+                )[1],
+                lambda y_: float(v8_dsp.p56_threshold_db(y_.mean(axis=0), sr)[0]),
+                float(act_in),
+                20.0,
+                60.0,
+                iters=4,
+                tol=0.2,
+            )
+            set_vst3_param_strict(plug, "gain", round(float(cal_g.value)))
+            y = cal_g.audio
+        else:
+            y = cal.audio
+        rec = {
+            **rec0,
+            "params": {"peak_reduct": round(cal.value), "gain": str(plug.gain)},
+            "measured": {"gr_db": round(cal.measured, 3), "target_gr_db": round(tgt_gr, 3)},
+        }
+    else:
+        raise ValueError(f"unsupported vocal_bus_glue plugin: {key!r}")
+
+    log.add({"stage": "vocal_bus_glue", **rec})
+    if collector is not None:
+        collector.capture_plugin(CH_VOCAL_BUS, "vocal_bus_glue", key, plug, meta=rec.get("measured"))
+    return np.asarray(y, dtype=np.float32), {"enabled": True, "plugin": key, **(rec.get("measured") or {})}
 
 
 def v9_master_bus(

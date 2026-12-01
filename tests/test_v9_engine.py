@@ -626,3 +626,161 @@ def test_v9_live_3sec_song_export_builds_verse_prechorus_chorus_tracks(tmp_path)
     assert chorus_sends[v9_chain.CH_FX_PLATE] > verse_sends[v9_chain.CH_FX_PLATE] + 3.0
     assert exp["fx_faders_db"][v9_chain.CH_FX_PAR_COMP] == pytest.approx(-11.5)
 
+
+def test_s1_automation_envelopex_roundtrip_and_native_sc_fxpreset():
+    from mix_automation.v8 import s1_preset as sp
+    from mix_automation.v9 import s1_automation as sa
+
+    assert sa.db_to_envelopex_value(0.0) == pytest.approx(10.0 ** (-10.0 / 20.0), rel=1e-7)
+    assert sa.db_to_envelopex_value(10.0) == pytest.approx(1.0, rel=1e-7)
+    pts = [(0.0, 0.0), (1.5, -2.4), (3.25, 1.85), (8.0, 0.0)]
+    blob = sa.encode_envelopex(pts)
+    dec = sa.decode_envelopex(blob)
+    assert len(dec) == len(pts)
+    for (b0, g0), (b1, g1) in zip(pts, dec, strict=True):
+        assert b1 == pytest.approx(b0, abs=1e-9)
+        assert g1 == pytest.approx(g0, abs=1e-6)
+
+    fx = sa.render_s1_native_compressor_fxpreset(threshold_db=-26.0, ratio=8.0, attack_ms=6.0, release_ms=140.0)
+    sp.check_class(fx, sa.S1_NATIVE_COMP_CID)
+    xml_slot = sa.render_s1_native_sc_comp_slot_xml(
+        3, "{11111111-1111-1111-1111-111111111111}", "{22222222-2222-2222-2222-222222222222}",
+        "Presets/Channels/FX Plate/3 - Compressor.fxpreset",
+    )
+    assert 'sideChainActive="1"' in xml_slot and 'name="FX03"' in xml_slot
+
+
+def test_phrase_distance_automation_lifts_momentary_dips_and_protects_silence():
+    rng = np.random.default_rng(101)
+    # 12s track: steady vocal with a 2s momentary dip (4.5-6.5s) and silence (10.5-12s)
+    lead = _harmonic_voice([(0.5, 4.4, 1.2), (4.5, 6.5, 0.48), (6.6, 10.2, 1.2)], 12.0, noise_floor=2e-4)
+    inst = rng.standard_normal((2, len(lead))).astype(np.float32) * 0.05
+    role_rows = [{"label": "01_Chorus", "mix_role": "chorus", "t0": 0.0, "t1": 12.0}]
+    out, role_pts, stats = v9_dsp.compute_phrase_distance_automation(
+        lead, inst, role_rows, {"chorus": 0.8}, SR, strength=0.70, max_boost_db=3.0, max_cut_db=2.5
+    )
+    assert stats["enabled"] is True
+    assert stats["after_eff_vi_p10_db"] > stats["before_eff_vi_p10_db"] + 0.4
+    assert stats["after_eff_vi_p90_p10_db"] < stats["before_eff_vi_p90_p10_db"] - 0.5
+    assert len(role_pts["chorus"]) >= 4
+    # Silence tail must remain untouched (< 0.25 dB change)
+    sil_in = float(np.sqrt(np.mean(lead[int(11.0 * SR) : int(11.8 * SR)] ** 2)))
+    sil_out = float(np.sqrt(np.mean(out[int(11.0 * SR) : int(11.8 * SR)] ** 2)))
+    assert abs(20.0 * np.log10((sil_out + 1e-12) / (sil_in + 1e-12))) < 0.25
+
+
+def test_backing_guided_eq_clears_nasal_muffle_and_pushes_forward_clarity():
+    rng = np.random.default_rng(77)
+    t = np.arange(6 * SR) / SR
+    # Heavily nasal/muffled vocal (strong 950 Hz, weak 2-6 kHz)
+    muffled = (
+        0.16 * np.sin(2.0 * np.pi * 950.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 480.0 * t)
+        + 0.02 * np.sin(2.0 * np.pi * 2400.0 * t)
+        + 0.008 * np.sin(2.0 * np.pi * 4500.0 * t)
+        + 0.002 * rng.standard_normal(len(t))
+    ).astype(np.float32)
+    inst = rng.standard_normal((2, len(t))).astype(np.float32) * 0.04
+    cfg = v9_dsp.backing_guided_eq_profile(muffled, inst, SR, section_tag="chorus")
+    tags = {p["tag"] for p in cfg["source"]["peaks"]}
+    assert "nasal_muffle_clear" in tags
+    assert "forward_core_push" in tags
+    assert "contour_clarity_restore" in tags
+    assert cfg["source"]["nasal_cut_db"] < -0.4
+    assert cfg["source"]["forward_push_db"] > 0.5
+    assert cfg["source"]["clarity_restore_db"] > 0.5
+
+
+def test_v9_live_export_wires_native_sidechain_envelopex_and_vocal_bus_glue(tmp_path):
+    import json
+    import zipfile
+
+    import soundfile as sf
+
+    from mix_automation.io.song_builder import create_vstpreset_bytes, load_s1_plugin_specs
+    from mix_automation.v8 import s1_preset as sp
+    from mix_automation.v9 import chain as v9_chain
+    from mix_automation.v9 import s1_automation as sa
+    from mix_automation.v9.config import V9_VERSION_TAG
+    from mix_automation.v9.plugin_slots import PresetCollector, V9PluginRack, s1_spec_key_for
+    from mix_automation.v9.s1_export import check_song_v9, export_v9_song
+
+    v9_dir = tmp_path / "demo_v9_sc"
+    stems = v9_dir / "stems"
+    stems.mkdir(parents=True)
+    n = SR * 4
+    sf.write(str(stems / "lead_pre_chain.wav"), np.zeros(n, dtype=np.float32), SR, subtype="FLOAT")
+    sf.write(str(stems / "inst_unmasked.wav"), np.zeros((n, 2), dtype=np.float32), SR, subtype="FLOAT")
+
+    specs = load_s1_plugin_specs()
+    collector = PresetCollector()
+
+    def _add(ch: str, role: str, reg_key: str, meta: dict | None = None) -> None:
+        cid = specs[s1_spec_key_for(reg_key)].class_id
+        collector.capture_bytes(ch, role, reg_key, create_vstpreset_bytes(cid, b"COMP", b""), meta=meta)
+
+    for ch in (v9_chain.CH_LEAD_VERSE, v9_chain.CH_LEAD_CHORUS):
+        _add(ch, "sculpt_eq", "persistent_q")
+        _add(ch, "resonance_tamer", "soothe2")
+    _add(v9_chain.CH_VOCAL_BUS, "vocal_bus_glue", "vca_compressor")
+    _add(
+        v9_chain.CH_FX_PLATE,
+        "main_reverb",
+        "exponential_r2",
+        {
+            "role_sends_db": {"verse": -20.0, "chorus": -15.0},
+            "sc_duck": {"threshold_db": -26.0, "ratio": 8.0, "attack_ms": 6.0, "release_ms": 140.0},
+        },
+    )
+    _add(v9_chain.CH_MASTER, "master_limiter", "wave_breaker")
+    collector.save_to_dir(v9_dir / "s1_presets")
+
+    auto_json = {
+        "format": "v9_phrase_automation/1",
+        "tempo_bpm": 120.0,
+        "role_faders_db": {"verse": -1.0, "chorus": 1.2},
+        "role_breakpoints_s_db": {
+            "verse": [[0.0, -1.0], [1.0, -0.2], [2.0, -1.0]],
+            "chorus": [[0.0, 1.2], [2.5, 2.4], [4.0, 1.2]],
+        },
+    }
+    (v9_dir / "v9_phrase_automation.json").write_text(json.dumps(auto_json), encoding="utf-8")
+
+    rep = {
+        "song": "DemoSCAuto",
+        "sr": SR,
+        "tempo_bpm": 120.0,
+        "plugin_rack": V9PluginRack().to_dict(),
+        "balance": {"applied_gain_db": -1.0},
+        "space_plan": {"plate_send_db": -15.0},
+        "sections": {
+            "active_roles": ["verse", "chorus"],
+            "role_faders_db": {"verse": -1.0, "chorus": 1.2},
+            "drive": [
+                {"label": "01_A", "mix_role": "verse", "t0": 0.0, "t1": 2.0, "pre_trim_db": 1.0},
+                {"label": "02_C", "mix_role": "chorus", "t0": 2.0, "t1": 4.0, "pre_trim_db": -0.5},
+            ],
+        },
+        "stages": [{"stage": "mix_work_gain", "gain_db": 1.2}],
+    }
+    (v9_dir / "mix_report.json").write_text(json.dumps(rep), encoding="utf-8")
+
+    exp = export_v9_song(v9_dir, mode="live", load_presets_check=False)
+    assert exp["check_issues"] == []
+    assert check_song_v9(exp["song"], load_presets=False) == []
+    assert f"{V9_VERSION_TAG}_live_3sec_sc_auto.song" in exp["song"]
+    assert exp["vocal_bus_inserts"] == ["VCA Compressor"]
+    assert "FX Plate" in exp["sidechain_ducking"]
+
+    with zipfile.ZipFile(exp["song"]) as z:
+        am = z.read("Devices/audiomixer.xml").decode("utf-8")
+        assert am.count('sideChainActive="1"') == 1
+        assert am.count("/AudioInput01") == 2  # Lead A + Lead C both duck FX Plate
+        assert am.count('x:id="Automation" mode="1"') == 2
+        pts_c = sa.decode_envelopex(z.read("Envelopes/Lead_C_Chorus/ボリューム.envelopex"))
+        assert len(pts_c) == 3
+        assert pts_c[1][1] == pytest.approx(2.4, abs=1e-3)
+        fx_bytes = z.read("Presets/Channels/FX Plate/2 - Compressor.fxpreset")
+        sp.check_class(fx_bytes, sa.S1_NATIVE_COMP_CID)
+
+
