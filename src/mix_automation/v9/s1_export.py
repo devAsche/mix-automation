@@ -45,6 +45,7 @@ from mix_automation.v8 import correction_eq as ceq
 from mix_automation.v8 import s1_export as v8_s1
 from mix_automation.v8 import s1_preset as sp
 from mix_automation.v9 import chain as v9_chain
+from mix_automation.v9 import harmony as v9_harmony
 from mix_automation.v9 import s1_automation as v9_auto
 from mix_automation.v9.config import V9_VERSION_TAG
 from mix_automation.v9.plugin_slots import (
@@ -102,6 +103,7 @@ class LiveTrackSpec:
     stereo: bool = True
     mute: bool = False
     gain_db: float = 0.0
+    pan: float = 0.5
     dest_uid: str = v8_s1.MASTER_UID
     dest_label: str = v8_s1.MASTER_LABEL
     inserts: tuple[tuple[str, str], ...] = ()  # (s1_spec_key, preset_path)
@@ -325,8 +327,9 @@ def _track_channel_xml_live(
     gain_lin = _db_to_s1_fader_gain(t.gain_db)
     spk = "Stereo" if t.stereo else "Mono"
     auto_mode = 1 if t.automation_read else 0
+    pan_val = float(np.clip(t.pan, 0.0, 1.0))
     return (
-        f'\t\t\t<AudioTrackChannel gain="{gain_lin}" pan="0.5" name="Channel{idx:02d}" '
+        f'\t\t\t<AudioTrackChannel gain="{gain_lin}" pan="{pan_val:.4g}" name="Channel{idx:02d}" '
         f'label="{v8_s1._attr(t.name)}" mute="{int(t.mute)}" solo="0" soloSafe="0" color="{t.color}">\n'
         f'\t\t\t\t<SpeakerSetup x:id="speakerType" type="{spk}"/>\n'
         f'\t\t\t\t<UID x:id="uniqueID" uid="{chan_id}"/>\n'
@@ -887,6 +890,9 @@ def export_v9_song(
     lead_dry_wav = stems_dir / "lead_dry.wav"
     if lead_dry_wav.exists():
         ref_sum = inst_u.astype(np.float64) + _fit(_read_stereo(lead_dry_wav)).astype(np.float64)
+        harm_sum_wav = stems_dir / "harmonies_dry_sum.wav"
+        if harm_sum_wav.exists():
+            ref_sum += _fit(_read_stereo(harm_sum_wav)).astype(np.float64)
         for k in v8_s1.SEND_KEYS:
             sp_w = stems_dir / f"wet_{k}.wav"
             if sp_w.exists():
@@ -1077,6 +1083,99 @@ def export_v9_song(
                 dest_label=BUS_VOCAL,
             )
         )
+
+    # Individual live Harmony / Sub-Octave / Double / Choir tracks routed into Harmony Bus -> Vocal Bus
+    aux_tracks_report: list[dict[str, Any]] = []
+    aux_json_path = d / "v9_aux_tracks.json"
+    if aux_json_path.exists():
+        raw_aux = json.loads(aux_json_path.read_text(encoding="utf-8"))
+        aux_entries = raw_aux.get("tracks") or []
+        if aux_entries:
+            hbus_uid = v8_s1._uid()
+            group_buses.append(
+                BusChannelSpec(
+                    kind="AudioGroupChannel",
+                    uid=hbus_uid,
+                    label=v9_harmony.BUS_HARMONY,
+                    color="FF9B59B6",
+                    gain_db=0.0,
+                    dest_uid=vbus_uid,
+                    dest_label=BUS_VOCAL,
+                    solo_safe=False,
+                )
+            )
+            for idx_a, entry in enumerate(aux_entries, start=1):
+                ch_name = str(entry.get("channel") or f"Harm{idx_a}")
+                pre_wav_src = Path(str(entry.get("pre_wav") or ""))
+                if not pre_wav_src.exists():
+                    pre_wav_src = stems_dir / f"aux_{idx_a:02d}_pre.wav"
+                if not pre_wav_src.exists():
+                    continue
+                aux_mono = _fit_mono(_read_mono(pre_wav_src))
+                p_aux = media / f"{v8_s1._env_dir(ch_name)}.wav"
+                sf.write(
+                    str(p_aux),
+                    aux_mono * np.float32(10.0 ** (vbus_resid_db / 20.0)),
+                    sr,
+                    subtype="FLOAT",
+                )
+                files[ch_name] = p_aux
+
+                aux_ins = tuple(
+                    (x.s1_spec_key, x.preset_rel_path) for x in inserts_by_ch.get(ch_name, [])
+                )
+                aux_sends: list[SendSpec] = []
+                if v9_chain.CH_FX_ROOM in fx_uid_by_label and "room_send_db" in entry:
+                    aux_sends.append(
+                        SendSpec(
+                            dest_uid=fx_uid_by_label[v9_chain.CH_FX_ROOM],
+                            dest_label=v9_chain.CH_FX_ROOM,
+                            level_db=float(np.clip(float(entry["room_send_db"]), -36.0, 0.0)),
+                        )
+                    )
+                if v9_chain.CH_FX_PLATE in fx_uid_by_label and "plate_send_db" in entry:
+                    aux_sends.append(
+                        SendSpec(
+                            dest_uid=fx_uid_by_label[v9_chain.CH_FX_PLATE],
+                            dest_label=v9_chain.CH_FX_PLATE,
+                            level_db=float(np.clip(float(entry["plate_send_db"]), -36.0, 0.0)),
+                        )
+                    )
+
+                role = str(entry.get("role") or "melodic_harm")
+                pan_lr = float(np.clip(float(entry.get("pan_lr", 0.0)), -1.0, 1.0))
+                pan_s1 = round(0.5 + 0.5 * pan_lr, 4)
+                fader_db = float(np.clip(float(entry.get("fader_db", -10.0)), -28.0, 6.0))
+                live_tracks.append(
+                    LiveTrackSpec(
+                        name=ch_name,
+                        wav=p_aux,
+                        color=v9_harmony.AUX_ROLE_COLORS.get(role, "FF9B59B6"),
+                        stereo=False,
+                        gain_db=fader_db,
+                        pan=pan_s1,
+                        dest_uid=hbus_uid,
+                        dest_label=v9_harmony.BUS_HARMONY,
+                        inserts=aux_ins,
+                        sends=tuple(aux_sends),
+                    )
+                )
+                aux_tracks_report.append(
+                    {
+                        "channel": ch_name,
+                        "role": role,
+                        "median_semitones": entry.get("median_semitones"),
+                        "pan_lr": pan_lr,
+                        "pan_s1": pan_s1,
+                        "fader_db": round(fader_db, 2),
+                        "inserts": [x.plugin_display_name for x in inserts_by_ch.get(ch_name, [])],
+                        "sends": [
+                            {"dest": s.dest_label, "level_db": round(s.level_db, 2)}
+                            for s in aux_sends
+                        ],
+                    }
+                )
+
     live_tracks.append(
         LiveTrackSpec(
             name=TRACK_INST,
@@ -1115,10 +1214,13 @@ def export_v9_song(
 
     has_sc = bool(sc_report)
     has_auto = bool(auto_points_report)
+    has_harm = bool(aux_tracks_report)
     if is_3sec_mode:
         suffix = "live_3sec_sc_auto" if (has_sc and has_auto) else "live_3sec_mono"
     else:
         suffix = "live_mono"
+    if has_harm:
+        suffix += "_harm"
     name = f"{slug}_{tag}_{suffix}" if tag == EXPORT_TAG else f"{slug}_{tag}"
     song_path = write_live_song(
         out / f"{name}.song",
@@ -1173,6 +1275,7 @@ def export_v9_song(
         },
         "sidechain_ducking": sc_report,
         "phrase_automation_points": auto_points_report,
+        "harmony_bus_tracks": aux_tracks_report,
         "lead_sends": (
             role_sends_report
             if is_3sec_mode

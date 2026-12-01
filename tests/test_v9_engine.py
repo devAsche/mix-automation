@@ -853,6 +853,135 @@ def test_backing_coupled_space_envelope_and_post_assembly_distance_lock():
     assert st["after_iqr_db"] < st["before_iqr_db"]
 
 
+def test_v9_8_density_adaptive_distance_and_pitch_offset():
+    from mix_automation.v9 import harmony as v9_harmony
+
+    rng = np.random.default_rng(77)
+    n = SR * 6
+    t = np.arange(n) / SR
+    ballad = np.stack([0.04 * np.sin(2.0 * np.pi * 220.0 * t)] * 2).astype(np.float32)
+    rock = rng.standard_normal((2, n)).astype(np.float32) * 0.08
+    plan_b = v9_dsp.analyze_backing_space(ballad, SR, tempo_bpm=83.0)
+    plan_r = v9_dsp.analyze_backing_space(rock, SR, tempo_bpm=143.0)
+    assert plan_b.vocal_target_offset_lu < plan_r.vocal_target_offset_lu - 0.35
+    assert plan_r.plate_decay_s <= 1.05
+
+    lead = _harmonic_voice([(0.2, 4.5, 1.0)], 5.0, f0=261.63)
+    harm_up = _harmonic_voice([(0.2, 4.5, 1.0)], 5.0, f0=261.63 * (2.0 ** (4.0 / 12.0)))
+    sub_oct = _harmonic_voice([(0.2, 4.5, 1.0)], 5.0, f0=261.63 * 0.5)
+    assert v9_harmony._estimate_median_semitones(harm_up, lead, SR) == pytest.approx(4.0, abs=0.4)
+    assert v9_harmony._estimate_median_semitones(sub_oct, lead, SR) == pytest.approx(-12.0, abs=0.4)
+
+
+def test_v9_harmony_bus_and_per_stem_pan_s1_export(tmp_path):
+    import json
+    import zipfile
+
+    import soundfile as sf
+
+    from mix_automation.io.song_builder import DEFAULT_S1_PLUGIN_SPECS, create_vstpreset_bytes
+    from mix_automation.v9 import chain as v9_chain
+    from mix_automation.v9 import harmony as v9_harmony
+    from mix_automation.v9.config import V9_VERSION_TAG
+    from mix_automation.v9.plugin_slots import PresetCollector, V9PluginRack, s1_spec_key_for
+    from mix_automation.v9.s1_export import check_song_v9, export_v9_song
+
+    v9_dir = tmp_path / "demo_harm_v9"
+    stems = v9_dir / "stems"
+    stems.mkdir(parents=True)
+    n = SR * 4
+    mono = np.zeros(n, dtype=np.float32)
+    mono[:SR] = 0.04
+    stereo = np.stack([mono, mono])
+    for fname in ("lead_pre_chain.wav", "lead_dry.wav", "inst_unmasked.wav", "harmonies_dry_sum.wav"):
+        sf.write(str(stems / fname), stereo.T, SR, subtype="FLOAT")
+    sf.write(str(stems / "aux_01_pre.wav"), mono, SR, subtype="FLOAT")
+    sf.write(str(stems / "aux_02_pre.wav"), mono, SR, subtype="FLOAT")
+
+    ch_h1 = "Harm1 (+4st) hamori1"
+    ch_sub = "SubOct1 (-12st) hamori2"
+    collector = PresetCollector()
+
+    def _add(ch: str, role: str, reg_key: str, meta: dict | None = None) -> None:
+        s1_k = s1_spec_key_for(reg_key)
+        blob = create_vstpreset_bytes(DEFAULT_S1_PLUGIN_SPECS[s1_k].class_id, f"ST_{role}".encode())
+        collector.capture_bytes(ch, role, reg_key, blob, meta=meta)
+
+    for rname in ("verse", "chorus"):
+        _add(v9_chain.ROLE_CHANNEL_NAMES[rname], "sculpt_eq", "persistent_q")
+    _add(v9_chain.CH_FX_ROOM, "room_reverb", "phoenix_verb", {"fx_fader_db": -2.0})
+    _add(v9_chain.CH_FX_PLATE, "main_reverb", "rev_plate_140", {"fx_fader_db": -3.0})
+    _add(ch_h1, "aux_eq", "persistent_q")
+    _add(ch_h1, "aux_comp", "vca_compressor")
+    _add(ch_sub, "aux_eq", "persistent_q")
+    _add(ch_sub, "aux_comp", "vca_compressor")
+    _add("メイン", "master_limiter", "wave_breaker")
+    collector.save_to_dir(v9_dir / "s1_presets")
+
+    aux_manifest = {
+        "format": "v9_aux_tracks/1",
+        "tracks": [
+            {
+                "channel": ch_h1,
+                "source_file": "hamori1.wav",
+                "role": "melodic_harm",
+                "median_semitones": 4.0,
+                "pan_lr": -0.68,
+                "fader_db": -9.5,
+                "room_send_db": -6.0,
+                "plate_send_db": -9.0,
+                "pre_wav": str(stems / "aux_01_pre.wav"),
+            },
+            {
+                "channel": ch_sub,
+                "source_file": "hamori2.wav",
+                "role": "sub_octave",
+                "median_semitones": -12.0,
+                "pan_lr": 0.0,
+                "fader_db": -15.5,
+                "room_send_db": -10.0,
+                "plate_send_db": -16.0,
+                "pre_wav": str(stems / "aux_02_pre.wav"),
+            },
+        ],
+    }
+    (v9_dir / "v9_aux_tracks.json").write_text(json.dumps(aux_manifest), encoding="utf-8")
+
+    rep = {
+        "song": "DemoHarm",
+        "sr": SR,
+        "tempo_bpm": 83.0,
+        "plugin_rack": V9PluginRack().to_dict(),
+        "balance": {"applied_gain_db": -1.5},
+        "space_plan": {"room_send_db": -17.0, "plate_send_db": -15.0},
+        "sections": {
+            "active_roles": ["verse", "chorus"],
+            "role_faders_db": {"verse": 0.0, "chorus": 0.5},
+            "drive": [
+                {"label": "01_A", "mix_role": "verse", "t0": 0.0, "t1": 2.0, "pre_trim_db": 0.0},
+                {"label": "02_C", "mix_role": "chorus", "t0": 2.0, "t1": 4.0, "pre_trim_db": 0.0},
+            ],
+        },
+        "stages": [{"stage": "mix_work_gain", "gain_db": 1.0}],
+    }
+    (v9_dir / "mix_report.json").write_text(json.dumps(rep), encoding="utf-8")
+
+    exp = export_v9_song(v9_dir, mode="live", load_presets_check=False)
+    assert exp["check_issues"] == []
+    assert check_song_v9(exp["song"], load_presets=False) == []
+    assert f"{V9_VERSION_TAG}_live_3sec_mono_harm.song" in exp["song"]
+    assert len(exp["harmony_bus_tracks"]) == 2
+    assert exp["harmony_bus_tracks"][0]["pan_s1"] == pytest.approx(0.16, abs=1e-4)
+
+    with zipfile.ZipFile(exp["song"]) as z:
+        am = z.read("Devices/audiomixer.xml").decode("utf-8")
+        assert f'label="{v9_harmony.BUS_HARMONY}"' in am
+        assert f'label="{ch_h1}"' in am
+        assert 'pan="0.16"' in am
+        assert f'friendlyName="{v9_harmony.BUS_HARMONY}"' in am
+
+
+
 
 
 

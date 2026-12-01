@@ -13,8 +13,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.6.1"
-V9_VERSION_TAG = "v9_6_1"
+V9_VERSION = "v9.8.0"
+V9_VERSION_TAG = "v9_8_0"
 
 
 class V9Stage(str, Enum):
@@ -122,9 +122,12 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "fx_duck_min_db": (1.5, 9.0),
     "fx_duck_max_db": (3.0, 12.0),
     "space_wet_trim_db": (-6.0, 6.0),
+    "space_backing_follow_max_db": (0.0, 12.0),
+    "post_assembly_lock_max_db": (0.0, 2.5),
     # Master bus & integrated vocal balance target (active K-LUFS vocal - inst)
     "vocal_target_offset_lu": (-2.0, 3.0),
     "master_sat_amount": (0.0, 1.2),
+    "master_ms_mid_glue_gr_db": (0.0, 3.0),
     "master_glue_gr_db": (1.0, 4.0),
     "master_glue_wet": (0.0, 0.45),
     "master_target_lufs": (-11.0, -8.2),
@@ -202,16 +205,19 @@ class V9Profile:
     inst_unmask_max_db: float = 2.10
     inst_unmask_verse_scale: float = 0.40
 
-    # 7. Stereo space & musical SC ducking
-    doubler_max_send_db: float = -9.5
-    verse_space_attenuation_db: float = 4.5
-    fx_duck_min_db: float = 5.5
-    fx_duck_max_db: float = 8.5
+    # 7. Tempo-locked warm depth space + backing-gap follow + 2-stage distance lock
+    doubler_max_send_db: float = -10.5
+    verse_space_attenuation_db: float = 3.5
+    fx_duck_min_db: float = 3.8
+    fx_duck_max_db: float = 5.2
     space_wet_trim_db: float = 0.0
+    space_backing_follow_max_db: float = 8.0
+    post_assembly_lock_max_db: float = 1.5
 
-    # 8. Pro-aligned forward vocal placement & commercial 2mix bus glue (v9.6.0 anchor)
+    # 8. Density-adaptive vocal placement & 2mix Mid+Parallel bus glue (v9.6.0 tone anchor)
     vocal_target_offset_lu: float = 1.45
     master_sat_amount: float = 0.75
+    master_ms_mid_glue_gr_db: float = 1.9
     master_glue_gr_db: float = 3.2
     master_glue_wet: float = 0.36
     master_target_lufs: float = -8.6

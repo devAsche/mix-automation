@@ -63,6 +63,7 @@ def _render_stage_mix(
     *,
     rack: V9PluginRack,
     collector: PresetCollector | None = None,
+    harmony_dry_stereo: np.ndarray | None = None,
     vocal_offset_delta_lu: float = 0.0,
     fixed_glue_compression_db: float | None = None,
 ) -> tuple[
@@ -73,13 +74,31 @@ def _render_stage_mix(
     dict[str, Any],
     dict[str, Any],
 ]:
-    """Assemble and master one mix variant with master-integrated vocal balance."""
+    """Assemble and master one mix variant with Stage-2 closed-loop distance lock & Vocal Bus glue."""
+    from mix_automation.v9.slice_lab import post_assembly_distance_lock
+
     flags = AblationFlags.from_stage(stage)
     n = inst_work.shape[1]
     inst_used = inst_unmasked if flags.enable_unmask else inst_work
     sends_used = sends_base if flags.enable_space else {}
 
     vb0 = v8_chain.vocal_bus(lead_base, sends_used, n)
+    if harmony_dry_stereo is not None and flags.enable_space:
+        vb0 = vb0 + harmony_dry_stereo[:, :n].astype(np.float64)
+
+    # Stage-2 closed-loop distance lock AFTER space automation & harmonies are assembled!
+    stage2_lock_info: dict[str, Any] = {"enabled": False}
+    if flags.enable_space and profile.post_assembly_lock_max_db > 0.05:
+        vb0_locked, lk = post_assembly_distance_lock(
+            vb0.astype(np.float32),
+            inst_used,
+            lead_base,
+            sr,
+            max_trim_db=float(profile.post_assembly_lock_max_db),
+        )
+        vb0 = vb0_locked.astype(np.float64)
+        stage2_lock_info = {"enabled": True, **lk}
+
     vbus_glue_info: dict[str, Any] = {"enabled": False}
     if flags.enable_2mix_glue and rack.vocal_bus_glue != "none" and profile.vocal_bus_glue_gr_db > 0.05:
         vb0_glued, vbus_glue_info = v9_chain.v9_vocal_bus_glue(
@@ -112,7 +131,7 @@ def _render_stage_mix(
         lead_placed,
         inst_used,
         sends_placed,
-        {**mix_stats, "vocal_bus_glue": vbus_glue_info},
+        {**mix_stats, "vocal_bus_glue": vbus_glue_info, "stage2_distance_lock": stage2_lock_info},
         {**bal_info, "post_place": bal_after},
     )
 
@@ -235,26 +254,54 @@ def run_v9_automix_for_song(
                 collector, polish_cfg, channel=v9_chain.ROLE_CHANNEL_NAMES[rname]
             )
 
-        # Chorus-weighted Mid-only adaptive unmasking (lighter in verses so vocal stays tucked)
-        inst_unmasked, unmask_stats = v9_dsp.adaptive_mid_unmask(
+        # Fine STFT Formant-Tracking Mid-Only Pocket + subtle Shared Acoustic Room Glue!
+        from mix_automation.v9 import harmony as v9_harmony
+        from mix_automation.v9.slice_lab import (
+            add_shared_backing_room_glue,
+            formant_mid_spectral_pocket,
+        )
+
+        inst_pocket = formant_mid_spectral_pocket(
             inst_work,
             lead_base,
             SR,
-            max_db=profile.inst_unmask_max_db,
+            max_db=min(2.6, profile.inst_unmask_max_db + 0.5),
             chorus_env=smap.chorus_env,
             verse_scale=profile.inst_unmask_verse_scale,
         )
+        inst_unmasked = add_shared_backing_room_glue(inst_pocket, SR, level_db=-23.5)
+        unmask_stats = {
+            "mode": "formant_mid_spectral_pocket + shared_room",
+            "max_db": round(min(2.6, profile.inst_unmask_max_db + 0.5), 2),
+            "verse_scale": round(float(profile.inst_unmask_verse_scale), 2),
+            "shared_room_level_db": -23.5,
+        }
         log.add(
             {
                 "stage": "inst_adaptive_mid_unmask",
                 "plugin": None,
-                "dsp": "v9.dsp.adaptive_mid_unmask",
+                "dsp": "v9.slice_lab.formant_mid_spectral_pocket + add_shared_backing_room_glue",
                 **unmask_stats,
             }
         )
 
-        need_space = ablation or AblationFlags.from_stage(target_stage).enable_space
+        # Pitch-verified real recorded harmonies / sub-octave / choir (individual live Studio One tracks!)
         lead_for_sends = sec_bundle.get("lead_dry_only", lead_base)
+        aux_tracks, harmony_dry_sum, aux_summary = v9_harmony.process_recorded_aux_tracks(
+            list(assets["stems"]), lead_raw, lead_for_sends, SR, log, collector=collector
+        )
+        extra_room_in = (
+            sum((t.room_send_stereo.astype(np.float64) for t in aux_tracks), np.zeros((2, n), dtype=np.float64)).astype(np.float32)
+            if aux_tracks
+            else None
+        )
+        extra_plate_in = (
+            sum((t.plate_send_stereo.astype(np.float64) for t in aux_tracks), np.zeros((2, n), dtype=np.float64)).astype(np.float32)
+            if aux_tracks
+            else None
+        )
+
+        need_space = ablation or AblationFlags.from_stage(target_stage).enable_space
         sends_base = (
             v9_chain.v9_build_sends(
                 lead_for_sends,
@@ -266,6 +313,9 @@ def run_v9_automix_for_song(
                 rack=rack,
                 collector=collector,
                 role_envs=sec_bundle.get("role_envs"),
+                inst_stereo=inst_work,
+                extra_room_in=extra_room_in,
+                extra_plate_in=extra_plate_in,
             )
             if need_space
             else {}
@@ -284,6 +334,7 @@ def run_v9_automix_for_song(
             log,
             rack=rack,
             collector=collector,
+            harmony_dry_stereo=harmony_dry_sum if aux_tracks else None,
         )
 
         # Fast A/B listening pack (-14 LUFS): dry baseline + 3 vocal-blend depths
@@ -321,6 +372,7 @@ def run_v9_automix_for_song(
                         ab_log,
                         rack=rack,
                         collector=None,
+                        harmony_dry_stereo=harmony_dry_sum if aux_tracks else None,
                         vocal_offset_delta_lu=delta_lu,
                         fixed_glue_compression_db=reuse,
                     )
@@ -330,6 +382,9 @@ def run_v9_automix_for_song(
                 ablation_files[tag_v] = str(p_ab)
 
     vb_final = v8_chain.vocal_bus(lead_placed, sends_placed, n)
+    lin_bal_final = 10.0 ** (float(bal_stats.get("applied_gain_db", 0.0)) / 20.0)
+    if aux_tracks and AblationFlags.from_stage(target_stage).enable_space:
+        vb_final = vb_final + harmony_dry_sum[:, :n].astype(np.float64) * lin_bal_final
     mix_pre = inst_used.astype(np.float64) + vb_final
     bus_gain_db = float(mix_stats["master_lufs"] - v8_dsp.integrated_lufs(mix_pre, SR))
     vb_out = (vb_final * (10.0 ** (bus_gain_db / 20.0))).astype(np.float32)
@@ -346,6 +401,31 @@ def run_v9_automix_for_song(
     _write(out_dir / "stems" / "inst_work.wav", inst_work, SR, "FLOAT")
     for k, w in sends_placed.items():
         _write(out_dir / "stems" / f"wet_{k}.wav", w, SR, "FLOAT")
+
+    aux_manifest_entries: list[dict[str, Any]] = []
+    if aux_tracks:
+        for i_aux, at in enumerate(aux_tracks, start=1):
+            aux_wav = out_dir / "stems" / f"aux_{i_aux:02d}_pre.wav"
+            _write(aux_wav, at.pre_chain_mono, SR, "FLOAT")
+            aux_manifest_entries.append(
+                {
+                    "channel": at.channel_name,
+                    "source_file": at.source_file,
+                    "role": at.role,
+                    "median_semitones": at.median_semitones,
+                    "pan_lr": at.pan_lr,
+                    "fader_db": at.fader_db,
+                    "room_send_db": at.room_send_db,
+                    "plate_send_db": at.plate_send_db,
+                    "pre_wav": str(aux_wav),
+                }
+            )
+        (out_dir / "v9_aux_tracks.json").write_text(
+            json.dumps({"format": "v9_aux_tracks/1", "tracks": aux_manifest_entries}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        lin_bal = 10.0 ** (float(bal_stats.get("applied_gain_db", 0.0)) / 20.0)
+        _write(out_dir / "stems" / "harmonies_dry_sum.wav", (harmony_dry_sum * lin_bal).astype(np.float32), SR, "FLOAT")
 
     presets_dir = out_dir / "s1_presets"
     presets_manifest = collector.save_to_dir(presets_dir)
@@ -399,6 +479,7 @@ def run_v9_automix_for_song(
         },
         "phrase_rider": sec_bundle.get("phrase_rider", {}),
         "phrase_automation_json": str(auto_path),
+        "aux_harmonies": aux_summary,
         "backing_guided_eq_json": str(eq_path),
         "s1_presets_manifest": str(presets_manifest),
         "inst_unmask": unmask_stats,

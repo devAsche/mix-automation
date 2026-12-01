@@ -1126,24 +1126,30 @@ def analyze_backing_space(
     else:
         archetype = "dry_tight"
 
-    # Calibrated target wet-to-dry RMS levels (dB rel dry lead in Chorus, pre-ducking!)
-    # Compensating reverb/room/delay insertion loss ensures lush, non-dry pro ambience!
+    # Tempo-locked warm center-intact depth space + density-adaptive ballad-to-rock distance!
+    spb = 60.0 / max(tempo_eff, 50.0)
     wet_trim = float(prof.space_wet_trim_db)
-    doubler_send = min(_lerp(-14.5, -13.0, density) + wet_trim, prof.doubler_max_send_db - 1.5)
+    doubler_send = min(_lerp(-18.5, -16.5, density) + wet_trim, prof.doubler_max_send_db - 1.5)
     doubler_extra = float(
-        np.clip(_lerp(1.5, 2.2, density), 0.0, prof.doubler_max_send_db - doubler_send)
+        np.clip(_lerp(1.2, 2.0, density), 0.0, prof.doubler_max_send_db - doubler_send)
     )
-    room_send = _lerp(-13.2, -14.2, density) + wet_trim
-    room_decay = _lerp(0.60, 0.44, density)
-    plate_send = _lerp(-13.5, -14.8, density) + wet_trim
-    plate_decay = _lerp(1.75, 1.32, density)
-    plate_predelay = _lerp(36.0, 46.0, density)
-    delay_send = _lerp(-17.8, -19.2, density) + wet_trim
+    room_send = _lerp(-14.2, -15.2, density) + wet_trim
+    room_decay = _lerp(0.55, 0.36, density)
+    plate_send = _lerp(-15.0, -16.8, density) + wet_trim
+    plate_decay = (
+        float(np.clip(2.1 * spb, 1.25, 1.70))
+        if archetype == "lush_ballad"
+        else float(np.clip(2.0 * spb, 0.78, 1.50))
+    )
+    plate_predelay = _lerp(28.0, 36.0, density)
+    delay_send = _lerp(-19.2, -20.5, density) + wet_trim
     delay_type = 1 if density < 0.55 else 0
     fx_duck = _lerp(prof.fx_duck_min_db, prof.fx_duck_max_db, density)
 
+    # Sparse ballads (~0.25 density) sit gently at +0.35..+0.55 LU; dense rock (~0.76) at +1.42 LU!
+    t_dist = float(np.clip((density - 0.25) / 0.55, 0.0, 1.0))
     voc_offset = float(
-        np.clip(prof.vocal_target_offset_lu + _lerp(-0.25, +0.25, density), -1.8, 2.8)
+        np.clip(prof.vocal_target_offset_lu + _lerp(-1.10, +0.05, t_dist), -1.8, 2.8)
     )
 
     return SpacePlan(
