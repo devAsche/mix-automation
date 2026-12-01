@@ -95,6 +95,18 @@ class SendSpec:
 
 
 @dataclass(frozen=True)
+class SendAutomationSpec:
+    """Verified Studio One 5.5 Send Level automation lane (`AudioSendSlot/sendlevel`)."""
+
+    title: str
+    send_idx: int                # 1-based Send01..SendNN index on target channel
+    env_filename: str            # e.g. 'センドレベル_FX_Plate.envelopex'
+    envelopex_bytes: bytes
+    target_chan_uid: str | None = None  # None -> own track chan_id; else target Group Bus UID
+    color: str = "FF42FFC8"
+
+
+@dataclass(frozen=True)
 class LiveTrackSpec:
     """Extended Studio One audio track supporting Mono/Stereo, routing, sends, automation, and split clips."""
 
@@ -112,6 +124,9 @@ class LiveTrackSpec:
     events: tuple[ClipEventSpec, ...] = ()
     automation_read: bool = False
     volume_envelopex: bytes | None = None
+    extra_automations: tuple[SendAutomationSpec, ...] = ()
+    show_automation: bool = False
+    focus_automation_idx: int = 0
 
 
 @dataclass(frozen=True)
@@ -129,6 +144,7 @@ class BusChannelSpec:
     inserts: tuple[tuple[str, str], ...] = ()  # (s1_spec_key, preset_path)
     sends: tuple[SendSpec, ...] = ()
     sc_comp: tuple[str, str, str] | None = None  # (fx_uid, dev_uid, preset_path)
+    automation_read: bool = False
 
 
 def default_disabled_punch_eq() -> dict[str, Any]:
@@ -283,7 +299,24 @@ def _media_track_xml_live(
         )
     events_xml = "\n".join(ev_blocks)
     trk_fmt = "Stereo" if t.stereo else "Mono"
-    arl_attrs = 'focusRegion="0" visible="0"' if t.automation_read else 'visible="0"'
+    if t.extra_automations and t.show_automation:
+        arl_attrs = f'focusRegion="{t.focus_automation_idx}" visible="1"'
+    elif t.automation_read or t.extra_automations:
+        arl_attrs = f'focusRegion="{t.focus_automation_idx}" visible="0"'
+    else:
+        arl_attrs = 'visible="0"'
+    extra_ar_blocks = []
+    for sa_sp in t.extra_automations:
+        tgt_uid = sa_sp.target_chan_uid if sa_sp.target_chan_uid is not None else chan_id
+        extra_ar_blocks.append(
+            f'\t\t\t\t\t<AutomationRegion title="{v8_s1._attr(sa_sp.title)}" '
+            f'identity="param:///AudioMixer/{tgt_uid}/Sends/Send{sa_sp.send_idx:02d}/sendlevel" '
+            f'metaIdentity="AudioSendSlot/sendlevel" color="{sa_sp.color}" mute="0">\n'
+            f'\t\t\t\t\t\t<Attributes x:id="attributes" paramVersion="1"/>\n'
+            f'\t\t\t\t\t\t<Url x:id="points" type="1" url="media:///Envelopes/{env}/{v8_s1._attr(sa_sp.env_filename)}"/>\n'
+            f"\t\t\t\t\t</AutomationRegion>"
+        )
+    extra_ar_xml = ("\n" + "\n".join(extra_ar_blocks)) if extra_ar_blocks else ""
     return (
         f'\t\t\t<MediaTrack mediaType="Audio" tempoFollow="0" materialMode="0" layersFollow="1" '
         f'version="1" trackID="{track_id}" timeFormat="2" name="{nm}" color="{t.color}">\n'
@@ -297,7 +330,7 @@ def _media_track_xml_live(
         f'\t\t\t\t\t<AutomationRegion title="パン" identity="param:///AudioMixer/{chan_id}/pan" '
         f'metaIdentity="AudioTrackChannel/pan" color="FFC7FF3A" mute="0">\n'
         f'\t\t\t\t\t\t<Url x:id="points" type="1" url="media:///Envelopes/{env}/パン.envelopex"/>\n'
-        f"\t\t\t\t\t</AutomationRegion>\n"
+        f"\t\t\t\t\t</AutomationRegion>{extra_ar_xml}\n"
         f"\t\t\t\t</Attributes>\n"
         f'\t\t\t\t<List x:id="Events">\n{events_xml}\n\t\t\t\t</List>\n'
         f"\t\t\t</MediaTrack>"
@@ -382,7 +415,7 @@ def _bus_channel_xml(b: BusChannelSpec, idx: int, specs: dict[str, Any]) -> str:
         f'\t\t\t\t<UID x:id="uniqueID" uid="{b.uid}"/>\n'
         f'\t\t\t\t<Connection x:id="destination" objectID="{b.dest_uid}/Input" '
         f'friendlyName="{v8_s1._attr(b.dest_label)}"/>\n'
-        f'\t\t\t\t<Attributes x:id="Automation" mode="0"/>\n'
+        f'\t\t\t\t<Attributes x:id="Automation" mode="{int(b.automation_read)}"/>\n'
         f'\t\t\t\t<Attributes x:id="Inserts">\n{ins}\n\t\t\t\t</Attributes>\n'
         f"{sends_block}"
         f'\t\t\t\t<Attributes x:id="CueMix">\n\t\t\t\t\t<Attributes x:id="slots" version="1"/>\n\t\t\t\t</Attributes>\n'
@@ -571,8 +604,11 @@ def write_live_song(
         members[k] = ("\ufeff" + v.lstrip("\ufeff")).replace("\n", "\r\n").encode("utf-8")
     for t in tracks:
         vol_env = t.volume_envelopex if t.volume_envelopex is not None else v8_s1.ENV_VOLUME
-        members[f"Envelopes/{v8_s1._env_dir(t.name)}/ボリューム.envelopex"] = vol_env
-        members[f"Envelopes/{v8_s1._env_dir(t.name)}/パン.envelopex"] = v8_s1.ENV_PAN
+        ed = v8_s1._env_dir(t.name)
+        members[f"Envelopes/{ed}/ボリューム.envelopex"] = vol_env
+        members[f"Envelopes/{ed}/パン.envelopex"] = v8_s1.ENV_PAN
+        for sa_sp in t.extra_automations:
+            members[f"Envelopes/{ed}/{sa_sp.env_filename}"] = sa_sp.envelopex_bytes
     members.update(presets)
     song_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(song_path, "x", compression=zipfile.ZIP_DEFLATED) as z:
@@ -1030,9 +1066,63 @@ def export_v9_song(
                 role_auto_s_db[str(rk)] = [(float(p[0]), float(p[1])) for p in pts]
     spb = 60.0 / max(tempo_bpm, 40.0)
 
+    # Optional backing-coupled space break send automation (`FX Plate` / `FX Delay` / `FX Room`)
+    space_delta_s_db: dict[str, list[tuple[float, float]]] = {}
+    space_auto_path = d / "v9_space_automation.json"
+    if space_auto_path.exists():
+        raw_sa = json.loads(space_auto_path.read_text(encoding="utf-8"))
+        for ch_k, pts in (raw_sa.get("channel_delta_s_db") or {}).items():
+            if isinstance(pts, list) and len(pts) >= 2:
+                space_delta_s_db[str(ch_k)] = [(float(p[0]), float(p[1])) for p in pts]
+
+    def _build_send_auto_lanes(
+        sends_list: list[SendSpec], target_uid: str | None
+    ) -> tuple[SendAutomationSpec, ...]:
+        lanes: list[SendAutomationSpec] = []
+        color_map = {
+            v9_chain.CH_FX_PLATE: "FF42FFC8",
+            v9_chain.CH_FX_DELAY: "FF5CE1E6",
+            v9_chain.CH_FX_ROOM: "FF82B1FF",
+        }
+        # Put FX Plate first so focusRegion=2 opens directly on the primary break reverb curve!
+        order_pref = (v9_chain.CH_FX_PLATE, v9_chain.CH_FX_DELAY, v9_chain.CH_FX_ROOM)
+        for fx_lbl in order_pref:
+            deltas = space_delta_s_db.get(fx_lbl)
+            if not deltas:
+                continue
+            match = next(
+                (
+                    (idx_s + 1, s)
+                    for idx_s, s in enumerate(sends_list)
+                    if s.dest_label == fx_lbl and s.dest_port == "Input"
+                ),
+                None,
+            )
+            if match is None:
+                continue
+            send_idx, send_sp = match
+            pts_beats = [
+                (t_s / spb, float(np.clip(send_sp.level_db + d_db, -60.0, 6.0)))
+                for t_s, d_db in deltas
+            ]
+            env_bytes = v9_auto.encode_envelopex(pts_beats)
+            tag_fx = v8_s1._env_dir(fx_lbl)
+            lanes.append(
+                SendAutomationSpec(
+                    title=f"センドレベル ({fx_lbl})",
+                    send_idx=send_idx,
+                    env_filename=f"センドレベル_{tag_fx}.envelopex",
+                    envelopex_bytes=env_bytes,
+                    target_chan_uid=target_uid,
+                    color=color_map.get(fx_lbl, "FF42FFC8"),
+                )
+            )
+        return tuple(lanes)
+
     live_tracks: list[LiveTrackSpec] = []
     role_sends_report: dict[str, list[dict[str, Any]]] = {}
     auto_points_report: dict[str, int] = {}
+    space_auto_report: dict[str, list[str]] = {}
     multi_stem_report: list[dict[str, Any]] = []
     if is_multi_stem_lead:
         role_faders = (rep.get("sections") or {}).get("role_faders_db") or {}
@@ -1078,6 +1168,7 @@ def export_v9_song(
 
             role_fdr_db = float(np.clip(float(role_faders.get(rname, 0.0)), -12.0, 6.0))
             role_bus_uid = v8_s1._uid()
+            role_send_autos = _build_send_auto_lanes(r_sends, target_uid=role_bus_uid)
             group_buses.append(
                 BusChannelSpec(
                     kind="AudioGroupChannel",
@@ -1090,6 +1181,7 @@ def export_v9_song(
                     solo_safe=False,
                     inserts=r_ins,
                     sends=tuple(r_sends),
+                    automation_read=bool(role_send_autos),
                 )
             )
 
@@ -1103,6 +1195,7 @@ def export_v9_song(
                 auto_on = True
 
             short_r = v9_lead_stems.ROLE_SHORT_PREFIX.get(rname, "Lead")
+            attached_bus_send_auto = False
             for entry in lead_stems_entries:
                 s_idx = int(entry.get("index", 0))
                 if s_idx not in stem_media_wavs:
@@ -1123,6 +1216,13 @@ def export_v9_song(
                 lane_name = f"{short_r} [{s_idx}] {s_tag}"
                 if auto_on and pts_s:
                     auto_points_report[lane_name] = len(pts_s)
+                lane_send_autos: tuple[SendAutomationSpec, ...] = ()
+                show_send_auto = False
+                if role_send_autos and not attached_bus_send_auto:
+                    lane_send_autos = role_send_autos
+                    show_send_auto = True
+                    attached_bus_send_auto = True
+                    space_auto_report[lane_name] = [x.title for x in role_send_autos]
                 live_tracks.append(
                     LiveTrackSpec(
                         name=lane_name,
@@ -1137,6 +1237,9 @@ def export_v9_song(
                         events=tuple(role_clips),
                         automation_read=auto_on,
                         volume_envelopex=delta_env_bytes,
+                        extra_automations=lane_send_autos,
+                        show_automation=show_send_auto,
+                        focus_automation_idx=2 if lane_send_autos else 0,
                     )
                 )
                 multi_stem_report.append(
@@ -1176,6 +1279,9 @@ def export_v9_song(
                 auto_on = True
                 auto_points_report[ch_lbl] = len(pts_beats)
 
+            send_autos_single = _build_send_auto_lanes(r_sends, target_uid=None)
+            if send_autos_single:
+                space_auto_report[ch_lbl] = [x.title for x in send_autos_single]
             live_tracks.append(
                 LiveTrackSpec(
                     name=ch_lbl,
@@ -1188,8 +1294,11 @@ def export_v9_song(
                     inserts=r_ins,
                     sends=tuple(r_sends),
                     events=_role_clip_events(rep, rname, dur_s),
-                    automation_read=auto_on,
+                    automation_read=auto_on or bool(send_autos_single),
                     volume_envelopex=vol_env_bytes,
+                    extra_automations=send_autos_single,
+                    show_automation=bool(send_autos_single),
+                    focus_automation_idx=2 if send_autos_single else 0,
                 )
             )
     else:
@@ -1417,6 +1526,7 @@ def export_v9_song(
         },
         "sidechain_ducking": sc_report,
         "phrase_automation_points": auto_points_report,
+        "space_send_automation": space_auto_report,
         "multi_stem_lead_tracks": multi_stem_report,
         "harmony_bus_tracks": aux_tracks_report,
         "lead_sends": (

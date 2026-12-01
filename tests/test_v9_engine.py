@@ -1091,6 +1091,18 @@ def test_v9_8_1_unmerged_overlapping_main_stems_and_multilead_s1_export(tmp_path
         ),
         encoding="utf-8",
     )
+    (v9_dir / "v9_space_automation.json").write_text(
+        json.dumps(
+            {
+                "format": "v9_space_automation/1",
+                "tempo_bpm": 120.0,
+                "channel_delta_s_db": {
+                    "FX Plate": [[0.0, 0.0], [2.0, -8.0], [4.0, 0.0]],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     (v9_dir / "mix_report.json").write_text(
         json.dumps(
             {
@@ -1130,6 +1142,16 @@ def test_v9_8_1_unmerged_overlapping_main_stems_and_multilead_s1_export(tmp_path
         assert not (media_dir / "Vocal_Lead.wav").exists()
         # Upstream Lead B/C Group Buses appear BEFORE Vocal Bus for left-to-right console flow
         assert am.index('label="Lead B (Pre-Chorus)"') < am.index('label="Vocal Bus"')
+        # Visible Send Level Automation (AudioSendSlot/sendlevel) emitted with paramVersion="1"
+        sg = z.read("Song/song.xml").decode("utf-8")
+        assert 'metaIdentity="AudioSendSlot/sendlevel"' in sg
+        assert 'paramVersion="1"' in sg
+        assert 'visible="1"' in sg
+        from mix_automation.v9 import s1_automation as sa
+
+        send_env = sa.decode_envelopex(z.read("Envelopes/Lead_B_1_main_1/センドレベル_FX_Plate.envelopex"))
+        assert len(send_env) == 3
+        assert send_env[1][1] == pytest.approx(-24.0, abs=0.1)  # -16 dB base - 8 dB break dip!
 
 
 def test_v9_9_0_boxiness_pocket_and_khs_clipper_slot():

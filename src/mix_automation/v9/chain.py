@@ -1959,8 +1959,10 @@ def v9_build_sends(
     inst_stereo: np.ndarray | None = None,
     extra_room_in: np.ndarray | None = None,
     extra_plate_in: np.ndarray | None = None,
+    space_auto_out: dict[str, list[list[float]]] | None = None,
 ) -> dict[str, np.ndarray]:
     """v9.8 tempo-locked warm center-intact depth space + backing-gap auto-follow + live S1 parity."""
+    from mix_automation.v9 import s1_automation as v9_auto
     from mix_automation.v9.slice_lab import backing_coupled_space_envelope
 
     pmap = get_plugin_map()
@@ -1989,6 +1991,21 @@ def v9_build_sends(
     if inst_stereo is not None and bk_max > 0.1:
         g_bk_plate = backing_coupled_space_envelope(inst_stereo[:, :n], sr, max_atten_db=bk_max)
         g_bk_room = backing_coupled_space_envelope(inst_stereo[:, :n], sr, max_atten_db=min(3.5, 0.45 * bk_max))
+        if space_auto_out is not None and n >= sr:
+            hop_a = max(1, int(0.10 * sr))
+            idx_a = np.arange(0, n, hop_a)
+            t_a = idx_a.astype(np.float64) / float(sr)
+            db_plate = 20.0 * np.log10(np.maximum(g_bk_plate[idx_a].astype(np.float64), 1e-4))
+            db_room = 20.0 * np.log10(np.maximum(g_bk_room[idx_a].astype(np.float64), 1e-4))
+            pts_p = v9_auto.simplify_automation_points(
+                t_a, db_plate, tol_db=0.30, min_dt_s=0.18, max_points=320
+            )
+            pts_r = v9_auto.simplify_automation_points(
+                t_a, db_room, tol_db=0.25, min_dt_s=0.20, max_points=260
+            )
+            space_auto_out[CH_FX_ROOM] = [[t, v] for t, v in pts_r]
+            space_auto_out[CH_FX_PLATE] = [[t, v] for t, v in pts_p]
+            space_auto_out[CH_FX_DELAY] = [[t, v] for t, v in pts_p]
     else:
         g_bk_plate = np.ones(n, dtype=np.float32)
         g_bk_room = np.ones(n, dtype=np.float32)

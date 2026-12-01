@@ -348,6 +348,7 @@ def run_v9_automix_for_song(
         )
 
         need_space = ablation or AblationFlags.from_stage(target_stage).enable_space
+        space_auto_deltas: dict[str, list[list[float]]] = {}
         sends_base = (
             v9_chain.v9_build_sends(
                 lead_for_sends,
@@ -362,6 +363,7 @@ def run_v9_automix_for_song(
                 inst_stereo=inst_work,
                 extra_room_in=extra_room_in,
                 extra_plate_in=extra_plate_in,
+                space_auto_out=space_auto_deltas,
             )
             if need_space
             else {}
@@ -526,6 +528,21 @@ def run_v9_automix_for_song(
         "stats": sec_bundle.get("phrase_rider", {}),
     }
     auto_path.write_text(json.dumps(auto_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if space_auto_deltas:
+        space_auto_path = out_dir / "v9_space_automation.json"
+        space_auto_path.write_text(
+            json.dumps(
+                {
+                    "format": "v9_space_automation/1",
+                    "tempo_bpm": round(tempo_bpm, 4),
+                    "channel_delta_s_db": space_auto_deltas,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
 
     metrics = v8_dsp.mix_metrics(vb_final, inst_used, master, SR)
     report: dict[str, Any] = {
