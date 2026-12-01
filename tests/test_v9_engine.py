@@ -830,5 +830,29 @@ def test_formant_mid_spectral_pocket_preserves_side_and_carves_mid():
     assert float(np.std(mid_out)) < float(np.std(mid_in))
 
 
+def test_backing_coupled_space_envelope_and_post_assembly_distance_lock():
+    from mix_automation.v9.slice_lab import (
+        backing_coupled_space_envelope,
+        post_assembly_distance_lock,
+    )
+
+    rng = np.random.default_rng(29)
+    n = SR * 8
+    inst = rng.standard_normal((2, n)).astype(np.float32) * 0.08
+    # Simulate a thin backing break in 4.0..6.0s (-12 dB drop)
+    inst[:, 4 * SR : 6 * SR] *= 0.25
+    env = backing_coupled_space_envelope(inst, SR, max_atten_db=8.0)
+    full_g = float(np.mean(env[1 * SR : 3 * SR]))
+    break_g = float(np.mean(env[45 * SR // 10 : 55 * SR // 10]))
+    assert break_g < full_g * 0.65
+
+    lead = _harmonic_voice([(0.5, 3.8, 1.0), (4.2, 7.5, 1.0)], 8.0)
+    vb = np.stack([lead, lead])
+    vb_locked, st = post_assembly_distance_lock(vb, inst, lead, SR, max_trim_db=2.0)
+    assert vb_locked.shape == vb.shape
+    assert st["after_iqr_db"] < st["before_iqr_db"]
+
+
+
 
 

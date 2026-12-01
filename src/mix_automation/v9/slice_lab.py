@@ -191,6 +191,177 @@ def build_warm_center_depth_sends(
     return sends
 
 
+def backing_coupled_space_envelope(
+    inst_stereo: np.ndarray,
+    sr: int,
+    *,
+    max_atten_db: float = 8.0,
+    window_ms: float = 180.0,
+    attack_ms: float = 45.0,
+    release_ms: float = 180.0,
+) -> np.ndarray:
+    """Compute smooth linear gain envelope that pulls space down whenever backing thins out."""
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    n = inst.shape[-1]
+    inst_m = 0.5 * (inst[0] + inst[1]) if inst.ndim == 2 else inst
+    hop = max(128, round(sr * 0.015))
+    n_fr = max(1, int(np.ceil(n / hop)))
+    dt = hop / float(sr)
+    pad = n_fr * hop - n
+    fr_e = np.mean(np.pad(inst_m**2, (0, pad)).reshape(n_fr, hop), axis=1)
+    win_fr = max(3, round((window_ms * 1e-3) / dt))
+    sm_e = ndimage.uniform_filter1d(fr_e, size=win_fr, mode="nearest")
+    db = 10.0 * np.log10(sm_e + EPS)
+    # Reference = 70th percentile of backing energy (typical full groove level)
+    ref_db = float(np.percentile(db, 70))
+    # When backing dips >1.5 dB below typical groove, smoothly pull space down up to max_atten_db
+    dip_db = np.maximum(0.0, (ref_db - 1.5) - db)
+    atten_db = np.clip(0.75 * dip_db, 0.0, float(max_atten_db))
+    sm_att = v9_dsp._asym_smooth_1d(atten_db, dt=dt, rise_ms=attack_ms, fall_ms=release_ms)
+    t_fr = (np.arange(n_fr) + 0.5) * hop
+    att_samp = np.interp(np.arange(n), t_fr, sm_att)
+    return (10.0 ** (-att_samp / 20.0)).astype(np.float32)
+
+
+def build_tempo_tight_backing_coupled_sends(
+    lead_dry: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    tempo_bpm: float,
+    chorus_env: np.ndarray,
+    *,
+    is_ballad: bool = False,
+    include_doubler: bool = True,
+) -> dict[str, np.ndarray]:
+    """Tempo-locked tight warm depth space + automatic backing-gap attenuation (never hangs in breaks!)."""
+    pmap = get_plugin_map()
+    n = len(lead_dry)
+    c_env = v8_chain.fit_len(np.asarray(chorus_env, np.float64), n)
+    stereo_in = np.stack([lead_dry, lead_dry]).astype(np.float32)
+    sm = _active_sample_mask(lead_dry, sr)
+    c_mask = sm & (c_env > 0.5)
+    cal_mask = c_mask if int(np.count_nonzero(c_mask)) >= sr else sm
+
+    spb = 60.0 / max(float(tempo_bpm), 50.0)
+    # Tempo-locked decay: ~2.0 beats max (0.84s at 143 BPM Eva, ~1.50s at 83 BPM Kokoronashi)
+    plate_decay = float(np.clip(2.0 * spb, 0.78, 1.55)) if not is_ballad else float(np.clip(2.1 * spb, 1.25, 1.65))
+    room_decay = 0.52 if is_ballad else 0.36
+    plate_predelay = 28.0 if is_ballad else 32.0
+
+    # Backing-gap follower: pulls plate/delay down up to -8 dB and room up to -3.5 dB in thin breaks!
+    g_bk_plate = backing_coupled_space_envelope(inst_stereo[:, :n], sr, max_atten_db=8.0)
+    g_bk_room = backing_coupled_space_envelope(inst_stereo[:, :n], sr, max_atten_db=3.5)
+
+    sends: dict[str, np.ndarray] = {}
+
+    # 1. Tight Warm Early Room (Center/Mid INTACT = 0 dB cut, 4.6 kHz LPF)
+    plug_r, _ = v8_chain.load_stage_plugin(pmap["phoenix_verb"])
+    set_vst3_param_strict(plug_r, "bypass", False)
+    configure_early_room_phoenix(plug_r, size_m=8.5 if is_ballad else 6.8, rvb_time=room_decay, predelay_ms=14.0)
+    room_env = (10.0 ** ((-2.0 * (1.0 - c_env)) / 20.0)).astype(np.float32)
+    r_raw = v8_chain.run_plugin(plug_r, (stereo_in * room_env[None, :]).astype(np.float32), sr)[:, :n]
+    r_filt = v8_dsp.butter_filter(v8_dsp.butter_filter(r_raw, sr, "highpass", 200.0), sr, "lowpass", 4600.0)
+    r_cal, _, _ = v9_chain._calibrate_wet_return_fader_db(r_filt, lead_dry, cal_mask, -14.5 if is_ballad else -15.2)
+
+    # 2. Tempo-Locked Warm Plate (0.84s on Eva, 4.8 kHz LPF, Mid -1.5 dB, backing-gap coupled!)
+    plug_p, _ = v8_chain.load_stage_plugin(pmap["exponential_r2"])
+    configure_clean_plate_r2(plug_p, rvb_time=plate_decay, predelay_ms=plate_predelay, lpf_hz=4800.0)
+    plate_env = (10.0 ** ((-3.5 * (1.0 - c_env)) / 20.0)).astype(np.float32)
+    p_raw = v8_chain.run_plugin(plug_p, (stereo_in * plate_env[None, :]).astype(np.float32), sr)[:, :n]
+    p_filt = v8_dsp.butter_filter(v8_dsp.butter_filter(p_raw, sr, "highpass", 320.0), sr, "lowpass", 4800.0)
+    p_filt = v9_chain._apply_mid_cut_stereo(p_filt, -1.5)
+    p_cal, _, _ = v9_chain._calibrate_wet_return_fader_db(p_filt, lead_dry, cal_mask, -15.5 if is_ballad else -16.8)
+
+    # 3. Tight Stereo Delay (380 Hz - 4.0 kHz, backing-gap coupled!)
+    note_s, _ = v8_chain.delay_note_s(tempo_bpm, start="1/8" if is_ballad else "1/16")
+    delay_ms = float(np.clip(float(note_s) * 1000.0, 80.0, 750.0))
+    plug_d, _ = v8_chain.load_stage_plugin(pmap["khs_dual_delay"])
+    configure_khs_dual_delay_spot(
+        plug_d, delay_ms=delay_ms, feedback=20.0 if is_ballad else 15.0, spread=80.0, duck=34.0, mix_pct=100.0
+    )
+    d_env = (10.0 ** ((-4.5 * (1.0 - c_env)) / 20.0)).astype(np.float32)
+    d_raw = v8_chain.run_plugin(plug_d, (stereo_in * d_env[None, :]).astype(np.float32), sr)[:, :n]
+    d_filt = v8_dsp.butter_filter(v8_dsp.butter_filter(d_raw, sr, "highpass", 380.0), sr, "lowpass", 4000.0)
+    d_filt = v9_chain._apply_mid_cut_stereo(d_filt, -2.5)
+    d_cal, _, _ = v9_chain._calibrate_wet_return_fader_db(d_filt, lead_dry, cal_mask, -19.5 if is_ballad else -20.5)
+
+    if include_doubler:
+        plug_w, _ = v8_chain.load_stage_plugin(pmap["vocal_doubler"])
+        set_vst3_param_strict(plug_w, "bypass", False)
+        set_vst3_param_strict(plug_w, "effect_only", True)
+        set_vst3_param_strict(plug_w, "amount", 100.0)
+        set_vst3_param_strict(plug_w, "separation", 100.0)
+        w_env = (10.0 ** ((-7.0 * (1.0 - c_env)) / 20.0)).astype(np.float32)
+        w_raw = v8_chain.run_plugin(plug_w, (stereo_in * w_env[None, :]).astype(np.float32), sr)[:, :n]
+        w_filt = v8_dsp.doubler_post(w_raw, sr, center_db=-18.0, lpf_hz=5200.0)
+        w_filt = v8_dsp.butter_filter(w_filt, sr, "highpass", 220.0).astype(np.float32)
+        w_cal, _, _ = v9_chain._calibrate_wet_return_fader_db(
+            w_filt, lead_dry, cal_mask, -17.5 if is_ballad else -15.5
+        )
+        sends["doubler"] = (w_cal * g_bk_room[None, :]).astype(np.float32)
+
+    # Vocal-keyed ducking MULTIPLIED by backing-gap follower!
+    act, thr = v8_dsp.p56_threshold_db(lead_dry, sr)
+    g_room = v8_dsp.duck_gain(lead_dry, sr, 2.0, thr, act - thr, attack_ms=12.0, release_ms=130.0)
+    g_plate = v8_dsp.duck_gain(lead_dry, sr, 4.8, thr, act - thr, attack_ms=8.0, release_ms=145.0)
+    g_delay = v8_dsp.duck_gain(lead_dry, sr, 5.5, thr, act - thr, attack_ms=8.0, release_ms=140.0)
+
+    sends["room"] = (r_cal * (g_room[:n] * g_bk_room)[None, :]).astype(np.float32)
+    sends["plate"] = (p_cal * (g_plate[:n] * g_bk_plate)[None, :]).astype(np.float32)
+    sends["delay"] = (d_cal * (g_delay[:n] * g_bk_plate)[None, :]).astype(np.float32)
+    return sends
+
+
+def post_assembly_distance_lock(
+    vb_stereo: np.ndarray,
+    inst_stereo: np.ndarray,
+    lead_mono: np.ndarray,
+    sr: int,
+    *,
+    max_trim_db: float = 1.6,
+    strength: float = 0.55,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Stage-2 closed-loop distance lock AFTER space automation & harmonies are assembled!
+
+    Eliminates distance drift introduced by dynamic reverb attenuation or harmony entries/exits.
+    """
+    n = min(vb_stereo.shape[1], inst_stereo.shape[1], len(lead_mono))
+    vb = vb_stereo[:, :n].astype(np.float64)
+    inst = inst_stereo[:, :n].astype(np.float64)
+    hop = max(128, round(sr * 0.02))
+    n_fr = max(1, int(np.ceil(n / hop)))
+    dt = hop / float(sr)
+    pad = n_fr * hop - n
+
+    kv = v8_dsp.k_weight(vb, sr)
+    ki = v8_dsp.k_weight(inst, sr)
+    ev = np.mean(np.pad(0.5 * (kv[0] ** 2 + kv[1] ** 2), (0, pad)).reshape(n_fr, hop), axis=1)
+    ei = np.mean(np.pad(0.5 * (ki[0] ** 2 + ki[1] ** 2), (0, pad)).reshape(n_fr, hop), axis=1)
+    el = np.mean(np.pad(lead_mono[:n].astype(np.float64) ** 2, (0, pad)).reshape(n_fr, hop), axis=1)
+
+    win_fr = max(3, round(0.35 / dt))
+    ev_s = ndimage.uniform_filter1d(ev, size=win_fr, mode="nearest")
+    ei_s = ndimage.uniform_filter1d(ei, size=win_fr, mode="nearest")
+    el_db = 10.0 * np.log10(ndimage.uniform_filter1d(el, size=win_fr, mode="nearest") + EPS)
+    active = el_db >= (float(np.percentile(el_db, 95)) - 24.0)
+    if int(np.count_nonzero(active)) < 8:
+        return vb.astype(np.float32), {"before_iqr_db": 0.0, "after_iqr_db": 0.0}
+
+    kvi = 10.0 * np.log10(ev_s + EPS) - 10.0 * np.log10(ei_s + EPS)
+    ref_kvi = float(np.median(kvi[active]))
+    raw_corr = np.where(active, np.clip(strength * (ref_kvi - kvi), -max_trim_db, max_trim_db), 0.0)
+    sm = ndimage.uniform_filter1d(raw_corr, size=max(3, round(0.22 / dt)), mode="nearest")
+    sm = np.clip(sm, -max_trim_db, max_trim_db)
+
+    t_fr = (np.arange(n_fr) + 0.5) * hop
+    gain_db = np.interp(np.arange(n), t_fr, sm)
+    out = (vb * (10.0 ** (gain_db[None, :] / 20.0))).astype(np.float32)
+    before_iqr = float(np.percentile(kvi[active], 90) - np.percentile(kvi[active], 10))
+    kvi_after = kvi + sm
+    after_iqr = float(np.percentile(kvi_after[active], 90) - np.percentile(kvi_after[active], 10))
+    return out, {"before_iqr_db": round(before_iqr, 2), "after_iqr_db": round(after_iqr, 2)}
+
+
 # ---- Mechanism 2: Fine Formant Mid-Only Spectral Pocket + Shared Room + 2mix Mid Bus Glue
 
 
@@ -413,6 +584,143 @@ def process_recorded_harmony_bus(
     if choir_stereo is not None:
         out += _stage_bus(choir_stereo, choir_rel_db, mid_cut=-6.5, room_wet_db=-7.5)
     return out.astype(np.float32)
+
+
+def process_recorded_stems_by_pitch(
+    aux_stem_files: list[Path],
+    lead_full_raw: np.ndarray,
+    lead_slice_dry: np.ndarray,
+    s0: int,
+    s1: int,
+    sr: int,
+    *,
+    third_fifth_rel_db: float = -6.5,
+    sub_octave_rel_db: float = -15.5,
+    choir_rel_db: float = -10.5,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Classify EACH auxiliary stem by actual acoustic pitch interval vs Lead (never trust filename alone!).
+
+    Separates:
+      - `sub_octave` (<= -9.5 st, e.g. hamori2 -12 st): tucked cleanly at -15.5 dB, 130-2600 Hz!
+      - `melodic_harm` (3rds/5ths, |st| in [1.5, 9.5]): clear & musical at -6.5 dB, 260-6800 Hz, wide L/R!
+      - `choir`: wide lush backing at -10.5 dB!
+    """
+    from mix_automation.io.audio_loader import (
+        _active_level_normalize,
+        _classify_filename_role,
+        apply_equal_power_pan,
+        load_audio,
+        strip_silence_gate,
+    )
+
+    pmap = get_plugin_map()
+    n = len(lead_slice_dry)
+    lead_sm = _active_sample_mask(lead_slice_dry, sr)
+    lead_rms = float(np.sqrt(np.mean(lead_slice_dry[lead_sm].astype(np.float64) ** 2) + 1e-18))
+
+    # Measure F0 of raw lead on this slice once for acoustic role verification
+    l_ref = lead_full_raw[s0:s1].astype(np.float32)
+    f_ref, v_ref, _ = librosa.pyin(l_ref, fmin=80.0, fmax=900.0, sr=sr, hop_length=2048)
+
+    melodic_stems: list[tuple[str, np.ndarray, float]] = []
+    sub_oct_stems: list[tuple[str, np.ndarray, float]] = []
+    choir_stems: list[tuple[str, np.ndarray, float]] = []
+    role_log: list[dict[str, Any]] = []
+
+    for p in aux_stem_files:
+        fn_role = _classify_filename_role(p.stem)
+        if fn_role == "main":
+            continue
+        raw_m, _ = load_audio(p, target_sr=sr, mono=True)
+        seg = raw_m[s0:s1] if len(raw_m) >= s1 else np.pad(raw_m[s0:], (0, max(0, s1 - len(raw_m))))[:n]
+        seg = strip_silence_gate(seg, sr)
+        if float(np.max(np.abs(seg))) < 1e-4:
+            continue
+        f_a, v_a, _ = librosa.pyin(seg, fmin=80.0, fmax=900.0, sr=sr, hop_length=2048)
+        both = v_ref & v_a & np.isfinite(f_ref) & np.isfinite(f_a)
+        med_st = float(np.median(librosa.hz_to_midi(f_a[both]) - librosa.hz_to_midi(f_ref[both]))) if np.sum(both) >= 5 else 0.0
+
+        seg_norm = _active_level_normalize(seg, target_active_rms_db=-18.0)
+        if fn_role == "choir":
+            choir_stems.append((p.name, seg_norm, med_st))
+            assigned = "choir"
+        elif med_st <= -9.5:
+            sub_oct_stems.append((p.name, seg_norm, med_st))
+            assigned = "sub_octave"
+        else:
+            melodic_stems.append((p.name, seg_norm, med_st))
+            assigned = "melodic_harm"
+        role_log.append({"file": p.name, "median_st": round(med_st, 1), "assigned_role": assigned})
+
+    def _render_group(
+        items: list[tuple[str, np.ndarray, float]],
+        rel_db: float,
+        hpf_hz: float,
+        lpf_hz: float,
+        mid_dip_db: float,
+        pan_width: float,
+        room_wet_db: float,
+    ) -> np.ndarray:
+        if not items:
+            return np.zeros((2, n), dtype=np.float64)
+        # Distribute items evenly across [-pan_width, +pan_width] (1 item -> micro-Haas stereo split!)
+        bus = np.zeros((2, n), dtype=np.float64)
+        if len(items) == 1:
+            m_sig = items[0][1]
+            # Clean micro-Haas stereo spread for single stem (keeps it wide, not stuck dead-center)
+            d_s = round(0.011 * sr)
+            bus[0] = m_sig
+            bus[1] = np.pad(m_sig, (d_s, 0))[:n]
+            if pan_width < 0.4:
+                # Narrow stereo for sub-octave
+                mid = 0.5 * (bus[0] + bus[1])
+                side = 0.5 * (bus[0] - bus[1]) * 0.45
+                bus = np.stack([mid + side, mid - side])
+        else:
+            pans = np.linspace(-pan_width, pan_width, len(items))
+            for (_, m_sig, _), pan in zip(items, pans, strict=True):
+                bus += apply_equal_power_pan(m_sig, float(pan)).astype(np.float64)
+        bus_f32 = bus.astype(np.float32)
+        bm = _active_sample_mask(bus_f32.mean(axis=0), sr)
+        if int(np.count_nonzero(bm)) < sr // 4:
+            return np.zeros((2, n), dtype=np.float64)
+
+        # Smooth VCA compression
+        plug_vca, _ = v8_chain.load_stage_plugin(pmap["vca_compressor"])
+        configure_softube_vca(
+            plug_vca, threshold_db=-23.0, ratio=3.0, attack_norm=0.45, release_norm=0.55, sc_hpf_hz=140.0, output_db=2.2, dry_wet=100.0
+        )
+        y = v8_chain.run_plugin(plug_vca, bus_f32, sr)[:, :n]
+        y = v8_dsp.butter_filter(v8_dsp.butter_filter(y, sr, "highpass", hpf_hz), sr, "lowpass", lpf_hz)
+        if abs(mid_dip_db) > 0.05:
+            y = v9_dsp.apply_punch_peaking_eq(y, sr, gain_db=mid_dip_db, freq_hz=2500.0, q=1.0)
+
+        # Deeper warm studio room so harmonies nestle behind the lead inside the backing
+        plug_r, _ = v8_chain.load_stage_plugin(pmap["phoenix_verb"])
+        set_vst3_param_strict(plug_r, "bypass", False)
+        configure_early_room_phoenix(plug_r, size_m=10.0, rvb_time=0.80, predelay_ms=10.0)
+        r_w = v8_chain.run_plugin(plug_r, y, sr)[:, :n]
+        r_w = v8_dsp.butter_filter(v8_dsp.butter_filter(r_w, sr, "highpass", 240.0), sr, "lowpass", 4600.0)
+        y_rms = float(np.sqrt(np.mean(y[:, bm].astype(np.float64) ** 2) + 1e-18))
+        rw_rms = float(np.sqrt(np.mean(r_w[:, bm].astype(np.float64) ** 2) + 1e-18))
+        y_wet = y.astype(np.float64) + r_w.astype(np.float64) * ((y_rms / max(rw_rms, 1e-12)) * (10.0 ** (room_wet_db / 20.0)))
+
+        both = bm & lead_sm
+        ref_m = both if int(np.count_nonzero(both)) >= sr // 4 else bm
+        l_ref_rms = float(np.sqrt(np.mean(lead_slice_dry[ref_m].astype(np.float64) ** 2) + 1e-18)) if np.any(ref_m) else lead_rms
+        h_ref_rms = float(np.sqrt(np.mean(y_wet[:, ref_m] ** 2) + 1e-18))
+        g = (l_ref_rms / max(h_ref_rms, 1e-12)) * (10.0 ** (rel_db / 20.0))
+        return y_wet * g
+
+    total = np.zeros((2, n), dtype=np.float64)
+    # 3rds & 5ths: clearly audible, musical, wide L/R, open up to 6.8 kHz!
+    total += _render_group(melodic_stems, third_fifth_rel_db, 260.0, 6800.0, -0.8, 0.72, -9.5)
+    # Sub-octave (-12 st): subtle warm chest cushion (-15.5 dB, 130-2600 Hz, never overpowering!)
+    total += _render_group(sub_oct_stems, sub_octave_rel_db, 130.0, 2600.0, 0.0, 0.30, -11.0)
+    # Choir: wide lush support (-10.5 dB)
+    total += _render_group(choir_stems, choir_rel_db, 300.0, 5500.0, -1.2, 0.82, -8.0)
+
+    return total.astype(np.float32), {"stems": role_log}
 
 
 # ---- Fast Slice Master (with optional 2mix M/S Mid-Channel Glue!)
@@ -675,3 +983,150 @@ def run_kokoronashi_slice_lab(
     results["elapsed_s"] = round(time.time() - t_start, 1)
     (out_dir / "slice_lab_report.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
     return results
+
+
+def run_round2_slice_labs(
+    eva_v96_dir: Path,
+    koko_folder: Path,
+    eva_out: Path,
+    koko_out: Path,
+) -> dict[str, Any]:
+    """Round 2 Slice Lab incorporating every Round 1 ear finding:
+    - Eva: Tempo-locked tight space (0.84s Plate / 0.36s Room) + Backing-Gap Follow + 2-Stage Distance Lock
+           + Mid Glue + non-doubled single subtle chorus layer.
+    - Kokoronashi: Acoustic pitch-split harmonies (3rd/5th clear -6.5 dB, sub-octave tucked -15.5 dB)
+           + Backing-Gap Tight Space + Mid Glue + 2 ballad distance targets (+0.80 LU vs +0.35 LU).
+    """
+    from mix_automation.io.audio_loader import consolidate_vocal_stem_folder, load_audio
+    from mix_automation.pipeline import discover_song_assets
+    from mix_automation.v8.engine import estimate_tempo_bpm
+    from mix_automation.v8.sections import build_section_map_from_spans
+
+    profile = V9Profile()
+    eva_out.mkdir(parents=True, exist_ok=True)
+    koko_out.mkdir(parents=True, exist_ok=True)
+    out_summary: dict[str, Any] = {}
+
+    # --- A. EVA ROUND 2 (51.0 - 77.5s, untouched v9.6.0 dry vocal!) ---
+    t0_e = time.time()
+    rep_e = json.loads((eva_v96_dir / "mix_report.json").read_text(encoding="utf-8"))
+    bpm_e = float(rep_e.get("tempo_bpm", 142.86))
+    s0, s1 = round(51.0 * SR), round(77.5 * SR)
+    lead_dry = _read_mono(eva_v96_dir / "stems/lead_dry.wav")[s0:s1]
+    inst_work = _read_stereo(eva_v96_dir / "stems/inst_work.wav")[:, s0:s1]
+    inst_unm = _read_stereo(eva_v96_dir / "stems/inst_unmasked.wav")[:, s0:s1]
+    mst96 = _read_stereo(eva_v96_dir / "エバ_v9_6_0_Master.wav")[:, s0:s1]
+    n = len(lead_dry)
+    wets_96 = {
+        k: _read_stereo(eva_v96_dir / f"stems/wet_{k}.wav")[:, s0:s1]
+        for k in ("doubler", "room", "plate", "delay")
+        if (eva_v96_dir / f"stems/wet_{k}.wav").exists()
+    }
+    vb_96 = v8_chain.vocal_bus(lead_dry, wets_96, n).astype(np.float32)
+    t_arr = np.arange(n, dtype=np.float64) / SR + 51.0
+    c_env = np.clip((t_arr - 60.5) / 0.6, 0.0, 1.0).astype(np.float32)
+    fmask = v8_dsp.active_mask(lead_dry, SR)
+    base_bal = v9_dsp.compute_competing_balance_db(vb_96, inst_unm, SR, fmask)
+    anchor_kvi = float(base_bal["k_vi_lu"])
+
+    eva_res: dict[str, Any] = {"anchor_kvi_lu": round(anchor_kvi, 3), "variants": {}}
+    with v8_chain.plugin_cache():
+        p00 = eva_out / "00_Eva_Base_v9_6_0_-14LUFS.wav"
+        _write_wav(p00, v9_dsp.normalize_lufs_for_listening(mst96, SR, -14.0), SR)
+        eva_res["variants"]["00_Base_v9_6_0"] = {"wav": str(p00), **base_bal}
+
+        # 01: Tempo-locked tight space (0.84s Plate / 0.36s Room) + Backing-Gap Follow + Stage-2 Lock ONLY
+        wets_tight = build_tempo_tight_backing_coupled_sends(
+            lead_dry, inst_work, SR, bpm_e, c_env, is_ballad=False, include_doubler=True
+        )
+        vb_01_raw = v8_chain.vocal_bus(lead_dry, wets_tight, n).astype(np.float32)
+        vb_01, lk01 = post_assembly_distance_lock(vb_01_raw, inst_unm, lead_dry, SR)
+        m01, st01 = master_slice_variant(vb_01, inst_unm, lead_dry, SR, profile, target_kvi_lu=anchor_kvi, enable_ms_mid_glue=False)
+        p01 = eva_out / "01_Eva_TightSpace_BackingFollow_ONLY_-14LUFS.wav"
+        _write_wav(p01, m01, SR)
+        eva_res["variants"]["01_TightSpace_BackingFollow_ONLY"] = {"wav": str(p01), "lock": lk01, **st01}
+
+        # 02: Tight Backing-Follow Space + Formant Mid Pocket + 2.0 dB Mid Bus Glue (NO extra doubling!)
+        inst_pocket = formant_mid_spectral_pocket(inst_work, lead_dry, SR, max_db=2.8, chorus_env=c_env)
+        inst_shared = add_shared_backing_room_glue(inst_pocket, SR, level_db=-23.5)
+        vb_02, lk02 = post_assembly_distance_lock(vb_01_raw, inst_shared, lead_dry, SR)
+        m02, st02 = master_slice_variant(vb_02, inst_shared, lead_dry, SR, profile, target_kvi_lu=anchor_kvi, enable_ms_mid_glue=True)
+        p02 = eva_out / "02_Eva_TightSpace_Plus_MidGlue_-14LUFS.wav"
+        _write_wav(p02, m02, SR)
+        eva_res["variants"]["02_TightSpace_Plus_MidGlue"] = {"wav": str(p02), "lock": lk02, **st02}
+
+        # 03: Same as 02, REPLACING FX Doubler with ONE single subtle chorus support (no double-doubler!)
+        wets_nodbl = {k: v for k, v in wets_tight.items() if k != "doubler"}
+        subtle_sup = build_subtle_chorus_support_layer(
+            lead_dry, SR, c_env, double_rel_db=-16.5, sub_oct_rel_db=-20.0
+        )
+        vb_03_raw = (v8_chain.vocal_bus(lead_dry, wets_nodbl, n).astype(np.float64) + subtle_sup.astype(np.float64)).astype(np.float32)
+        vb_03, lk03 = post_assembly_distance_lock(vb_03_raw, inst_shared, lead_dry, SR)
+        m03, st03 = master_slice_variant(vb_03, inst_shared, lead_dry, SR, profile, target_kvi_lu=anchor_kvi, enable_ms_mid_glue=True)
+        p03 = eva_out / "03_Eva_TightSpace_MidGlue_SingleSubtleLayer_-14LUFS.wav"
+        _write_wav(p03, m03, SR)
+        eva_res["variants"]["03_TightSpace_MidGlue_SingleSubtleLayer"] = {"wav": str(p03), "lock": lk03, **st03}
+
+    eva_res["elapsed_s"] = round(time.time() - t0_e, 1)
+    (eva_out / "slice_lab_report.json").write_text(json.dumps(eva_res, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_summary["eva"] = eva_res
+
+    # --- B. KOKORONASHI ROUND 2 (193.0 - 223.0s, Pitch-Split Harmonies + 2 Ballad Distance Targets!) ---
+    t0_k = time.time()
+    assets = discover_song_assets(koko_folder)
+    stems = consolidate_vocal_stem_folder(list(assets["stems"]), target_sr=SR)
+    inst_full, _ = load_audio(Path(assets["inst"]), target_sr=SR, mono=False)
+    inst_full = _fit_stereo(inst_full, len(stems.lead_mono))
+    bpm_k, _ = estimate_tempo_bpm(inst_full, SR)
+
+    ks0, ks1 = round(193.0 * SR), round(223.0 * SR)
+    k_lead_raw = stems.lead_mono[ks0:ks1].astype(np.float32)
+    k_inst_raw = inst_full[:, ks0:ks1].astype(np.float32)
+    kn = len(k_lead_raw)
+
+    rack = V9PluginRack(resonance_tamer="none")
+    log = v8_chain.StageLog()
+    koko_res: dict[str, Any] = {"variants": {}}
+
+    with v8_chain.plugin_cache():
+        k_inst_work = v8_chain.prepare_inst(k_inst_raw, SR, log)
+        k_lead_clean, _ = v9_chain.v9_lead_clean(k_lead_raw, SR, log)
+        smap = build_section_map_from_spans(
+            k_lead_clean, SR, bpm_k, [(0.0, 4.5, "01_Quiet_Bridge_Verse"), (4.5, kn / SR, "02_Chorus")]
+        )
+        k_front, k_mask, _ = v9_chain.v9_lead_micro_level(k_lead_clean, smap, SR, profile, log)
+        k_lead_base, _, _, _, k_bundle = v9_chain.v9_lead_sculpt_and_comp(
+            k_front, k_mask, k_inst_work, smap, SR, bpm_k, profile, log, rack=rack, collector=None
+        )
+        k_lead_dry = k_bundle.get("lead_dry_only", k_lead_base)
+
+        # Pitch-verified individual harmony processing (hamori1/3 clear -6.5 dB, hamori2 sub-oct tucked -15.5 dB!)
+        k_harm_bus, harm_info = process_recorded_stems_by_pitch(
+            list(assets["stems"]), stems.lead_mono, k_lead_dry, ks0, ks1, SR
+        )
+        koko_res["pitch_split_harmonies"] = harm_info
+
+        # Tempo-locked backing-coupled warm space + Mid glue + Stage-2 closed-loop distance lock!
+        k_wets = build_tempo_tight_backing_coupled_sends(
+            k_lead_dry, k_inst_work, SR, bpm_k, smap.chorus_env, is_ballad=True, include_doubler=True
+        )
+        k_vb_raw = (v8_chain.vocal_bus(k_lead_base, k_wets, kn).astype(np.float64) + k_harm_bus.astype(np.float64)).astype(np.float32)
+        k_inst_pocket = formant_mid_spectral_pocket(k_inst_work, k_lead_base, SR, max_db=2.4, chorus_env=smap.chorus_env)
+        k_inst_shared = add_shared_backing_room_glue(k_inst_pocket, SR, level_db=-22.5)
+        k_vb_locked, k_lk = post_assembly_distance_lock(k_vb_raw, k_inst_shared, k_lead_base, SR)
+
+        for tag_k, kvi_tgt in (
+            ("00_Kokoronashi_PitchSplitHarms_kVI_plus080", 0.80),
+            ("01_Kokoronashi_PitchSplitHarms_kVI_plus035", 0.35),
+        ):
+            mk, stk = master_slice_variant(
+                k_vb_locked, k_inst_shared, k_lead_base, SR, profile, target_kvi_lu=kvi_tgt, enable_ms_mid_glue=True
+            )
+            pk = koko_out / f"{tag_k}_-14LUFS.wav"
+            _write_wav(pk, mk, SR)
+            koko_res["variants"][tag_k] = {"wav": str(pk), "lock": k_lk, **stk}
+
+    koko_res["elapsed_s"] = round(time.time() - t0_k, 1)
+    (koko_out / "slice_lab_report.json").write_text(json.dumps(koko_res, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_summary["kokoronashi"] = koko_res
+    return out_summary
