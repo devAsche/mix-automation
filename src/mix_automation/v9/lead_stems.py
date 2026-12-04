@@ -21,6 +21,7 @@ from mix_automation.dsp.vst3_adapter import configure_rx10_voice_denoise, set_vs
 from mix_automation.io.audio_loader import (
     _classify_filename_role,
     _deduplicate_stem_records,
+    filename_section_hint,
     load_audio,
     strip_silence_gate,
 )
@@ -121,6 +122,36 @@ def discover_individual_main_stems(
             )
         )
     return out, skipped
+
+
+def section_hints_from_stems(
+    stems: list[IndividualMainStem],
+    sr: int,
+    frame_s: float = 0.25,
+    merge_gap_s: float = 2.0,
+    min_len_s: float = 1.0,
+) -> list[tuple[float, float, str]]:
+    """(t0, t1, 'chorus' | 'quiet') spans where a main stem named サビ / 落ち actually sings."""
+    hop = max(1, round(sr * frame_s))
+    out: list[tuple[float, float, str]] = []
+    for st in stems:
+        kind = filename_section_hint(Path(st.source_file).stem)
+        if kind is None:
+            continue
+        x = np.asarray(st.raw_mono, dtype=np.float64)
+        n_f = len(x) // hop
+        if n_f == 0:
+            continue
+        rms = np.sqrt(np.mean(x[: n_f * hop].reshape(n_f, hop) ** 2, axis=1))
+        act = rms > 10.0 ** (-55.0 / 20.0)
+        act = ndimage.binary_closing(act, structure=np.ones(max(1, int(merge_gap_s / frame_s)), dtype=bool))
+        labels, n_l = ndimage.label(act)
+        for k in range(1, n_l + 1):
+            idx = np.where(labels == k)[0]
+            t0, t1 = idx[0] * frame_s, (idx[-1] + 1) * frame_s
+            if t1 - t0 >= min_len_s:
+                out.append((float(t0), float(t1), kind))
+    return sorted(out)
 
 
 def clean_individual_main_stems(

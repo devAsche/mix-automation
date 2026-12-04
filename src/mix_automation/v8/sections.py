@@ -249,8 +249,40 @@ def build_section_map_from_spans(lead: np.ndarray, sr: int, tempo_bpm: float,
                       ramped_steps(restore, bounds, n, sr, ramp_s).astype(f32), head.astype(f32), quiet.astype(f32), info)
 
 
-def build_section_map(lead_front: np.ndarray, inst: np.ndarray, sr: int, tempo_bpm: float) -> SectionMap:
-    """SectionMap of the whole song from the front-end output of the lead and the (work) backing track."""
+HINT_ROLE = {"chorus": "Chorus", "quiet": "Quiet_Bridge_Verse"}
+
+
+def relabel_with_hints(labeled: Sequence[tuple[float, float, str]],
+                       hints: Sequence[tuple[float, float, str]] | None,
+                       min_share: float = 0.5) -> tuple[list[tuple[float, float, str]], list[dict]]:
+    """Relabel detected spans from section hints (t0, t1, 'chorus' | 'quiet'), e.g. lead stem file names.
+
+    Boundaries stay as detected; a span whose hinted vocal time is >= `min_share` one hint type takes that type.
+    Returns the new spans and the list of changes (for the report)."""
+    out: list[tuple[float, float, str]] = []
+    changes: list[dict] = []
+    for k, (a, b, lbl) in enumerate(labeled):
+        cover: dict[str, float] = {}
+        for h0, h1, kind in hints or []:
+            ov = min(b, h1) - max(a, h0)
+            if ov > 0 and kind in HINT_ROLE:
+                cover[kind] = cover.get(kind, 0.0) + ov
+        new = lbl
+        if cover:
+            kind, sec = max(cover.items(), key=lambda kv: kv[1])
+            if sec >= min_share * sum(cover.values()) and section_type(lbl) != kind:
+                new = f"{k + 1:02d}_{HINT_ROLE[kind]}"
+                changes.append({"t0": round(float(a), 2), "t1": round(float(b), 2), "from": lbl, "to": new,
+                                "hint_s": round(sec, 2)})
+        out.append((a, b, new))
+    return out, changes
+
+
+def build_section_map(lead_front: np.ndarray, inst: np.ndarray, sr: int, tempo_bpm: float,
+                      hints: Sequence[tuple[float, float, str]] | None = None) -> SectionMap:
+    """SectionMap of the whole song from the front-end output of the lead and the (work) backing track.
+
+    `hints` (t0, t1, 'chorus' | 'quiet') override the detected section type of the spans they cover."""
     from mix_automation.dsp.vst3_optimizer import detect_song_sections
 
     x = np.asarray(lead_front, dtype=np.float64)
@@ -258,7 +290,11 @@ def build_section_map(lead_front: np.ndarray, inst: np.ndarray, sr: int, tempo_b
     i = np.asarray(inst, dtype=np.float64)
     i = i.mean(axis=0) if i.ndim == 2 else i
     labeled, _ = detect_song_sections(x, i, sr=sr)
-    return build_section_map_from_spans(x, sr, tempo_bpm, labeled)
+    labeled, changes = relabel_with_hints(labeled, hints)
+    smap = build_section_map_from_spans(x, sr, tempo_bpm, labeled)
+    if changes:
+        smap.info["hint_relabels"] = changes
+    return smap
 
 
 __all__ = [
@@ -269,6 +305,7 @@ __all__ = [
     "head_envelope",
     "lead_pauses",
     "ramped_steps",
+    "relabel_with_hints",
     "sample_mask",
     "section_type",
     "snap_boundaries",

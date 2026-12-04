@@ -1241,3 +1241,31 @@ def test_explicit_stem_roles_add_outside_files_and_override_names(tmp_path: Path
         set_stem_role_overrides({"x": "lead_vocal"})
     with pytest.raises(FileNotFoundError):
         discover_song_assets(song, extra_stems=[other / "missing.wav"])
+
+
+def test_section_hints_from_lead_stem_names_relabel_detected_spans() -> None:
+    """Claude: a lead stem named サビ marks its sung span as Chorus even if detection said Verse."""
+    from mix_automation.io.audio_loader import filename_section_hint
+    from mix_automation.v8.sections import relabel_with_hints, section_type
+    from mix_automation.v9.lead_stems import IndividualMainStem, section_hints_from_stems
+
+    assert filename_section_hint("渇愛論開発用20261201 - サビ(4)") == "chorus"
+    assert filename_section_hint("渇愛論開発用20261201 - 落ち") == "quiet"
+    assert filename_section_hint("渇愛論開発用20261201 - １A") is None
+
+    sr = 8000
+    x = np.zeros(sr * 60, dtype=np.float32)
+    x[sr * 38: sr * 57] = 0.1  # chorus 38-57 s
+    y = np.zeros_like(x)
+    y[sr * 21: sr * 35] = 0.1  # verse 21-35 s
+    stems = [IndividualMainStem(1, "サビ_4", "x - サビ(4).wav", x), IndividualMainStem(2, "１A", "x - １A.wav", y)]
+    hints = section_hints_from_stems(stems, sr)
+    assert len(hints) == 1 and hints[0][2] == "chorus"
+    assert abs(hints[0][0] - 38.0) < 0.5 and abs(hints[0][1] - 57.0) < 0.5
+
+    detected = [(0.0, 17.5, "01_Instrumental"), (17.5, 35.5, "02_Verse_PreChorus"), (35.5, 66.7, "03_Verse_PreChorus")]
+    out, changes = relabel_with_hints(detected, hints)
+    assert [section_type(lbl) for _, _, lbl in out] == [None, "verse", "chorus"]
+    assert out[2][:2] == (35.5, 66.7)  # boundaries are kept
+    assert changes == [{"t0": 35.5, "t1": 66.7, "from": "03_Verse_PreChorus", "to": "03_Chorus", "hint_s": 19.0}]
+    assert relabel_with_hints(detected, None) == (list(detected), [])

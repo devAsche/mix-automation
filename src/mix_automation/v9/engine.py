@@ -217,6 +217,7 @@ def _run_v9_automix_for_song(
     correction_eq_json: Path | None = None,
     inst_file: Path | None = None,
     extra_stems: list[Path] | None = None,
+    tempo_bpm_override: float | None = None,
     **_options: object,
 ) -> dict[str, Any]:
     """Run the deterministic v9.4 multi-plugin mixing engine on one song folder."""
@@ -246,7 +247,14 @@ def _run_v9_automix_for_song(
     collector = PresetCollector()
 
     with v8_chain.plugin_cache():
-        tempo_bpm, n_beats = estimate_tempo_bpm(inst_raw, SR)
+        if tempo_bpm_override is not None:
+            if not 40.0 <= float(tempo_bpm_override) <= 260.0:
+                raise ValueError(f"--bpm must be within 40..260, got {tempo_bpm_override}")
+            tempo_bpm = float(tempo_bpm_override)
+            n_beats = round(inst_raw.shape[-1] / SR * tempo_bpm / 60.0)
+            log.add({"stage": "tempo", "plugin": None, "source": "explicit --bpm", "tempo_bpm": tempo_bpm})
+        else:
+            tempo_bpm, n_beats = estimate_tempo_bpm(inst_raw, SR)
         inst_work = v8_chain.prepare_inst(inst_raw, SR, log)
         space_plan = v9_dsp.analyze_backing_space(inst_work, SR, tempo_bpm, profile=profile)
         log.add({"stage": "backing_space_analysis", "plugin": None, **space_plan.to_dict()})
@@ -277,7 +285,13 @@ def _run_v9_automix_for_song(
             cleaned_ind, lead_clean, _ = v9_lead_stems.clean_individual_main_stems(
                 ind_mains, SR, log
             )
-            smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm)
+            # Lead stems named サビ / 落ち override the detected section type where they sing (Claude).
+            sec_hints = v9_lead_stems.section_hints_from_stems(ind_mains, SR)
+            smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm, hints=sec_hints)
+            if sec_hints:
+                log.add({"stage": "section_hints", "plugin": None,
+                         "hints": [[round(a, 2), round(b, 2), k] for a, b, k in sec_hints],
+                         "relabels": smap.info.get("hint_relabels", [])})
             ind_pre_audios, lead_front, mask, micro_stats = (
                 v9_lead_stems.micro_level_individual_main_stems(
                     cleaned_ind, smap, SR, profile, log

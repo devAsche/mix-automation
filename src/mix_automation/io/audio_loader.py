@@ -258,6 +258,16 @@ def _classify_filename_role(stem_name: str) -> str | None:
     return None
 
 
+def filename_section_hint(stem_name: str) -> str | None:
+    """Section type a lead stem's file name states: 'chorus' (サビ / chorus) or 'quiet' (落ち), else None."""
+    low = unicodedata.normalize("NFKC", stem_name).lower()
+    if any(k in low for k in ("サビ", "chorus", "sabi")):
+        return "chorus"
+    if any(k in low for k in ("落ち", "ochi")):
+        return "quiet"
+    return None
+
+
 def _infer_role_by_pitch_offset(aux_mono: np.ndarray, lead_mono: np.ndarray, sr: int) -> str:
     """Fallback acoustic role classifier using median semitone interval vs lead vocal."""
     n = min(len(aux_mono), len(lead_mono), sr * 60)

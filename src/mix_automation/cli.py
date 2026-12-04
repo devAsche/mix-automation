@@ -250,6 +250,10 @@ def mix_song(
             help="v9: off-vocal / instrumental file to use (skips auto-detection; for names without inst/offvocal/オケ)",
         ),
     ] = None,
+    bpm: Annotated[
+        float | None,
+        typer.Option("--bpm", help="v9: song tempo in BPM (skips beat-tracking estimation; e.g. from the DAW project)"),
+    ] = None,
     stem: Annotated[
         list[str] | None,
         typer.Option(
@@ -265,8 +269,8 @@ def mix_song(
     if engine not in ENGINES:
         console.print(f"[red]Unknown --engine '{engine}'. Choose one of: {', '.join(ENGINES)}[/red]")
         raise typer.Exit(code=2)
-    if (inst is not None or stem) and engine != "v9":
-        console.print("[red]--inst / --stem are only supported with --engine v9.[/red]")
+    if (inst is not None or stem or bpm is not None) and engine != "v9":
+        console.print("[red]--inst / --stem / --bpm are only supported with --engine v9.[/red]")
         raise typer.Exit(code=2)
     stem_roles: dict[Path, str] = {}
     for item in stem or []:
@@ -296,6 +300,7 @@ def mix_song(
             correction_eq_json=correction_eq,
             inst_file=inst,
             stem_roles=stem_roles or None,
+            tempo_bpm_override=bpm,
         )
         m = v9_report["metrics"]
         sp = v9_report["space_plan"]
