@@ -176,6 +176,32 @@ def _capture_user_polish_eq(
 def run_v9_automix_for_song(
     song_folder: Path,
     output_root: Path,
+    *args: Any,
+    stem_roles: dict[Path, str] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run the v9 engine; `stem_roles` (path -> role) adds/forces vocal stems by role for this run only."""
+    from mix_automation.io.audio_loader import set_stem_role_overrides
+
+    roles = {Path(p): r for p, r in (stem_roles or {}).items()}
+    prev = set_stem_role_overrides({p.stem: r for p, r in roles.items()})
+    try:
+        report = _run_v9_automix_for_song(song_folder, output_root, *args, extra_stems=list(roles), **kwargs)
+    finally:
+        set_stem_role_overrides(prev)
+    if roles:
+        report["stem_role_overrides"] = {str(p): r for p, r in roles.items()}
+        rp = Path(str(report.get("output_dir", ""))) / "mix_report.json"
+        if rp.is_file():
+            data = json.loads(rp.read_text(encoding="utf-8"))
+            data["stem_role_overrides"] = report["stem_role_overrides"]
+            rp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
+def _run_v9_automix_for_song(
+    song_folder: Path,
+    output_root: Path,
     profile_json: Path | None = None,
     profile_overrides: dict[str, Any] | None = None,
     plugin_rack: str = "ryo_default",
@@ -189,6 +215,8 @@ def run_v9_automix_for_song(
     gen_harmonies: bool = False,
     voice: str = ceq.DEFAULT_VOICE,
     correction_eq_json: Path | None = None,
+    inst_file: Path | None = None,
+    extra_stems: list[Path] | None = None,
     **_options: object,
 ) -> dict[str, Any]:
     """Run the deterministic v9.4 multi-plugin mixing engine on one song folder."""
@@ -200,7 +228,7 @@ def run_v9_automix_for_song(
     profile = load_v9_profile(profile_json, profile_overrides)
     polish_cfg = ceq.load(correction_eq_json) if correction_eq_json is not None else None
 
-    assets = discover_song_assets(song_folder)
+    assets = discover_song_assets(song_folder, inst_file=inst_file, extra_stems=extra_stems)
     stems = consolidate_vocal_stem_folder(list(assets["stems"]), target_sr=SR)
     lead_raw = np.asarray(stems.lead_mono, dtype=np.float32)
     inst_raw, _ = load_audio(Path(assets["inst"]), target_sr=SR, mono=False)

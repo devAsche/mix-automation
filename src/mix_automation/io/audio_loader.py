@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -212,9 +213,29 @@ def _deduplicate_stem_records(records: list[dict], sr: int) -> tuple[list[dict],
     return kept, skipped_names
 
 
+STEM_ROLES = ("main", "double", "harmony", "upper_harm", "lower_harm", "sub_octave", "super_octave", "choir")
+
+# Explicit per-file roles (file stem -> role), set by the v9 engine from `--stem ROLE=PATH`.
+_STEM_ROLE_OVERRIDES: dict[str, str] = {}
+
+
+def set_stem_role_overrides(overrides: dict[str, str] | None) -> dict[str, str]:
+    """Replace the explicit stem-role table (file stem -> role); returns the previous table."""
+    prev = dict(_STEM_ROLE_OVERRIDES)
+    _STEM_ROLE_OVERRIDES.clear()
+    for stem, role in (overrides or {}).items():
+        if role not in STEM_ROLES:
+            raise ValueError(f"unknown stem role {role!r}; choose one of {', '.join(STEM_ROLES)}")
+        _STEM_ROLE_OVERRIDES[stem] = role
+    return prev
+
+
 def _classify_filename_role(stem_name: str) -> str | None:
     """Classify stem role from Japanese & English Utattemita naming conventions."""
-    low = stem_name.lower()
+    if stem_name in _STEM_ROLE_OVERRIDES:
+        return _STEM_ROLE_OVERRIDES[stem_name]
+    # NFKC first: full-width digits/letters (e.g. `１A`, `２Ａ`) must match the ASCII patterns below.
+    low = unicodedata.normalize("NFKC", stem_name).lower()
     if any(k in low for k in ("suboc", "oct-", "low_oct", "下オク", "オクターブ下", "-12")):
         return "sub_octave"
     if any(k in low for k in ("superoc", "oct+", "high_oct", "上オク", "オクターブ上", "+12")):

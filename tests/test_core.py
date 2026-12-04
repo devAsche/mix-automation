@@ -10,6 +10,7 @@ from pathlib import Path
 
 import mido
 import numpy as np
+import pytest
 from pedalboard import Delay, Pedalboard
 from scipy import signal
 
@@ -1176,3 +1177,67 @@ def test_v7_1_benchmark_ab_audits_only_latest_render_per_song(tmp_path: Path) ->
         os.utime(rp, (1_000_000 + i, 1_000_000 + i))
     picked = {r["song_name"]: d.name for d, r in _latest_report_per_song(tmp_path)}
     assert picked == {"Song": "Song_auto_20261126-140509", "Other": "Other_auto"}
+
+
+def test_fullwidth_section_names_and_explicit_inst(tmp_path: Path) -> None:
+    """Claude: full-width section names (`１A`, `２A`) are vocal stems; `--inst` names an off-vocal without keywords."""
+    from mix_automation.io.audio_loader import _classify_filename_role
+
+    assert _classify_filename_role("渇愛論開発用20261201 - １A") == "main"
+    assert _classify_filename_role("渇愛論開発用20261201 - ２A(2)") == "main"
+    assert _classify_filename_role("song - ２Ａ") == "main"
+
+    sr = 44100
+    t = np.linspace(0.0, 1.0, sr, endpoint=False)
+    tone = (0.2 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    inst_path = tmp_path / "katsuairon_bs+chromatics+prcs.wav"
+    write_pcm24_wav(inst_path, np.stack([tone, tone], axis=0), sr)
+    write_pcm24_wav(tmp_path / "x - １A.wav", tone, sr)
+    write_pcm24_wav(tmp_path / "x - サビ.wav", tone, sr)
+
+    with pytest.raises(FileNotFoundError):
+        discover_song_assets(tmp_path)  # no inst/offvocal/オケ keyword -> auto-detection fails as before
+
+    assets = discover_song_assets(tmp_path, inst_file=inst_path)
+    assert assets["inst"] == inst_path
+    assert sorted(p.name for p in assets["stems"]) == ["x - サビ.wav", "x - １A.wav"]
+    assert assets["original"] is None  # the explicit inst must not be picked up as the original reference
+
+    with pytest.raises(FileNotFoundError):
+        discover_song_assets(tmp_path, inst_file=tmp_path / "missing.wav")
+
+
+def test_explicit_stem_roles_add_outside_files_and_override_names(tmp_path: Path) -> None:
+    """Claude: `--stem ROLE=PATH` adds harmony stems from another folder and overrides a misleading filename role."""
+    from mix_automation.io.audio_loader import _classify_filename_role, set_stem_role_overrides
+
+    sr = 44100
+    t = np.linspace(0.0, 1.0, sr, endpoint=False)
+    tone = (0.2 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    song = tmp_path / "song"
+    other = tmp_path / "old_project"
+    song.mkdir()
+    other.mkdir()
+    write_pcm24_wav(song / "x - inst.wav", np.stack([tone, tone], axis=0), sr)
+    write_pcm24_wav(song / "x - サビ(4).wav", tone, sr)
+    write_pcm24_wav(song / "x - サビ(2).wav", tone, sr)
+    harm = other / "渇愛論ed - メイン 131.wav"
+    write_pcm24_wav(harm, tone, sr)
+
+    roles = {song / "x - サビ(2).wav": "lower_harm", harm: "harmony"}
+    prev = set_stem_role_overrides({p.stem: r for p, r in roles.items()})
+    try:
+        assert _classify_filename_role("x - サビ(2)") == "lower_harm"
+        assert _classify_filename_role("渇愛論ed - メイン 131") == "harmony"
+        assert _classify_filename_role("x - サビ(4)") == "main"
+        assets = discover_song_assets(song, extra_stems=list(roles))
+        names = sorted(p.name for p in assets["stems"])
+        assert names == sorted(["x - サビ(4).wav", "x - サビ(2).wav", "渇愛論ed - メイン 131.wav"])  # no duplicates
+    finally:
+        set_stem_role_overrides(prev)
+    assert _classify_filename_role("渇愛論ed - メイン 131") == "main"  # table restored after the run
+
+    with pytest.raises(ValueError):
+        set_stem_role_overrides({"x": "lead_vocal"})
+    with pytest.raises(FileNotFoundError):
+        discover_song_assets(song, extra_stems=[other / "missing.wav"])

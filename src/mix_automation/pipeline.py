@@ -197,8 +197,21 @@ def prefer_revised_stems(stem_files: list[Path]) -> tuple[list[Path], list[Path]
     return kept, superseded
 
 
-def discover_song_assets(song_folder: Path) -> dict[str, Path | list[Path] | None]:
-    """Automatically identify stems (supporting both `stems/` subfolder & flat folders), off-vocal, original & self-mix."""
+def discover_song_assets(
+    song_folder: Path,
+    inst_file: Path | None = None,
+    extra_stems: list[Path] | None = None,
+) -> dict[str, Path | list[Path] | None]:
+    """Automatically identify stems (supporting both `stems/` subfolder & flat folders), off-vocal, original & self-mix.
+
+    `inst_file` names the off-vocal explicitly (for names without inst/offvocal/オケ); auto-detection is skipped then.
+    `extra_stems` are vocal files to add even when they live outside the folder or their names are not recognized.
+    """
+    explicit_inst: Path | None = None
+    if inst_file is not None:
+        explicit_inst = Path(inst_file)
+        if not explicit_inst.is_file():
+            raise FileNotFoundError(f"--inst file not found: {explicit_inst}")
     stems_dir = song_folder / "stems"
     stem_files = sorted(stems_dir.glob("*.wav")) if stems_dir.exists() else []
 
@@ -212,6 +225,8 @@ def discover_song_assets(song_folder: Path) -> dict[str, Path | list[Path] | Non
 
     for f in sorted(song_folder.iterdir()):
         if f.is_dir():
+            continue
+        if explicit_inst is not None and f.resolve() == explicit_inst.resolve():
             continue
         low = f.name.lower()
         suf = f.suffix.lower()
@@ -228,8 +243,10 @@ def discover_song_assets(song_folder: Path) -> dict[str, Path | list[Path] | Non
         elif suf in {".mp3", ".wav", ".webm", ".flac", ".m4a"} and "自mix" not in low:
             orig_file = f
 
-    inst_file: Path | None = None
-    if len(inst_candidates) == 1:
+    inst_file = explicit_inst
+    if inst_file is not None:
+        pass
+    elif len(inst_candidates) == 1:
         inst_file = inst_candidates[0]
     elif len(inst_candidates) > 1:
         # Prefer explicitly fixed/revised off-vocals (e.g. `(修正版)`) and healthy studio RMS (-24..-8 dBFS)
@@ -254,6 +271,14 @@ def discover_song_assets(song_folder: Path) -> dict[str, Path | list[Path] | Non
     if not stem_files and flat_stem_candidates:
         stem_files = flat_stem_candidates
     stem_files, stems_superseded = prefer_revised_stems(stem_files)
+    for extra in extra_stems or []:
+        extra = Path(extra)
+        if not extra.is_file():
+            raise FileNotFoundError(f"--stem file not found: {extra}")
+        if all(extra.resolve() != s.resolve() for s in stem_files):
+            stem_files.append(extra)
+        if orig_file is not None and orig_file.resolve() == extra.resolve():
+            orig_file = None
 
     if inst_file is None:
         raise FileNotFoundError(f"Could not auto-detect off-vocal/INST file in {song_folder}")

@@ -243,12 +243,38 @@ def mix_song(
             help="v9: synthesize chord-safe Nectar 3 harmonies & clean HPF sub-octave into Harmony Bus when song has no recorded harmonies",
         ),
     ] = False,
+    inst: Annotated[
+        Path | None,
+        typer.Option(
+            "--inst",
+            help="v9: off-vocal / instrumental file to use (skips auto-detection; for names without inst/offvocal/オケ)",
+        ),
+    ] = None,
+    stem: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--stem",
+            help="v9: repeatable ROLE=PATH vocal stem with an explicit role (main | double | harmony | upper_harm | "
+                 "lower_harm | sub_octave | super_octave | choir); adds files outside the song folder or overrides "
+                 "the filename-based role",
+        ),
+    ] = None,
 ) -> None:
     """Run full v6 ultra-precision automated vocal mixing (Stages ①-④) and generate true 1:1 Studio One 5 .song + Master WAV."""
     engine = engine.strip().lower()
     if engine not in ENGINES:
         console.print(f"[red]Unknown --engine '{engine}'. Choose one of: {', '.join(ENGINES)}[/red]")
         raise typer.Exit(code=2)
+    if (inst is not None or stem) and engine != "v9":
+        console.print("[red]--inst / --stem are only supported with --engine v9.[/red]")
+        raise typer.Exit(code=2)
+    stem_roles: dict[Path, str] = {}
+    for item in stem or []:
+        role, sep, path_s = item.partition("=")
+        if not sep or not path_s.strip():
+            console.print(f"[red]--stem expects ROLE=PATH, got {item!r}[/red]")
+            raise typer.Exit(code=2)
+        stem_roles[Path(path_s.strip())] = role.strip()
 
     if engine == "v9":
         from mix_automation.v9 import parse_role_overrides, run_v9_automix_for_song
@@ -268,6 +294,8 @@ def mix_song(
             gen_harmonies=v9_gen_harmonies,
             voice=voice,
             correction_eq_json=correction_eq,
+            inst_file=inst,
+            stem_roles=stem_roles or None,
         )
         m = v9_report["metrics"]
         sp = v9_report["space_plan"]
