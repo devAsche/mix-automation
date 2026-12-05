@@ -1,10 +1,13 @@
-"""v9.8 pitch-verified individual harmony, sub-octave, double & choir processing.
+"""v9.10.0 pitch-verified individual harmony, sub-octave, double & choir processing.
 
-Processes every real recorded auxiliary vocal stem individually (never lumping sub-octaves
-and upper 3rds/5ths into one undifferentiated bus), calibrates real live VST3 inserts
-(`Persistent Q` + `Softube VCA Compressor`) for each stem, and prepares exact per-track
-fader/pan/send metadata so Studio One 5.5 exposes EVERY harmony/choir stem as its own
-editable channel routed into `Harmony Bus` -> `Vocal Bus`.
+v9.10.0 upgrades:
+  - Odd-count melodic harmonies / doubles / choirs are NEVER placed at pan=0.0 (dead center
+    on top of Lead); all non-sub-octave tracks distribute cleanly across Left/Right outside
+    [-0.32, +0.32].
+  - Sub-octave stacks divide target level by count (`-15.5 - 10*log10(n_sub)`), preventing
+    +3 dB low-mid pileup when 2+ sub-octave stems exist.
+  - Cleaner Harmony EQ (melodic HPF 340 Hz, boxiness trim -1.6 dB @ 450 Hz, lead pocket
+    -1.2 dB @ 2.5 kHz; sub-octave HPF 160 Hz, -2.0 dB @ 400 Hz) keeps the Lead transparent.
 """
 
 from __future__ import annotations
@@ -35,7 +38,6 @@ from mix_automation.v9.plugin_slots import PresetCollector
 
 BUS_HARMONY = "Harmony Bus"
 
-# Role colors (Studio One ARGB hex)
 AUX_ROLE_COLORS: dict[str, str] = {
     "melodic_harm": "FF9B59B6",
     "sub_octave": "FF34495E",
@@ -65,14 +67,37 @@ class ProcessedAuxTrack:
 def _short_stem_tag(path: Path) -> str:
     """Extract compact readable stem suffix (e.g. 'hamori1' from 'Song - hamori1.wav')."""
     base = path.stem.split(" - ")[-1].strip()
-    base = re.sub(r"[^\w\u3040-\u30ff\u4e00-\u9fff+-]+", "_", base).strip("_")
+    base = re.sub(r"[^\w぀-ヿ一-鿿+-]+", "_", base).strip("_")
     return base[:18] or "aux"
+
+
+def _assign_non_center_pans(count: int, max_width: float, min_offset: float = 0.34) -> list[float]:
+    """Spread `count` harmony/double/choir tracks across L/R while keeping Center clear."""
+    if count <= 0:
+        return []
+    if count == 1:
+        return [-round(min(max_width, 0.48), 3)]
+    w = max(float(max_width), min_offset + 0.05)
+    n_left = (count + 1) // 2
+    n_right = count - n_left
+    left = np.linspace(-w, -min_offset, n_left).tolist() if n_left > 1 else [-w]
+    right = np.linspace(min_offset, w, n_right).tolist() if n_right > 1 else [w]
+    # Interleave L/R symmetrically so pairs balance cleanly
+    out: list[float] = []
+    for i in range(max(len(left), len(right))):
+        if i < len(left):
+            out.append(round(float(left[i]), 3))
+        if i < len(right):
+            out.append(round(float(right[len(right) - 1 - i]), 3))
+    return out
 
 
 def _build_aux_eq_cfg(
     *,
     hpf_hz: float,
     lpf_hz: float,
+    box_dip_db: float = 0.0,
+    box_hz: float = 450.0,
     mid_dip_db: float = 0.0,
     note: str = "",
 ) -> dict[str, Any]:
@@ -100,10 +125,26 @@ def _build_aux_eq_cfg(
             "extra": {},
         },
     ]
+    next_idx = 3
+    if abs(box_dip_db) > 0.05:
+        bands.append(
+            {
+                "band": next_idx,
+                "enabled": True,
+                "type": "Peaking",
+                "frequency_hz": float(box_hz),
+                "gain_db": float(box_dip_db),
+                "q": 1.3,
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {},
+            }
+        )
+        next_idx += 1
     if abs(mid_dip_db) > 0.05:
         bands.append(
             {
-                "band": 3,
+                "band": next_idx,
                 "enabled": True,
                 "type": "Peaking",
                 "frequency_hz": 2500.0,
@@ -119,7 +160,7 @@ def _build_aux_eq_cfg(
             "format": ceq.FORMAT,
             "voice": ceq.DEFAULT_VOICE,
             "plugin": ceq.PLUGIN,
-            "source": {"note": note or "v9.8 aux harmony EQ"},
+            "source": {"note": note or "v9.10 aux harmony EQ"},
             "global": {},
             "bands": bands,
         }
@@ -140,7 +181,6 @@ def _estimate_median_semitones(aux_mono: np.ndarray, lead_mono: np.ndarray, sr: 
     n = min(len(aux_mono), len(lead_mono))
     if n < sr * 2:
         return 0.0
-    # Find up to 45s of highest overlapping vocal energy so pitch detection is fast & accurate
     hop_e = sr // 2
     nf = n // hop_e
     if nf < 2:
@@ -151,7 +191,6 @@ def _estimate_median_semitones(aux_mono: np.ndarray, lead_mono: np.ndarray, sr: 
     act_blocks = np.flatnonzero(both_e > 0.004)
     if len(act_blocks) < 2:
         return 0.0
-    # Take up to 45s contiguous/sampled active chunks
     picked = act_blocks[:90]
     seg_a = np.concatenate([aux_mono[b * hop_e : (b + 1) * hop_e] for b in picked]).astype(np.float32)
     seg_l = np.concatenate([lead_mono[b * hop_e : (b + 1) * hop_e] for b in picked]).astype(np.float32)
@@ -175,19 +214,12 @@ def process_recorded_aux_tracks(
     log: v8_chain.StageLog,
     collector: PresetCollector | None = None,
 ) -> tuple[list[ProcessedAuxTrack], np.ndarray, dict[str, Any]]:
-    """Discover, acoustically classify, and render every recorded harmony/sub-oct/choir stem.
-
-    Returns:
-      - `tracks`: list of `ProcessedAuxTrack` (each becomes its own live Studio One track!)
-      - `harmony_dry_sum`: `(2, n)` summed dry harmony stereo signal (added to Vocal Bus)
-      - `summary`: JSON-serializable metadata for `mix_report.json` & `s1_export.py`
-    """
+    """Discover, acoustically classify, and render every recorded harmony/sub-oct/choir stem."""
     n = len(lead_dry_post)
     zero_st = np.zeros((2, n), dtype=np.float32)
     if not stem_files:
         return [], zero_st, {"enabled": False, "tracks": []}
 
-    # 1. Load & deduplicate all non-main candidate stems
     raw_recs: list[dict[str, Any]] = []
     for p in stem_files:
         fn_role = _classify_filename_role(p.stem)
@@ -217,7 +249,6 @@ def process_recorded_aux_tracks(
     if not kept_recs:
         return [], zero_st, {"enabled": False, "tracks": [], "skipped_duplicates": skipped_dups}
 
-    # 2. Acoustic pitch-offset classification (never rely on filename alone for sub-octaves!)
     classified: list[dict[str, Any]] = []
     for rec in kept_recs:
         gated = strip_silence_gate(rec["mono"], sr)
@@ -260,70 +291,72 @@ def _process_classified_aux_items(
     skipped_dups: list[str] | None = None,
     extra_meta: dict[str, Any] | None = None,
 ) -> tuple[list[ProcessedAuxTrack], np.ndarray, dict[str, Any]]:
-    """Shared live VST3 (`Persistent Q` + `Softube VCA`) & fader/pan/send calibrator for recorded or generated harmonies."""
+    """Shared live VST3 (`Persistent Q` + `Softube VCA`) & fader/pan/send calibrator."""
     n = len(lead_dry_post)
-    # 3. Assign clean alternating L/R stereo pans per role group
     by_role: dict[str, list[dict[str, Any]]] = {}
     for item in classified:
         by_role.setdefault(item["role"], []).append(item)
 
-    role_pan_width = {"melodic_harm": 0.68, "double": 0.72, "choir": 0.78, "sub_octave": 0.22}
+    role_pan_width = {"melodic_harm": 0.70, "double": 0.74, "choir": 0.80, "sub_octave": 0.22}
     for rname, group in by_role.items():
-        w = role_pan_width.get(rname, 0.65)
-        if len(group) == 1:
-            if "pan_lr" not in group[0]:
-                group[0]["pan_lr"] = 0.0 if rname == "sub_octave" else (0.35 if rname == "choir" else -0.45)
+        w = role_pan_width.get(rname, 0.68)
+        if rname == "sub_octave":
+            pans = [0.0] if len(group) == 1 else np.linspace(-w, w, len(group)).tolist()
         else:
-            pans = np.linspace(-w, w, len(group))
-            for item, pan_v in zip(group, pans, strict=True):
-                if "pan_lr" not in item:
-                    item["pan_lr"] = round(float(pan_v), 3)
+            pans = _assign_non_center_pans(len(group), max_width=w, min_offset=0.36)
+        for item, pan_v in zip(group, pans, strict=True):
+            if "pan_lr" not in item:
+                item["pan_lr"] = round(float(pan_v), 3)
 
-    # 4. Calibrate real live VST3 inserts (`Persistent Q` + `Softube VCA`) per aux track!
-    #    Role parameters validated in Round 2 Kokoronashi listening test:
-    #      - melodic_harm (3rd/5th): clear & musical (-8.5 dB per track so 2 tracks sum to ~-6.5 dB!)
-    #      - sub_octave (-12 st): subtle warm chest cushion (-15.5 dB, 130-2600 Hz!)
-    #      - choir: lush wide support (-10.5 dB, 300-5500 Hz)
-    #      - double: tight wide support (-12.5 dB, 240-5000 Hz)
     pmap = get_plugin_map()
     lead_sm = _active_sm(lead_dry_post, sr)
     lead_rms_global = float(np.sqrt(np.mean(lead_dry_post[lead_sm].astype(np.float64) ** 2) + 1e-18))
 
     n_melodic = max(1, len(by_role.get("melodic_harm", [])))
-    melodic_per_track_db = -6.5 - 10.0 * np.log10(n_melodic)  # 1 track -> -6.5 dB, 2 tracks -> -9.5 dB each -> sum -6.5 dB!
+    n_sub = max(1, len(by_role.get("sub_octave", [])))
+    n_choir = max(1, len(by_role.get("choir", [])))
+    n_dbl = max(1, len(by_role.get("double", [])))
 
     role_specs: dict[str, dict[str, float]] = {
         "melodic_harm": {
-            "rel_db": float(melodic_per_track_db),
-            "hpf_hz": 260.0,
-            "lpf_hz": 6800.0,
-            "mid_dip_db": -0.8,
-            "room_send_db": -6.0,
-            "plate_send_db": -9.0,
+            "rel_db": float(-8.0 - 10.0 * np.log10(n_melodic)),
+            "hpf_hz": 340.0,
+            "lpf_hz": 6000.0,
+            "box_dip_db": -1.6,
+            "box_hz": 460.0,
+            "mid_dip_db": -1.2,
+            "room_send_db": -8.0,
+            "plate_send_db": -10.0,
         },
         "sub_octave": {
-            "rel_db": -15.5,
-            "hpf_hz": 130.0,
-            "lpf_hz": 2600.0,
+            "rel_db": float(-15.5 - 10.0 * np.log10(n_sub)),
+            "hpf_hz": 160.0,
+            "lpf_hz": 2200.0,
+            "box_dip_db": -2.0,
+            "box_hz": 400.0,
             "mid_dip_db": 0.0,
-            "room_send_db": -10.0,
-            "plate_send_db": -16.0,
+            "room_send_db": -12.0,
+            "plate_send_db": -17.0,
         },
         "choir": {
-            "rel_db": -10.5,
-            "hpf_hz": 300.0,
-            "lpf_hz": 5500.0,
-            "mid_dip_db": -1.2,
-            "room_send_db": -5.0,
-            "plate_send_db": -7.5,
+            "rel_db": float(-11.5 - 10.0 * np.log10(n_choir)),
+            "hpf_hz": 360.0,
+            "lpf_hz": 5200.0,
+            "box_dip_db": -1.5,
+            "box_hz": 460.0,
+            "mid_dip_db": -1.4,
+            "room_send_db": -7.0,
+            "plate_send_db": -9.0,
         },
         "double": {
-            "rel_db": -12.5,
-            "hpf_hz": 240.0,
-            "lpf_hz": 5000.0,
-            "mid_dip_db": -1.2,
-            "room_send_db": -7.5,
-            "plate_send_db": -11.0,
+            "rel_db": float(-13.0 - 10.0 * np.log10(n_dbl)),
+            "hpf_hz": 300.0,
+            "lpf_hz": 4800.0,
+            "box_dip_db": -1.6,
+            "box_hz": 440.0,
+            "mid_dip_db": -1.4,
+            "room_send_db": -9.0,
+            "plate_send_db": -12.0,
         },
     }
 
@@ -347,16 +380,16 @@ def _process_classified_aux_items(
         if int(np.count_nonzero(am)) < sr // 4:
             continue
 
-        # Active spans only (fast, bit-identical!)
         active_env = am.astype(np.float32)
         spans = v9_chain._active_padded_spans(active_env, n, sr, pad_s=1.2)
 
-        # Insert 1: Role-differentiated Persistent Q
         eq_cfg = _build_aux_eq_cfg(
             hpf_hz=sp["hpf_hz"],
             lpf_hz=sp["lpf_hz"],
+            box_dip_db=sp["box_dip_db"],
+            box_hz=sp["box_hz"],
             mid_dip_db=sp["mid_dip_db"],
-            note=f"v9.8 {rname} ({st_lbl}) EQ",
+            note=f"v9.10 {rname} ({st_lbl}) clean EQ",
         )
         plug_eq, _ = v8_chain.load_stage_plugin(pmap["persistent_q"])
         if "output_gain" in plug_eq.parameters:
@@ -366,7 +399,6 @@ def _process_classified_aux_items(
         if collector is not None:
             collector.capture_plugin(ch_name, "aux_eq", "persistent_q", plug_eq, meta={"role": rname})
 
-        # Insert 2: Smooth Softube VCA Compressor (~3.2 dB GR + unity makeup)
         plug_vca, rec_v = v8_chain.load_stage_plugin(pmap["vca_compressor"])
         y_act = y[am]
         act_mask_sub = v8_dsp.active_mask(y_act, sr)
@@ -379,7 +411,6 @@ def _process_classified_aux_items(
                 ch_name, "aux_comp", "vca_compressor", plug_vca, meta=rec_cal.get("measured")
             )
 
-        # Pan mono processed track into stereo & compute exact Studio One fader_db relative to Lead!
         y_st = apply_equal_power_pan(y, float(item["pan_lr"]))
         both = am & lead_sm
         ref_m = both if int(np.count_nonzero(both)) >= sr // 4 else am
@@ -393,8 +424,12 @@ def _process_classified_aux_items(
         fader_db = float(np.clip(20.0 * np.log10(max(target_lin, 1e-6)), -28.0, 4.0))
         post_st = (y_st.astype(np.float64) * (10.0 ** (fader_db / 20.0))).astype(np.float32)
 
-        room_send_st = (post_st.astype(np.float64) * (10.0 ** (sp["room_send_db"] / 20.0))).astype(np.float32)
-        plate_send_st = (post_st.astype(np.float64) * (10.0 ** (sp["plate_send_db"] / 20.0))).astype(np.float32)
+        room_send_st = (
+            post_st.astype(np.float64) * (10.0 ** (sp["room_send_db"] / 20.0))
+        ).astype(np.float32)
+        plate_send_st = (
+            post_st.astype(np.float64) * (10.0 ** (sp["plate_send_db"] / 20.0))
+        ).astype(np.float32)
 
         dry_sum += post_st.astype(np.float64)
         processed.append(
@@ -449,7 +484,7 @@ def generate_and_process_auto_harmonies(
     log: v8_chain.StageLog,
     collector: PresetCollector | None = None,
 ) -> tuple[list[ProcessedAuxTrack], np.ndarray, dict[str, Any]]:
-    """Synthesize chord-safe Nectar 3 Upper/Lower harmonies + clean Chorus Sub-Octave into Harmony Bus."""
+    """Synthesize chord-safe Nectar 3 Upper/Lower harmonies + clean Chorus Sub-Octave."""
     from mix_automation.creative.fx_and_harmony import (
         _render_candidate_intervals_via_nectar3,
         generate_nectar3_harmonies_and_plan,

@@ -1,12 +1,14 @@
-"""v9.2 deterministic, guardrail-bounded vocal & backing DSP (pure numpy/scipy).
+"""v9.11.0 deterministic, guardrail-bounded vocal & backing DSP (pure numpy/scipy).
 
-v9.2 upgrades (from v9.1 Eva & Fall in Love real renders):
-  - Chorus-weighted Mid-only adaptive unmasking (`verse_scale=0.45`, ceiling `0.75 dB`):
-    gives chorus subtle intelligibility relief without carving holes that pop verses out.
-  - Wider, smoother backing-driven spatial plan (more early room + doubler side width +
-    gentler ducking 3-5 dB so the vocal stays inside the track instead of sitting mono on top).
-  - Lower vocal-minus-backing landing offset (`-0.35 LU` base) so vocal dominance pulls back
-    smoothly into the mix without sacrificing intelligibility.
+v9.11.0 upgrades (tucked vocal blend + crisp syllable articulation / 粒立ち):
+  - Stronger PAZ-style backing-relative low-mid bloat clearing (`200-650 Hz` vs `1.6-5.0 kHz`
+    excess > +1.2 dB -> Q=1.25 cut up to -4.2 dB) while preserving `2-6 kHz` articulation.
+  - Intelligibility-band formant Mid pocket (`900 Hz - 4.2 kHz`, keeping backing low-mids
+    intact so vocal and backing stay glued together while syllables cut through at lower level).
+  - Deeper vocal K-LUFS offset (`-0.30 LU` ballad, `~0.0 LU` mid-pop, `+0.81 LU` dense rock)
+    paired with shorter early-room / plate pre-delays and gentler ducking for true depth.
+  - Song-coherent phrase distance rider with stronger quiet-section range (up to `-8.0 dB`
+    on quiet solo-piano sections) so intros/outros sit cleanly without dragging normal verses.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from mix_automation.v8.metrics._core import (
     p56_activity,
     stft_power,
 )
-from mix_automation.v9.config import V9Profile
+from mix_automation.v9.config import V9Profile, density_blend_factor
 
 if TYPE_CHECKING:
     from mix_automation.v8.sections import SectionMap
@@ -135,12 +137,12 @@ def _asym_smooth_1d(x: np.ndarray, dt: float, rise_ms: float, fall_ms: float) ->
 def syllable_micro_level(
     vocal_mono: np.ndarray,
     sr: int,
-    strength: float = 0.72,
-    max_cut_db: float = 5.0,
-    max_boost_db: float = 4.5,
-    window_ms: float = 55.0,
-    rise_ms: float = 22.0,
-    fall_ms: float = 65.0,
+    strength: float = 0.58,
+    max_cut_db: float = 4.5,
+    max_boost_db: float = 4.0,
+    window_ms: float = 65.0,
+    rise_ms: float = 26.0,
+    fall_ms: float = 75.0,
     section_spans: Sequence[tuple[float, float]] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Even out syllable-scale vowel dynamics BEFORE compression while protecting consonants."""
@@ -332,18 +334,7 @@ def classify_section_roles(
     tempo_bpm: float,
     work_level_db: float = -18.0,
 ) -> tuple[list[dict[str, Any]], dict[str, np.ndarray]]:
-    """Classify sections into 3 live mixing roles (`verse`, `prechorus`, `chorus`) + smooth weights.
-
-    Rules (song-agnostic):
-      - `chorus` -> `chorus` (Lead C)
-      - `quiet` -> `verse` (Lead A, retaining its `orig_type="quiet"` for subtle tuck)
-      - `verse` immediately before a `chorus` (when preceded by another vocal section or louder
-        backing energy than the verse average) -> `prechorus` (Lead B)
-      - All other vocal sections -> `verse` (Lead A)
-      - Instrumental / < 0.8 s active sections -> `None` (no active vocal role)
-    Also computes per-section pre-compressor input trim (`pre_trim_db`) so every section hits
-    its compressor chain at the exact `work_level_db` sweet spot.
-    """
+    """Classify sections into 3 live mixing roles (`verse`, `prechorus`, `chorus`) + smooth weights."""
     from mix_automation.v8.sections import RAMP_BEATS, ramped_steps
 
     x = np.asarray(lead_mono, dtype=np.float64)
@@ -359,7 +350,6 @@ def classify_section_roles(
         zeros = np.zeros(n, dtype=np.float32)
         return [], {"verse": ones, "prechorus": zeros, "chorus": zeros}
 
-    # Pre-measure backing energy and lead active level per section
     inst_dbs: list[float | None] = []
     lead_dbs: list[float | None] = []
     for s in secs:
@@ -374,12 +364,14 @@ def classify_section_roles(
         act_lv, _ = v8_dsp.p56_threshold_db(x[s0:s1].astype(np.float32), sr)
         lead_dbs.append(float(act_lv) if np.isfinite(act_lv) else None)
 
+    valid_inst = [lv for lv in inst_dbs if lv is not None]
+    inst_groove_ref = float(np.percentile(valid_inst, 75)) if valid_inst else -26.5
+
     verse_inst_vals = [
         lv for s, lv in zip(secs, inst_dbs, strict=True) if s.get("type") == "verse" and lv is not None
     ]
     verse_inst_med = float(np.median(verse_inst_vals)) if verse_inst_vals else -28.0
 
-    # Assign 3-tier role per section
     roles: list[str | None] = []
     seen_vocal_before = False
     for i, s in enumerate(secs):
@@ -393,7 +385,6 @@ def classify_section_roles(
         elif orig_t == "quiet":
             roles.append("verse")
         else:
-            # Check if the next active/non-instrumental section is a chorus
             next_is_chorus = False
             for nxt in secs[i + 1 :]:
                 if nxt.get("type") is not None and float(nxt.get("active_s") or 0.0) >= 0.8:
@@ -406,7 +397,6 @@ def classify_section_roles(
             roles.append("prechorus" if is_build else "verse")
         seen_vocal_before = True
 
-    # Build smooth crossfade envelopes covering 100% of timeline (carry nearest role into gaps)
     filled_roles: list[str] = []
     last_r = next((r for r in roles if r is not None), "verse")
     for r in roles:
@@ -421,17 +411,17 @@ def classify_section_roles(
         vals = [1.0 if fr == rname else 0.0 for fr in filled_roles]
         envs[rname] = ramped_steps(vals, bounds, n, sr, ramp_s).astype(np.float32)
 
-    # Normalize weights strictly to sum=1.0
     wsum = np.maximum(envs["verse"] + envs["prechorus"] + envs["chorus"], 1e-6)
     envs = {rname: (arr / wsum).astype(np.float32) for rname, arr in envs.items()}
 
     rows: list[dict[str, Any]] = []
     for s, role, lv_lead, lv_inst in zip(secs, roles, lead_dbs, inst_dbs, strict=True):
-        pre_trim = (
-            float(np.clip(work_level_db - lv_lead, -6.0, 6.0))
-            if (role is not None and lv_lead is not None)
-            else 0.0
-        )
+        if role is not None and lv_lead is not None:
+            backing_dip = max(0.0, inst_groove_ref - lv_inst) if lv_inst is not None else 0.0
+            sec_target = work_level_db - min(6.5, 0.50 * backing_dip)
+            pre_trim = float(np.clip(sec_target - lv_lead, -6.0, 6.0))
+        else:
+            pre_trim = 0.0
         rows.append(
             {
                 "label": str(s["label"]),
@@ -616,14 +606,16 @@ def backing_guided_eq_profile(
     voice: str = "ryo",
     sample_mask_override: np.ndarray | None = None,
     section_tag: str = "full",
+    backing_density: float | None = None,
 ) -> dict[str, Any]:
-    """Build a deterministic, body-preserving Persistent Q config (v8_correction_eq/1).
+    """Build a deterministic, backing-relative Persistent Q config (v8_correction_eq/1).
 
-    v9.5 upgrades:
-      - Measures actual vocal body (`180-700 Hz`) and edge/clarity (`3-6 kHz`) relative to the
-        `700-3000 Hz` core so thin voices and high-register choruses are NEVER hollowed out.
-      - Restores chest/core warmth (`240 Hz`) and smooth clarity (`3.8 kHz`) when deficient, while
-        keeping narrow resonance cuts (`Q >= 3.2`) surgical and strictly bounded.
+    v9.11.0 upgrades:
+      - Stronger PAZ-style low-mid bloat clearing (`excess > 1.2 dB` -> broad `Q=1.25` cut
+        of `0.85 * (excess - 0.8)` up to `-4.2 dB`) so chesty vocals lose proximity bloat and
+        blend cleanly into brighter backings without muffling consonants.
+      - Preserves `2.45 kHz` / `4.5 kHz` syllable articulation across ballads & mid-pop
+        (`dens_push_scale = 0.82..1.0`) so tucked vocals remain crisp and intelligible.
     """
     from mix_automation.v8 import correction_eq as ceq
 
@@ -666,8 +658,6 @@ def backing_guided_eq_profile(
     i24_n = i24 - float(np.mean(i24[norm_m]))
     excess_over_inst = v24_n - i24_n
 
-    # Measure true vocal body (180-700 Hz), nasal/muffle (700-1450 vs 1500-3500 Hz),
-    # forward push (1600-3400 Hz), clarity edge (3-6 kHz), and open air (8-14 kHz)
     def _band_e(spec: np.ndarray, lo: float, hi: float) -> float:
         sel = (freqs >= lo) & (freqs < hi)
         return float(np.sum(spec[sel]) + 1e-20)
@@ -681,8 +671,17 @@ def backing_guided_eq_profile(
     edge_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 3000.0, 6000.0) / ref_core))
     air_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 8000.0, 14000.0) / ref_core))
 
-    # Section energy scale for forward clarity (slightly more intimate in verse, full push in chorus)
-    sec_push_scale = 0.72 if section_tag == "verse" else (0.90 if section_tag == "prechorus" else 1.0)
+    v_lm = _band_e(v_ltas, 200.0, 650.0)
+    i_lm = _band_e(i_ltas, 200.0, 650.0)
+    v_um = _band_e(v_ltas, 1600.0, 5000.0)
+    i_um = _band_e(i_ltas, 1600.0, 5000.0)
+    lowmid_vs_um_vi_excess_db = float(10.0 * np.log10((v_lm / i_lm) / (v_um / i_um)))
+
+    t_dens = 1.0 if backing_density is None else density_blend_factor(backing_density)
+    dens_push_scale = 0.82 + 0.18 * t_dens
+    sec_push_scale = (
+        0.78 if section_tag == "verse" else (0.92 if section_tag == "prechorus" else 1.0)
+    ) * dens_push_scale
 
     bands: list[dict[str, Any]] = [
         {
@@ -692,7 +691,7 @@ def backing_guided_eq_profile(
             "frequency_hz": round(hpf_hz, 1),
             "gain_db": 0.0,
             "q": 0.7,
-            "slope_db_oct": 12.0,
+            "slope_db_oct": 18.0,
             "placement": "Stereo",
             "extra": {},
         }
@@ -750,11 +749,26 @@ def backing_guided_eq_profile(
                 chosen.append(k)
         return [(float(grid96[k]), float(prom[k])) for k in chosen]
 
-    # 1. Surgical low-mid boxy resonance control ONLY when vocal isn't already thin
-    has_box_cut = False
+    # 1a. PAZ-style backing-relative low-mid bloat clearing (broad Q=1.25 -> clean transparency!)
+    lowmid_tilt_cut_db = 0.0
+    lowmid_tilt_hz = 0.0
+    if lowmid_vs_um_vi_excess_db > 1.2 and prof.eq_lowmid_tilt_max_cut_db > 0.2:
+        lm_m24 = (grid24 >= 220.0) & (grid24 <= 560.0)
+        sub_ex = excess_over_inst[lm_m24]
+        sub_f = grid24[lm_m24]
+        k_pk = int(np.argmax(sub_ex))
+        lowmid_tilt_hz = float(np.clip(sub_f[k_pk], 240.0, 520.0))
+        raw_tilt = (lowmid_vs_um_vi_excess_db - 0.8) * 0.85
+        lowmid_tilt_cut_db = -float(np.clip(raw_tilt, 0.8, prof.eq_lowmid_tilt_max_cut_db))
+        _add_band(lowmid_tilt_hz, lowmid_tilt_cut_db, 1.25, tag="paz_lowmid_tilt_clear")
+
+    # 1b. Surgical low-mid resonance control
+    has_box_cut = 340.0 <= lowmid_tilt_hz <= 490.0
     if body_rel_db > -3.5 and prof.eq_lowmid_max_cut_db > 0.2:
         lm_peaks = _pick_peaks(260.0, 680.0, 1, 1.0 / 12.0, 1.0, 1.5)
         for hz, prom_db in lm_peaks:
+            if lowmid_tilt_hz > 0.0 and abs(np.log2(hz / lowmid_tilt_hz)) < 0.22:
+                continue
             idx24 = int(np.argmin(np.abs(grid24 - hz)))
             backing_push = max(0.0, float(excess_over_inst[idx24])) * 0.16
             raw_cut = 1.0 + 0.45 * (prom_db - 1.5) + backing_push
@@ -763,7 +777,7 @@ def backing_guided_eq_profile(
             if 340.0 <= hz <= 490.0:
                 has_box_cut = True
 
-    # 1b. Broad boxiness clarity pocket (360-460 Hz, Q=2.0 — learned from Studio One polish on dense mixes!)
+    # 1c. Broad boxiness clarity pocket (360-460 Hz)
     if not has_box_cut and body_rel_db > -2.8 and prof.eq_box_pocket_max_db > 0.1:
         box_e = _band_e(v_ltas, 355.0, 475.0)
         chest_e = _band_e(v_ltas, 185.0, 295.0)
@@ -776,18 +790,24 @@ def backing_guided_eq_profile(
                 if np.any(box_sel)
                 else 410.0
             )
-            box_cut = -float(np.clip((box_vs_ref_db - 1.2) * 0.55, 0.65, prof.eq_box_pocket_max_db))
+            box_cut = -float(
+                np.clip((box_vs_ref_db - 1.2) * 0.55, 0.65, prof.eq_box_pocket_max_db)
+            )
             _add_band(float(np.clip(box_hz, 375.0, 450.0)), box_cut, 2.0, tag="boxiness_pocket")
 
-    # 2. Automatic body/core warmth restoration when vocal (or high chorus) is lean in 180-700 Hz
+    # 2. Body warmth restore ONLY when genuinely lean AND not low-mid heavy vs backing
     body_restore_db = 0.0
-    if body_rel_db < -1.4 and prof.eq_body_restore_max_db > 0.05:
+    if (
+        body_rel_db < -2.4
+        and lowmid_vs_um_vi_excess_db < 1.2
+        and prof.eq_body_restore_max_db > 0.05
+    ):
         body_restore_db = float(
-            np.clip((-1.4 - body_rel_db) * 0.50, 0.4, prof.eq_body_restore_max_db)
+            np.clip((-2.4 - body_rel_db) * 0.55, 0.4, prof.eq_body_restore_max_db)
         )
         _add_band(245.0, body_restore_db, 0.85, tag="core_body_restore")
 
-    # 2b. Clear muffled / nasal honk buildup (700-1450 Hz) + dynamic nasal stabilizer on belting
+    # 2b. Clear muffled / nasal honk buildup (700-1450 Hz) + dynamic nasal stabilizer
     nasal_cut_db = 0.0
     if nasal_vs_fwd_db > 2.2 and prof.eq_nasal_max_cut_db > 0.05:
         nasal_sel = (freqs >= 750.0) & (freqs <= 1380.0)
@@ -830,31 +850,31 @@ def backing_guided_eq_profile(
                 tag="dynamic_nasal_stabilizer",
             )
 
-    # 3. Strict narrow ringing notch in 2-5 kHz (Q=5.0 so broad forward clarity stays intact!)
+    # 3. Strict narrow ringing notch in 2-5 kHz (Q=5.0)
     for hz, _prom_db in _pick_peaks(2000.0, 5000.0, 1, 1.0 / 16.0, 1.0, 2.0):
         _add_band(hz, -prof.eq_notch_cut_db, 5.0, tag="uppermid_narrow_ring")
 
-    # 3b. Pro-aligned forward core push (1.6-3.4 kHz -> target -4.2 dB rel core)
+    # 3b. Articulation-preserving forward core push (1.6-3.4 kHz)
     forward_push_db = 0.0
     if push_rel_db < -4.5 and prof.eq_forward_push_max_db > 0.05:
         raw_push = (-4.5 - push_rel_db) * 0.78 * sec_push_scale
         forward_push_db = float(np.clip(raw_push, 0.45, prof.eq_forward_push_max_db))
-        push_hz = 2250.0 if section_tag == "verse" else 2450.0
+        push_hz = 2300.0 if section_tag == "verse" else 2500.0
         _add_band(push_hz, forward_push_db, 0.95, tag="forward_core_push")
 
-    # 4. Automatic clean clarity / intelligibility restoration (3-6 kHz -> target -9.5 dB rel core)
+    # 4. Crisp syllable contour clarity restoration (3-6 kHz)
     clarity_restore_db = 0.0
     if edge_rel_db < -9.8 and prof.eq_clarity_restore_max_db > 0.05:
         raw_clar = (-9.8 - edge_rel_db) * 0.65 * sec_push_scale
         clarity_restore_db = float(np.clip(raw_clar, 0.45, prof.eq_clarity_restore_max_db))
-        _add_band(4500.0, clarity_restore_db, 0.95, tag="contour_clarity_restore")
+        _add_band(4400.0, clarity_restore_db, 0.95, tag="contour_clarity_restore")
 
-    # 5. Narrow HF metallic ring control (8-14 kHz, strictly surgical Q=5.0)
+    # 5. Narrow HF metallic ring control (8-14 kHz, surgical Q=5.0)
     for hz, _prom_db in _pick_peaks(8000.0, 14000.0, 1, 1.0 / 48.0, 1.0 / 3.0, 0.8):
         _add_band(hz, -prof.eq_notch_cut_db, 5.0, tag="hf_narrow_ring")
 
     # 6. Dynamic low-mid mud guard ONLY when low-mid isn't already deficient
-    if prof.eq_dyn_lowmid_range_db > 0.2 and body_rel_db >= -2.0:
+    if prof.eq_dyn_lowmid_range_db > 0.2 and body_rel_db >= -2.2:
         cand_hz = (220.0, 340.0, 500.0)
         best_dyn: tuple[float, float] | None = None
         for fc in cand_hz:
@@ -870,13 +890,13 @@ def backing_guided_eq_profile(
             _add_band(
                 dyn_hz,
                 0.0,
-                2.6,
+                2.4,
                 extra={
                     "dynamic": True,
                     "threshold": -22.0,
                     "dynamic_range": round(prof.eq_dyn_lowmid_range_db, 2),
-                    "ratio": 2.2,
-                    "attack": 12.0,
+                    "ratio": 2.3,
+                    "attack": 10.0,
                     "release": 80.0,
                 },
                 tag="dynamic_lowmid",
@@ -905,6 +925,8 @@ def backing_guided_eq_profile(
             "f0_median_hz": round(f0_hz, 1),
             "hpf_hz": round(hpf_hz, 1),
             "body_180_700_rel_db": round(body_rel_db, 2),
+            "lowmid_vs_um_vi_excess_db": round(lowmid_vs_um_vi_excess_db, 2),
+            "lowmid_tilt_cut_db": round(lowmid_tilt_cut_db, 2),
             "nasal_vs_fwd_db": round(nasal_vs_fwd_db, 2),
             "push_1k6_3k4_rel_db": round(push_rel_db, 2),
             "edge_3k_6k_rel_db": round(edge_rel_db, 2),
@@ -944,7 +966,7 @@ def apply_punch_peaking_eq(
     return signal.sosfilt(sos, np.asarray(audio, dtype=np.float64), axis=-1).astype(np.float32)
 
 
-# ---- 5. Mid-only, chorus-weighted adaptive backing unmasking
+# ---- 5. Mid-only adaptive unmasking & intelligibility-band formant pocket
 
 UNMASK_BANDS_HZ: tuple[tuple[float, float], ...] = ((350.0, 900.0), (1000.0, 4200.0))
 UNMASK_WEIGHTS: tuple[float, float] = (0.42, 1.0)
@@ -976,12 +998,7 @@ def adaptive_mid_unmask(
     chorus_env: np.ndarray | None = None,
     verse_scale: float = 0.45,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Carve a subtle vocal pocket strictly in the backing Mid channel (Side 100% untouched).
-
-    When `chorus_env` is supplied, verses scale unmasking down to `verse_scale` (default 0.45)
-    so sparse verses keep their centre intact and never push the vocal forward, while dense
-    choruses get the full subtle pocket (`max_db`).
-    """
+    """Carve a subtle vocal pocket strictly in the backing Mid channel (Side 100% untouched)."""
     inst = np.asarray(inst_stereo, dtype=np.float64)
     if inst.ndim == 1:
         inst = np.stack([inst, inst])
@@ -1021,7 +1038,6 @@ def adaptive_mid_unmask(
     p_k = np.abs(z_k) ** 2
     frame_dt = _UNMASK_HOP / float(sr)
 
-    # Per-frame section scaling (1.0 on chorus, verse_scale on non-chorus)
     if chorus_env is not None:
         c = np.asarray(chorus_env, dtype=np.float64)
         c = c[:n] if len(c) >= n else np.pad(c, (0, n - len(c)))
@@ -1065,7 +1081,83 @@ def adaptive_mid_unmask(
     return out.astype(np.float32), stats
 
 
-# ---- 6. Backing-driven spatial plan (wider wet glue, gentler ducking)
+def formant_mid_intelligibility_pocket(
+    inst_stereo: np.ndarray,
+    vocal_mono: np.ndarray,
+    sr: int,
+    *,
+    max_db: float = 1.85,
+    lo_hz: float = 900.0,
+    hi_hz: float = 4400.0,
+    chorus_env: np.ndarray | None = None,
+    verse_scale: float = 0.45,
+) -> np.ndarray:
+    """Fine STFT formant-tracking Mid pocket strictly in the intelligibility band (900-4400 Hz).
+
+    Leaves backing low-mids (`< 900 Hz`) and Side (`100%`) untouched so the backing stays solid
+    and glued around the vocal while tucked syllable transients remain razor-clear.
+    """
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    if inst.ndim == 1:
+        inst = np.stack([inst, inst])
+    n = inst.shape[1]
+    cap_db = float(np.clip(max_db, 0.0, 2.5))
+    if cap_db <= 0.02 or n < _UNMASK_NFFT:
+        return inst.astype(np.float32)
+
+    key = np.zeros(n, dtype=np.float64)
+    v = np.asarray(vocal_mono, dtype=np.float64)[:n]
+    key[: len(v)] = v
+
+    mid = 0.5 * (inst[0] + inst[1])
+    side = 0.5 * (inst[0] - inst[1])
+
+    win = np.sqrt(signal.get_window("hann", _UNMASK_NFFT, fftbins=True))
+    kw = {
+        "fs": sr,
+        "window": win,
+        "nperseg": _UNMASK_NFFT,
+        "noverlap": _UNMASK_NFFT - _UNMASK_HOP,
+        "boundary": "zeros",
+        "padded": True,
+    }
+    freqs, times, z_m = signal.stft(mid, **kw)
+    _, _, z_k = signal.stft(key, **kw)
+    p_m = np.abs(z_m) ** 2
+    p_k = np.abs(z_k) ** 2
+
+    p_k_sm = ndimage.uniform_filter1d(p_k, size=3, axis=0, mode="nearest")
+    p_m_sm = ndimage.uniform_filter1d(p_m, size=3, axis=0, mode="nearest")
+
+    lf = np.log2(np.maximum(freqs, 1.0))
+    up = 0.5 - 0.5 * np.cos(np.pi * np.clip((lf - (np.log2(lo_hz) - 0.30)) / 0.30, 0.0, 1.0))
+    dn = 0.5 + 0.5 * np.cos(np.pi * np.clip((lf - np.log2(hi_hz)) / 0.30, 0.0, 1.0))
+    band_w = up * dn
+
+    if chorus_env is not None:
+        c = np.asarray(chorus_env, dtype=np.float64)
+        c = c[:n] if len(c) >= n else np.pad(c, (0, n - len(c)))
+        c_idx = np.clip(np.round(times * sr).astype(int), 0, n - 1)
+        sec_mult = verse_scale + (1.0 - verse_scale) * np.clip(c[c_idx], 0.0, 1.0)
+    else:
+        sec_mult = np.ones(len(times), dtype=np.float64)
+
+    key_tot_db = 10.0 * np.log10(np.sum(p_k, axis=0) + EPS)
+    key_on = key_tot_db > (float(np.max(key_tot_db)) - 42.0)
+
+    ratio_db = 10.0 * np.log10((p_k_sm + EPS) / (p_m_sm + EPS))
+    t = np.clip((ratio_db - (-12.0)) / 14.0, 0.0, 1.0)
+    raw_gr = np.where(key_on[None, :], t * band_w[:, None] * cap_db * sec_mult[None, :], 0.0)
+    gr_sm = np.minimum(ndimage.uniform_filter1d(raw_gr, size=5, axis=1, mode="nearest"), cap_db)
+
+    g = 10.0 ** (-gr_sm / 20.0)
+    ikw = {k: val for k, val in kw.items() if k not in ("boundary", "padded")}
+    _, mid_out = signal.istft(z_m * g, **ikw, boundary=True)
+    mid_out = mid_out[:n]
+    return np.stack([mid_out + side, mid_out - side]).astype(np.float32)
+
+
+# ---- 6. Backing-driven spatial plan (shorter pre-delay + deeper blend)
 
 
 @dataclass(frozen=True)
@@ -1145,30 +1237,32 @@ def analyze_backing_space(
     else:
         archetype = "dry_tight"
 
-    # Tempo-locked warm center-intact depth space + density-adaptive ballad-to-rock distance!
     spb = 60.0 / max(tempo_eff, 50.0)
     wet_trim = float(prof.space_wet_trim_db)
     doubler_send = min(_lerp(-18.5, -16.5, density) + wet_trim, prof.doubler_max_send_db - 1.5)
     doubler_extra = float(
-        np.clip(_lerp(1.2, 2.0, density), 0.0, prof.doubler_max_send_db - doubler_send)
+        np.clip(_lerp(1.0, 1.8, density), 0.0, prof.doubler_max_send_db - doubler_send)
     )
-    room_send = _lerp(-14.2, -15.2, density) + wet_trim
-    room_decay = _lerp(0.55, 0.36, density)
-    plate_send = _lerp(-15.0, -16.8, density) + wet_trim
+    # Richer early-reflection room + shorter pre-delay pulls the vocal a natural step into the mix
+    room_send = _lerp(-12.6, -13.4, density) + wet_trim
+    room_decay = _lerp(0.55, 0.40, density)
+    plate_send = _lerp(-13.8, -15.0, density) + wet_trim
     plate_decay = (
-        float(np.clip(2.1 * spb, 1.25, 1.70))
+        float(np.clip(2.0 * spb, 1.20, 1.65))
         if archetype == "lush_ballad"
-        else float(np.clip(2.0 * spb, 0.78, 1.50))
+        else float(np.clip(2.0 * spb, 0.78, 1.45))
     )
-    plate_predelay = _lerp(28.0, 36.0, density)
-    delay_send = _lerp(-19.2, -20.5, density) + wet_trim
+    plate_predelay = _lerp(20.0, 28.0, density)
     delay_type = 1 if density < 0.55 else 0
+    delay_send = (
+        _lerp(-21.2, -20.5, density) if delay_type == 1 else _lerp(-19.5, -20.2, density)
+    ) + wet_trim
     fx_duck = _lerp(prof.fx_duck_min_db, prof.fx_duck_max_db, density)
 
-    # Sparse ballads (~0.25 density) sit gently at +0.35..+0.55 LU; dense rock (~0.76) at +1.42 LU!
-    t_dist = float(np.clip((density - 0.25) / 0.55, 0.0, 1.0))
+    # Deeper placement: ballad ~ -0.30 LU, mid-pop ~ +0.03 LU, dense rock (Eva) ~ +0.81 LU
+    t_dist = float(np.clip((density - 0.28) / 0.50, 0.0, 1.0))
     voc_offset = float(
-        np.clip(prof.vocal_target_offset_lu + _lerp(-1.10, +0.05, t_dist), -1.8, 2.8)
+        np.clip(prof.vocal_target_offset_lu + _lerp(-1.25, +0.0, t_dist), -1.8, 2.8)
     )
 
     return SpacePlan(
@@ -1296,7 +1390,7 @@ def normalize_lufs_for_listening(
     return y.astype(np.float32)
 
 
-# ---- 8. Phrase / word-level backing-coupled distance rider (1:1 live Studio One .envelopex)
+# ---- 8. Song-coherent phrase / word-level distance rider (1:1 live Studio One .envelopex)
 
 
 def compute_phrase_distance_automation(
@@ -1306,29 +1400,16 @@ def compute_phrase_distance_automation(
     role_faders_db: dict[str, float],
     sr: int,
     *,
-    strength: float = 0.65,
+    strength: float = 0.74,
     max_boost_db: float = 3.0,
-    max_cut_db: float = 2.5,
+    max_cut_db: float = 8.0,
     window_ms: float = 320.0,
     hop_ms: float = 20.0,
     rise_ms: float = 110.0,
     fall_ms: float = 180.0,
     tol_db: float = 0.14,
 ) -> tuple[np.ndarray, dict[str, list[tuple[float, float]]], dict[str, Any]]:
-    """Stabilize phrase/word-scale vocal distance against backing & spectral/nasal dips.
-
-    Measures BOTH K-weighted loudness (`0.55`) and competing forward-clarity band `1.2-4.5 kHz`
-    (`0.45`) on a 320 ms rolling window so momentary dips during belting/nasal shifts or backing
-    surges are smoothly lifted without pumping consonants or noise floors.
-
-    Returns:
-      - `ridden_mono`: lead audio multiplied by the EXACT piecewise-linear breakpoints
-        that Studio One plays back from `.envelopex` (1:1 parity!).
-      - `role_breakpoints_s_db`: `{role_name: [(time_s, total_fader_db), ...]}` ready for
-        `s1_automation.encode_envelopex` (carrying `role_fader_db + delta_db` inside each
-        role's active spans, anchored cleanly to `role_fader_db` outside).
-      - `stats`: quantitative before/after P10/IQR stability diagnostics.
-    """
+    """Stabilize phrase/word-scale vocal distance against backing & quiet-section swings."""
     from mix_automation.v9 import s1_automation as sa
 
     x = np.asarray(lead_mono, dtype=np.float64)
@@ -1348,7 +1429,6 @@ def compute_phrase_distance_automation(
     dt = hop / float(sr)
     pad_len = n_frames * hop - n
 
-    # Consonant protection + vowel/active mask at exact hop
     vowel_mask, cons_mask, _ = compute_vowel_consonant_masks_safe(
         x.astype(np.float32), sr=sr, hop_samples=hop
     )
@@ -1356,7 +1436,6 @@ def compute_phrase_distance_automation(
         vowel_mask = np.resize(vowel_mask, n_frames)
         cons_mask = np.resize(cons_mask, n_frames)
 
-    # K-weighted loudness + 1.2-4.5 kHz forward clarity competing band
     kv = v8_dsp.k_weight(np.stack([x, x]), sr)[0]
     ki_st = v8_dsp.k_weight(inst, sr)
     ki_e_samp = 0.5 * (ki_st[0] ** 2 + ki_st[1] ** 2)
@@ -1384,8 +1463,8 @@ def compute_phrase_distance_automation(
         return x.astype(np.float32), empty_pts, {"enabled": False, "reason": "too_few_active_frames"}
 
     frame_t = (np.arange(n_frames) + 0.5) * dt
-    # Assign each frame to its role name
     frame_role: list[str | None] = [None] * n_frames
+    frame_orig: list[str | None] = [None] * n_frames
     role_spans: dict[str, list[tuple[float, float]]] = {}
     for row in role_rows:
         rn = row.get("mix_role")
@@ -1393,27 +1472,51 @@ def compute_phrase_distance_automation(
             continue
         t0, t1 = float(row["t0"]), float(row["t1"])
         role_spans.setdefault(rn, []).append((t0, t1))
+        orig_t = str(row.get("orig_type") or rn)
         m_span = (frame_t >= t0) & (frame_t < t1)
         for idx in np.flatnonzero(m_span):
             frame_role[int(idx)] = rn
+            frame_orig[int(idx)] = orig_t
 
     global_ref = float(np.median(eff_vi[active]))
-    ref_curve = np.full(n_frames, global_ref, dtype=np.float64)
-    role_refs: dict[str, float] = {}
-    for rn in role_faders_db:
-        m_r = active & np.array([fr == rn for fr in frame_role], dtype=bool)
-        if int(np.count_nonzero(m_r)) >= 8:
-            r_med = float(np.median(eff_vi[m_r]))
-            role_refs[rn] = round(r_med, 2)
-            for idx in np.flatnonzero(np.array([fr == rn for fr in frame_role], dtype=bool)):
-                ref_curve[int(idx)] = r_med
+    anchor_mask = active & np.array(
+        [fr in ("chorus", "prechorus") for fr in frame_role], dtype=bool
+    )
+    present_roles = {fr for fr in frame_role if fr is not None}
+    if len(present_roles) >= 2 and int(np.count_nonzero(anchor_mask)) >= 10:
+        song_base = float(np.median(eff_vi[anchor_mask]))
+        ref_curve = np.full(n_frames, song_base, dtype=np.float64)
+        for idx in range(n_frames):
+            rn = frame_role[idx]
+            ot = frame_orig[idx]
+            if ot == "quiet":
+                ref_curve[idx] = song_base - 0.4
+            elif rn == "verse":
+                ref_curve[idx] = song_base - 0.25
+            elif rn == "prechorus":
+                ref_curve[idx] = song_base
+            elif rn == "chorus":
+                ref_curve[idx] = song_base + 0.35
+        ref_curve = ndimage.uniform_filter1d(
+            ref_curve, size=max(3, round(0.4 / dt)), mode="nearest"
+        )
+        role_refs = {
+            "song_base": round(song_base, 2),
+            "verse": round(song_base - 0.25, 2),
+            "prechorus": round(song_base, 2),
+            "chorus": round(song_base + 0.35, 2),
+        }
+    else:
+        ref_curve = np.full(n_frames, global_ref, dtype=np.float64)
+        role_refs = {r: round(global_ref, 2) for r in role_faders_db}
 
-    # Raw phrase distance correction strictly on active voiced frames
+    # Apply slightly firmer follow (up to 0.85) strictly on quiet-section overshoot
+    is_quiet_fr = np.array([ot == "quiet" for ot in frame_orig], dtype=bool)
+    eff_strength = np.where(is_quiet_fr & (eff_vi > ref_curve + 1.5), min(0.86, strength + 0.12), strength)
     raw_corr = np.zeros(n_frames, dtype=np.float64)
-    corr_val = np.clip(strength * (ref_curve - eff_vi), -max_cut_db, max_boost_db)
+    corr_val = np.clip(eff_strength * (ref_curve - eff_vi), -max_cut_db, max_boost_db)
     raw_corr[active] = corr_val[active]
 
-    # Bridge short <=140ms pauses between sung words so phrases glide smoothly
     bridge = max(1, round(0.14 / dt))
     near_sung = ndimage.binary_closing(active, structure=np.ones(bridge, dtype=bool))
     gap = near_sung & (~active) & (~cons_mask)
@@ -1422,17 +1525,14 @@ def compute_phrase_distance_automation(
         g_idx = np.flatnonzero(gap)
         raw_corr[g_idx] = np.interp(g_idx, a_idx, raw_corr[a_idx])
 
-    # Never lift consonants or silence/breaths
     raw_corr[cons_mask] = np.minimum(raw_corr[cons_mask], 0.4)
     raw_corr[~(active | gap | cons_mask)] = 0.0
 
-    # Smooth human-fader trajectory (causal asym + gentle zero-phase polish)
     sm = _asym_smooth_1d(raw_corr, dt=dt, rise_ms=rise_ms, fall_ms=fall_ms)
     sm = ndimage.uniform_filter1d(sm, size=max(3, round(0.16 / dt)), mode="nearest")
     sm[cons_mask] = np.minimum(sm[cons_mask], 0.5)
     sm = np.clip(sm, -max_cut_db, max_boost_db)
 
-    # Simplify into editable Studio One breakpoints per role AND evaluate exact 1:1 curve!
     dur_s = n / float(sr)
     sample_t = np.arange(n, dtype=np.float64) / float(sr)
     applied_delta_db = np.zeros(n, dtype=np.float64)
@@ -1444,18 +1544,15 @@ def compute_phrase_distance_automation(
         if not spans:
             role_breakpoints[rn] = [(0.0, round(float(base_fdr), 3))]
             continue
-        # Build masked curve: active delta inside this role's spans, 0.0 outside
         in_role = np.zeros(n_frames, dtype=bool)
         for t0, t1 in spans:
             in_role |= (frame_t >= t0) & (frame_t < t1)
         delta_role = np.where(in_role, sm, 0.0)
-        # Ensure clean boundary anchors at t=0 and t=dur_s
         t_aug = np.concatenate(([0.0], frame_t, [dur_s]))
         d_aug = np.concatenate(([0.0], delta_role, [0.0]))
         pts_delta = sa.simplify_automation_points(
             t_aug, d_aug, tol_db=tol_db, min_dt_s=0.10, max_points=650
         )
-        # Total Studio One fader lane = base_fader_db + delta_db (clamped to Studio One [-24, +9.5] dB)
         pts_total = [
             (t_p, round(float(np.clip(float(base_fdr) + d_p, -24.0, 9.5)), 3))
             for t_p, d_p in pts_delta
@@ -1463,7 +1560,6 @@ def compute_phrase_distance_automation(
         role_breakpoints[rn] = pts_total
         total_pts += len(pts_total)
 
-        # Evaluate the EXACT piecewise-linear delta inside this role's sample spans
         eval_d = sa.eval_piecewise_linear_db(sample_t, pts_delta, default_db=0.0)
         for t0, t1 in spans:
             s0 = max(0, round(t0 * sr))
@@ -1472,7 +1568,6 @@ def compute_phrase_distance_automation(
 
     out = (x * (10.0 ** (applied_delta_db / 20.0))).astype(np.float32)
 
-    # Diagnostics: before vs after effective VI spread over active vocal frames
     d_fr = np.interp(frame_t, sample_t[:: max(1, hop // 4)], applied_delta_db[:: max(1, hop // 4)])
     eff_after = eff_vi + d_fr
     before_iqr = float(np.percentile(eff_vi[active], 90) - np.percentile(eff_vi[active], 10))
