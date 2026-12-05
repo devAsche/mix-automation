@@ -1955,6 +1955,7 @@ def v9_build_sends(
     collector: PresetCollector | None = None,
     role_envs: dict[str, np.ndarray] | None = None,
     inst_stereo: np.ndarray | None = None,
+    extra_doubler_in: np.ndarray | None = None,
     extra_room_in: np.ndarray | None = None,
     extra_plate_in: np.ndarray | None = None,
     space_auto_out: dict[str, list[list[float]]] | None = None,
@@ -2041,6 +2042,13 @@ def v9_build_sends(
         wet = v8_dsp.doubler_post(wet_raw, sr, center_db=-18.0, lpf_hz=5200.0)
         wet = v8_dsp.butter_filter(wet, sr, "highpass", 260.0).astype(np.float32)
         wet, fx_fdr, landed_db = _calibrate_wet_return_fader_db(wet, lead_dry, cal_mask, doubler_target_c)
+        if extra_doubler_in is not None and float(np.max(np.abs(extra_doubler_in))) > 1e-6:
+            aux_d_raw = v8_chain.run_plugin(plug, extra_doubler_in[:, :n].astype(np.float32), sr)[:, :n]
+            aux_d = v8_dsp.doubler_post(aux_d_raw, sr, center_db=-18.0, lpf_hz=5200.0)
+            aux_d = v8_dsp.butter_filter(aux_d, sr, "highpass", 260.0).astype(np.float32)
+            wet = (
+                wet.astype(np.float64) + aux_d.astype(np.float64) * (10.0 ** (fx_fdr / 20.0))
+            ).astype(np.float32)
         sends["doubler"] = (wet * g_bk_room[None, :]).astype(np.float32)
         rec["post"] = {
             "center_db": -18.0,

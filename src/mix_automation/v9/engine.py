@@ -564,6 +564,18 @@ def run_v9_automix_for_song(
                         collector=collector,
                     )
                 )
+            extra_doubler_in = (
+                sum(
+                    (
+                        t.doubler_send_stereo.astype(np.float64)
+                        for t in aux_tracks
+                        if t.doubler_send_stereo is not None
+                    ),
+                    np.zeros((2, n), dtype=np.float64),
+                ).astype(np.float32)
+                if aux_tracks
+                else None
+            )
             extra_room_in = (
                 sum(
                     (t.room_send_stereo.astype(np.float64) for t in aux_tracks),
@@ -595,6 +607,7 @@ def run_v9_automix_for_song(
                     collector=collector,
                     role_envs=sec_bundle.get("role_envs"),
                     inst_stereo=inst_work,
+                    extra_doubler_in=extra_doubler_in,
                     extra_room_in=extra_room_in,
                     extra_plate_in=extra_plate_in,
                     space_auto_out=space_auto_deltas,
@@ -784,6 +797,7 @@ def run_v9_automix_for_song(
                         "fader_db": at.fader_db,
                         "room_send_db": at.room_send_db,
                         "plate_send_db": at.plate_send_db,
+                        "doubler_send_db": at.doubler_send_db,
                         "pre_wav": str(aux_wav),
                     }
                 )

@@ -62,6 +62,8 @@ class ProcessedAuxTrack:
     post_chain_stereo: np.ndarray  # 2D stereo placed in Vocal Bus (pre-balance gain)
     room_send_stereo: np.ndarray   # 2D stereo contribution to FX Room
     plate_send_stereo: np.ndarray  # 2D stereo contribution to FX Plate
+    doubler_send_db: float | None = None
+    doubler_send_stereo: np.ndarray | None = None
 
 
 def _short_stem_tag(path: Path) -> str:
@@ -72,23 +74,28 @@ def _short_stem_tag(path: Path) -> str:
 
 
 def _assign_non_center_pans(count: int, max_width: float, min_offset: float = 0.34) -> list[float]:
-    """Spread `count` harmony/double/choir tracks across L/R while keeping Center clear."""
+    """Spread `count` tracks symmetrically L/R (exact zero L/R pan bias).
+
+    Paired tracks mirror across [-max_width, -min_offset] and [+min_offset, +max_width].
+    Any single or unpaired odd track sits at `0.0` (centered) and receives symmetric stereo
+    widening via `FX Doubler` so a solo choir/harmony NEVER collapses to Left-only!
+    """
     if count <= 0:
         return []
     if count == 1:
-        return [-round(min(max_width, 0.48), 3)]
+        return [0.0]
     w = max(float(max_width), min_offset + 0.05)
-    n_left = (count + 1) // 2
-    n_right = count - n_left
-    left = np.linspace(-w, -min_offset, n_left).tolist() if n_left > 1 else [-w]
-    right = np.linspace(min_offset, w, n_right).tolist() if n_right > 1 else [w]
-    # Interleave L/R symmetrically so pairs balance cleanly
+    n_pairs = count // 2
+    if n_pairs == 1:
+        mags = [w]
+    else:
+        mags = np.linspace(w, min_offset, n_pairs).tolist()
     out: list[float] = []
-    for i in range(max(len(left), len(right))):
-        if i < len(left):
-            out.append(round(float(left[i]), 3))
-        if i < len(right):
-            out.append(round(float(right[len(right) - 1 - i]), 3))
+    for mag in mags:
+        out.append(-round(float(mag), 3))
+        out.append(+round(float(mag), 3))
+    if count % 2 == 1:
+        out.append(0.0)
     return out
 
 
@@ -431,6 +438,15 @@ def _process_classified_aux_items(
             post_st.astype(np.float64) * (10.0 ** (sp["plate_send_db"] / 20.0))
         ).astype(np.float32)
 
+        # Any centered non-sub-octave track (e.g. single Choir stem) gets symmetric wide FX Doubler
+        doubler_send_db: float | None = None
+        doubler_send_st: np.ndarray | None = None
+        if rname != "sub_octave" and abs(float(item["pan_lr"])) < 0.05:
+            doubler_send_db = -3.0 if rname == "choir" else -4.5
+            doubler_send_st = (
+                post_st.astype(np.float64) * (10.0 ** (doubler_send_db / 20.0))
+            ).astype(np.float32)
+
         dry_sum += post_st.astype(np.float64)
         processed.append(
             ProcessedAuxTrack(
@@ -446,6 +462,8 @@ def _process_classified_aux_items(
                 post_chain_stereo=post_st,
                 room_send_stereo=room_send_st,
                 plate_send_stereo=plate_send_st,
+                doubler_send_db=doubler_send_db,
+                doubler_send_stereo=doubler_send_st,
             )
         )
 
@@ -464,6 +482,7 @@ def _process_classified_aux_items(
                 "fader_db": t.fader_db,
                 "room_send_db": t.room_send_db,
                 "plate_send_db": t.plate_send_db,
+                "doubler_send_db": t.doubler_send_db,
             }
             for t in processed
         ],

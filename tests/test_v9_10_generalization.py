@@ -100,4 +100,9 @@ def test_v9_10_harmony_pans_never_hit_dead_center():
     for count in (1, 2, 3, 4, 5, 6, 7):
         pans = _assign_non_center_pans(count, max_width=0.70, min_offset=0.36)
         assert len(pans) == count
-        assert all(abs(p) >= 0.35 for p in pans), f"center collision for count={count}: {pans}"
+        # Strict L/R balance: sum of pans is always 0.0 (never lopsided Left-only choir!)
+        assert abs(sum(pans)) < 1e-6, f"asymmetric pans for count={count}: {pans}"
+        if count == 1:
+            assert pans == [0.0]
+        elif count % 2 == 0:
+            assert all(abs(p) >= 0.35 for p in pans)
