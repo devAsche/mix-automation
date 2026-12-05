@@ -1,4 +1,4 @@
-"""v9.11.0 engine entry point: tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
+"""v9.12.1 engine entry point: reversible perceptual closed-loop + tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
 
 from __future__ import annotations
 
@@ -190,7 +190,11 @@ def _render_stage_mix(
         vb0 = vb0 + harmony_dry_stereo[:, :n].astype(np.float64)
 
     stage2_lock_info: dict[str, Any] = {"enabled": False}
-    if flags.enable_space and profile.post_assembly_lock_max_db > 0.05:
+    if (
+        flags.enable_space
+        and profile.post_assembly_lock_max_db > 0.05
+        and float(profile.perceptual_closed_loop) < 0.5
+    ):
         vb0_locked, lk = post_assembly_distance_lock(
             vb0.astype(np.float32),
             inst_used,
@@ -425,22 +429,85 @@ def run_v9_automix_for_song(
                 individual_main_stems=ind_mains if len(ind_mains) >= 2 else None,
                 individual_pre_audios=ind_pre_audios,
                 backing_density=space_plan.density_01,
+                skip_phrase_rider=(float(profile.perceptual_closed_loop) >= 0.5),
             )
 
-            if not ceq.is_flat(polish_cfg):
-                lead_base = v8_chain.correction_eq(lead_base, SR, polish_cfg, log)
-            for rname in sec_bundle["active_roles"]:
-                _capture_user_polish_eq(
-                    collector, polish_cfg, channel=v9_chain.ROLE_CHANNEL_NAMES[rname]
-                )
-
             from mix_automation.v9 import harmony as v9_harmony
+            from mix_automation.v9 import perceptual_controller as v9_pc
+            from mix_automation.v9 import perceptual_metrics as v9_pm
             from mix_automation.v9.slice_lab import add_shared_backing_room_glue
 
+            use_cl = float(profile.perceptual_closed_loop) >= 0.5
+            lead_base_openloop = lead_base.copy()
+            cl_report: dict[str, Any] = {"enabled": use_cl}
+
+            # Phase-2A: Calm Two-Tier Distance Controller (replaces 3-stage pumping stack!)
+            if use_cl:
+                lead_dry_cur = sec_bundle.get("lead_dry_only", lead_base)
+                lead_dry_stab, stab_pts, stab_info = v9_pc.calm_two_tier_distance_control(
+                    lead_dry_cur,
+                    inst_work,
+                    sec_rows,
+                    sec_bundle.get("role_faders_db", {}),
+                    SR,
+                    tempo_bpm=tempo_bpm,
+                )
+                cl_report["distance_stabilizer"] = stab_info
+                log.add({"stage": "v9_12_closed_loop_distance", "plugin": None, **stab_info})
+                if stab_info.get("enabled"):
+                    # Apply exact same calm curve to lead_base (dry + parallel comp) without ratio glitches
+                    par_wet_cur = sec_bundle.get("par_comp_wet")
+                    if par_wet_cur is not None:
+                        ratio_env = np.where(
+                            np.abs(lead_dry_cur) > 1e-5,
+                            lead_dry_stab.astype(np.float64) / np.where(
+                                np.abs(lead_dry_cur) > 1e-5, lead_dry_cur.astype(np.float64), 1.0
+                            ),
+                            1.0,
+                        )
+                        ratio_env = np.clip(ratio_env, 0.25, 2.0)
+                        lead_base = (
+                            lead_dry_stab.astype(np.float64)
+                            + par_wet_cur.astype(np.float64) * ratio_env
+                        ).astype(np.float32)
+                    else:
+                        lead_base = lead_dry_stab
+                    sec_bundle["lead_dry_only"] = lead_dry_stab
+                    sec_bundle["role_automation_s_db"] = stab_pts
+                    sec_bundle["phrase_rider"] = stab_info
+
+            # Phase-2B: Closed-loop post-chain Tonal & Glimpse Polish EQ (live Persistent Q!)
+            effective_polish_cfg = polish_cfg
+            if use_cl and ceq.is_flat(polish_cfg):
+                _, cl_eq_cfg, eq_cl_info = v9_pc.solve_closed_loop_tonal_glimpse_eq(
+                    lead_base,
+                    inst_work,
+                    SR,
+                    backing_density=space_plan.density_01,
+                    voice=voice,
+                )
+                cl_report["tonal_glimpse_eq"] = eq_cl_info
+                log.add({"stage": "v9_12_closed_loop_eq", "plugin": None, **eq_cl_info})
+                if not ceq.is_flat(cl_eq_cfg):
+                    effective_polish_cfg = cl_eq_cfg
+                    ceq.save(cl_eq_cfg, out_dir / "v9_closed_loop_polish_eq.json", overwrite=True)
+
+            if not ceq.is_flat(effective_polish_cfg):
+                lead_base = v8_chain.correction_eq(lead_base, SR, effective_polish_cfg, log)
+                if "lead_dry_only" in sec_bundle:
+                    sec_bundle["lead_dry_only"] = v8_chain.correction_eq(
+                        sec_bundle["lead_dry_only"], SR, effective_polish_cfg, v8_chain.StageLog()
+                    )
+            for rname in sec_bundle["active_roles"]:
+                _capture_user_polish_eq(
+                    collector, effective_polish_cfg, channel=v9_chain.ROLE_CHANNEL_NAMES[rname]
+                )
+
+            # Phase-2C: Instantaneous fine-bin harmonic collision Mid unmasking (sidechain soothe2 eq)
             pocket_max_db = min(2.2, float(profile.inst_unmask_max_db))
-            inst_pocket = v9_dsp.formant_mid_intelligibility_pocket(
+            inst_pocket_open = v9_dsp.formant_mid_intelligibility_pocket(
                 inst_work,
-                lead_base,
+                lead_base_openloop,
                 SR,
                 max_db=pocket_max_db,
                 lo_hz=900.0,
@@ -448,18 +515,31 @@ def run_v9_automix_for_song(
                 chorus_env=smap.chorus_env,
                 verse_scale=profile.inst_unmask_verse_scale,
             )
-            inst_unmasked = add_shared_backing_room_glue(inst_pocket, SR, level_db=-24.0)
-            unmask_stats = {
-                "mode": "formant_mid_intelligibility_pocket (900-4400 Hz) + shared_room",
-                "max_db": round(pocket_max_db, 2),
-                "verse_scale": round(float(profile.inst_unmask_verse_scale), 2),
-                "shared_room_level_db": -24.0,
-            }
+            if use_cl:
+                inst_pocket, coll_stats = v9_pc.harmonic_collision_mid_unmask(
+                    inst_work,
+                    lead_base,
+                    SR,
+                    max_db=pocket_max_db,
+                    chorus_env=smap.chorus_env,
+                    verse_scale=profile.inst_unmask_verse_scale,
+                )
+                cl_report["harmonic_collision_unmask"] = coll_stats
+                inst_unmasked = add_shared_backing_room_glue(inst_pocket, SR, level_db=-24.0)
+                unmask_stats = {**coll_stats, "shared_room_level_db": -24.0}
+            else:
+                inst_unmasked = add_shared_backing_room_glue(inst_pocket_open, SR, level_db=-24.0)
+                unmask_stats = {
+                    "mode": "formant_mid_intelligibility_pocket (900-4400 Hz) + shared_room",
+                    "max_db": round(pocket_max_db, 2),
+                    "verse_scale": round(float(profile.inst_unmask_verse_scale), 2),
+                    "shared_room_level_db": -24.0,
+                }
             log.add(
                 {
                     "stage": "inst_adaptive_mid_unmask",
                     "plugin": None,
-                    "dsp": "v9.dsp.formant_mid_intelligibility_pocket + add_shared_backing_room_glue",
+                    "dsp": unmask_stats.get("mode", "v9.mid_unmask"),
                     **unmask_stats,
                 }
             )
@@ -523,6 +603,34 @@ def run_v9_automix_for_song(
                 else {}
             )
 
+            sends_base_openloop = dict(sends_base)
+            if use_cl and sends_base:
+                sends_base, drr_info = v9_pc.calibrate_spatial_drr_iacc(
+                    lead_for_sends,
+                    sends_base,
+                    inst_work,
+                    SR,
+                    backing_density=space_plan.density_01,
+                    harmony_stereo=harmony_dry_sum if aux_tracks else None,
+                )
+                cl_report["spatial_drr_iacc"] = drr_info
+                log.add({"stage": "v9_12_closed_loop_space", "plugin": None, **drr_info})
+                # Propagate exact dB trims to Studio One live FX return faders for 1:1 parity!
+                ch_by_send = {
+                    "doubler": v9_chain.CH_FX_DOUBLER,
+                    "room": v9_chain.CH_FX_ROOM,
+                    "plate": v9_chain.CH_FX_PLATE,
+                    "delay": v9_chain.CH_FX_DELAY,
+                }
+                for sk, delta_db in (drr_info.get("per_send_trim_db") or {}).items():
+                    fx_ch = ch_by_send.get(sk)
+                    if fx_ch and abs(float(delta_db)) > 0.02:
+                        for ins in collector.inserts:
+                            if ins.channel == fx_ch and "fx_fader_db" in ins.meta:
+                                ins.meta["fx_fader_db"] = round(
+                                    float(ins.meta["fx_fader_db"]) + float(delta_db), 2
+                                )
+
             master, lead_placed, inst_used, sends_placed, mix_stats, bal_stats = _render_stage_mix(
                 lead_base,
                 mask,
@@ -548,6 +656,29 @@ def run_v9_automix_for_song(
                     if mix_stats.get("glue_enabled") and rack.master_glue == "vca_compressor"
                     else None
                 )
+                if use_cl:
+                    inst_open_full = add_shared_backing_room_glue(inst_pocket_open, SR, level_db=-24.0)
+                    ab_log_ol = v8_chain.StageLog()
+                    m_ol, *_ = _render_stage_mix(
+                        lead_base_openloop,
+                        mask,
+                        inst_work,
+                        inst_open_full,
+                        sends_base_openloop,
+                        SR,
+                        space_plan,
+                        profile,
+                        V9Stage.STAGE3_FULL,
+                        ab_log_ol,
+                        rack=rack,
+                        collector=None,
+                        harmony_dry_stereo=harmony_dry_sum if aux_tracks else None,
+                        fixed_glue_compression_db=glue_thr,
+                    )
+                    norm_ol = v9_dsp.normalize_lufs_for_listening(m_ol, SR, target_lufs=-14.0)
+                    p_ol = ab_dir / f"{slug}_v9_11_openloop_-14LUFS.wav"
+                    _write(p_ol, norm_ol, SR, "PCM_24")
+                    ablation_files["v9_11_openloop"] = str(p_ol)
                 variants: tuple[tuple[str, V9Stage, float], ...] = (
                     ("dry_stage0", V9Stage.STAGE0_CLEAN, 0.0),
                     ("blend_base", V9Stage.STAGE3_FULL, 0.0),
@@ -706,6 +837,17 @@ def run_v9_automix_for_song(
             )
 
         metrics = v8_dsp.mix_metrics(vb_final, inst_used, master, SR)
+        perceptual_audit = v9_pm.evaluate_mix_perceptual_suite(
+            lead_placed,
+            inst_used,
+            SR,
+            wet_stems=sends_placed,
+            harmony_stereo=(
+                (harmony_dry_sum[:, :n] * lin_bal_final).astype(np.float32) if aux_tracks else None
+            ),
+            master_wav=master_path,
+            run_pretrained=False,
+        )
         report: dict[str, Any] = {
             **render_provenance(ENGINE_NAME, None),
             "version": V9_VERSION,
@@ -747,6 +889,8 @@ def run_v9_automix_for_song(
             "balance": bal_stats,
             "mix_bus": mix_stats,
             "metrics": metrics,
+            "perceptual_closed_loop": cl_report,
+            "perceptual_audit": perceptual_audit,
             "stages": log.stages,
             "outputs": {
                 "master_wav": str(master_path),

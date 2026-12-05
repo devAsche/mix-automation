@@ -1,0 +1,690 @@
+"""v9.12.0 reversible closed-loop perceptual & physical mix-blend controllers.
+
+Operates strictly inside hard engineering guardrails using the ear-validated metrics from
+`perceptual_metrics.py` (`LM-UM(p50)`, `GlmpHi`, `MUR(int)`, `Coll`, `DistIQR`, `DRR`,
+`IACC_gap(M)`). Toggleable via `V9Profile.perceptual_closed_loop` (`0.0` = exact v9.11.0).
+
+Four closed-loop controllers:
+  1. `solve_closed_loop_tonal_glimpse_eq`: post-chain closed-loop Persistent Q polish EQ
+     balancing `LM-UM(p50)` into `[-0.8, +0.5] dB` and `GlmpHi` into `[0.42, 0.49]`.
+  2. `harmonic_collision_mid_unmask`: instantaneous fine-bin harmonic collision Mid-only
+     backing unmasking (`250-4800 Hz`, Side 100% untouched) mirroring sidechain soothe2.
+  3. `closed_loop_distance_stabilizer`: 1-second rolling K-weighted distance controller
+     reducing extreme `DistIQR` (e.g. quiet piano intros vs loud choruses) into `<= 4 dB`
+     while keeping Studio One `.envelopex` breakpoints 1:1.
+  4. `calibrate_spatial_drr_iacc`: closed-loop `DRR` & `IACC_gap(M)` wet-bus calibration
+     seating the vocal inside the backing's acoustic room (never too dry, never washed out).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+from scipy import ndimage, signal
+
+from mix_automation.v8 import correction_eq as ceq
+from mix_automation.v8 import dsp as v8_dsp
+from mix_automation.v8.metrics._core import HOP, N_FFT
+from mix_automation.v9 import perceptual_metrics as pm
+from mix_automation.v9.config import density_blend_factor
+
+EPS = 1e-12
+
+
+def _rbj_peaking_sos(freq_hz: float, gain_db: float, q: float, sr: int) -> np.ndarray:
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * min(float(freq_hz), 0.45 * sr) / float(sr)
+    cw = float(np.cos(w0))
+    alpha = float(np.sin(w0)) / (2.0 * max(float(q), 0.1))
+    b = np.array([1.0 + alpha * a, -2.0 * cw, 1.0 - alpha * a], dtype=np.float64)
+    den = np.array([1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a], dtype=np.float64)
+    return (np.concatenate([b, den]) / den[0])[None, :]
+
+
+def _apply_peaking_mono(
+    x: np.ndarray, freq_hz: float, gain_db: float, q: float, sr: int
+) -> np.ndarray:
+    if abs(gain_db) < 0.05:
+        return np.asarray(x, dtype=np.float32)
+    sos = _rbj_peaking_sos(freq_hz, gain_db, q, sr)
+    return signal.sosfilt(sos, np.asarray(x, dtype=np.float64)).astype(np.float32)
+
+
+def _peak_excess_hz_in_band(
+    vocal_mono: np.ndarray,
+    inst_mono: np.ndarray,
+    sr: int,
+    fmask: np.ndarray,
+    lo_hz: float,
+    hi_hz: float,
+    fallback_hz: float,
+) -> float:
+    """Find the frequency inside [lo_hz, hi_hz] where vocal exceeds backing most strongly."""
+    freqs, pv = pm._stft_pow(vocal_mono, sr)
+    _, pi = pm._stft_pow(inst_mono, sr)
+    nf = min(pv.shape[1], pi.shape[1], len(fmask))
+    m = np.asarray(fmask[:nf], dtype=bool)
+    if int(np.count_nonzero(m)) < 4:
+        return fallback_hz
+    v_spec = np.mean(pv[:, :nf][:, m], axis=1)
+    i_spec = np.mean(pi[:, :nf][:, m], axis=1)
+    sel = (freqs >= lo_hz) & (freqs <= hi_hz)
+    if not np.any(sel):
+        return fallback_hz
+    ratio = 10.0 * np.log10((v_spec[sel] + EPS) / (i_spec[sel] + EPS))
+    ratio_sm = ndimage.uniform_filter1d(ratio, size=min(5, len(ratio)), mode="nearest")
+    return float(freqs[sel][int(np.argmax(ratio_sm))])
+
+
+# ---- 1. Closed-Loop Post-Chain Tonal & Glimpse Polish EQ (live Persistent Q)
+
+
+def solve_closed_loop_tonal_glimpse_eq(
+    lead_post_chain: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    *,
+    backing_density: float = 0.5,
+    max_lowmid_cut_db: float = 3.5,
+    max_glimpse_boost_db: float = 2.6,
+    max_glimpse_cut_db: float = 1.2,
+    n_iters: int = 3,
+    voice: str = ceq.DEFAULT_VOICE,
+) -> tuple[np.ndarray, dict[str, Any], dict[str, Any]]:
+    """Iteratively solve a bounded 2-3 band Persistent Q polish EQ on the post-chain vocal.
+
+    Targets ear-validated `perceptual_metrics`:
+      - `lowmid_p50_excess_vs_uppermid_db` (`LM-UM(p50)`) inside `[-0.8, +0.4] dB`
+      - `glimpse_ratio_3db_hi` (`GlmpHi`) toward `[0.42, 0.49]` without excessive p90 spikes
+    Returns `(preview_audio, persistent_q_cfg, diagnostics)`.
+    """
+    n = min(len(lead_post_chain), inst_stereo.shape[1])
+    x0 = np.asarray(lead_post_chain[:n], dtype=np.float32)
+    inst_m = np.mean(inst_stereo[:, :n], axis=0, dtype=np.float32)
+    fmask = v8_dsp.active_mask(x0, sr)
+    if int(np.count_nonzero(fmask)) < 8:
+        flat_cfg = ceq.validate(
+            {
+                "format": ceq.FORMAT,
+                "voice": voice,
+                "plugin": ceq.PLUGIN,
+                "source": {"auto": "v9.12.closed_loop_tonal_glimpse_eq", "skipped": True},
+                "global": {},
+                "bands": [],
+            }
+        )
+        return x0, flat_cfg, {"enabled": False}
+
+    # Measure before state
+    tc0 = pm.compute_tonal_percentiles_and_collision(x0, inst_m, sr, fmask)
+    mg0 = pm.compute_masking_and_glimpse(x0, inst_m, sr, fmask)
+
+    lm_hz = float(
+        np.clip(_peak_excess_hz_in_band(x0, inst_m, sr, fmask, 240.0, 520.0, 340.0), 250.0, 500.0)
+    )
+    t_dens = density_blend_factor(backing_density)
+    glmp_hz = round(2900.0 + 400.0 * t_dens, 1)  # 2.9 kHz ballad -> 3.3 kHz dense rock
+    target_lm_um = -0.15
+    target_glmp_hi = 0.43 + 0.04 * t_dens  # 0.43 ballad -> 0.47 dense rock
+
+    lm_gain = 0.0
+    um_gain = 0.0
+    y = x0.copy()
+
+    for _ in range(max(1, n_iters)):
+        tc = pm.compute_tonal_percentiles_and_collision(y, inst_m, sr, fmask)
+        mg = pm.compute_masking_and_glimpse(y, inst_m, sr, fmask)
+        lm_ex = float(tc["lowmid_p50_excess_vs_uppermid_db"])
+        glmp_hi = float(mg["glimpse_ratio_3db_hi"])
+        spike = float(tc["uppermid_p90_spike_db"])
+
+        # Step 1: Trim low-mid bloat whenever LM-UM(p50) > +0.4 dB
+        d_lm = 0.0
+        if lm_ex > 0.4:
+            d_lm = -0.75 * (lm_ex - target_lm_um)
+        elif lm_ex < -1.8 and lm_gain < -0.3:
+            d_lm = 0.50 * (-1.2 - lm_ex)
+        lm_gain = float(np.clip(lm_gain + d_lm, -max_lowmid_cut_db, 0.0))
+
+        # Step 2: Gently lift/tame upper-mid glimpse clarity (guarding against p90 harshness spikes)
+        d_um = 0.0
+        if glmp_hi < target_glmp_hi - 0.025 and spike < 6.2:
+            d_um = 14.0 * (target_glmp_hi - glmp_hi)
+        elif glmp_hi > target_glmp_hi + 0.08:
+            d_um = -10.0 * (glmp_hi - (target_glmp_hi + 0.06))
+        um_gain = float(np.clip(um_gain + d_um, -max_glimpse_cut_db, max_glimpse_boost_db))
+
+        y = _apply_peaking_mono(x0, lm_hz, lm_gain, 1.15, sr)
+        y = _apply_peaking_mono(y, glmp_hz, um_gain, 0.95, sr)
+
+    tc1 = pm.compute_tonal_percentiles_and_collision(y, inst_m, sr, fmask)
+    mg1 = pm.compute_masking_and_glimpse(y, inst_m, sr, fmask)
+
+    bands: list[dict[str, Any]] = []
+    idx = 1
+    if lm_gain <= -0.35:
+        bands.append(
+            {
+                "band": idx,
+                "enabled": True,
+                "type": "Peaking",
+                "frequency_hz": round(lm_hz, 1),
+                "gain_db": round(lm_gain, 2),
+                "q": 1.15,
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {},
+            }
+        )
+        idx += 1
+    if abs(um_gain) >= 0.35:
+        bands.append(
+            {
+                "band": idx,
+                "enabled": True,
+                "type": "Peaking",
+                "frequency_hz": round(glmp_hz, 1),
+                "gain_db": round(um_gain, 2),
+                "q": 0.95,
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {},
+            }
+        )
+        idx += 1
+
+    # Add a dynamic harshness guard if p90 spike in 2-5 kHz is elevated after clarity lift
+    dyn_guard_db = 0.0
+    if float(tc1["uppermid_p90_spike_db"]) > 5.0:
+        dyn_guard_db = round(
+            float(np.clip((float(tc1["uppermid_p90_spike_db"]) - 4.8) * 0.6, 0.8, 2.0)), 2
+        )
+        bands.append(
+            {
+                "band": idx,
+                "enabled": True,
+                "type": "Peaking",
+                "frequency_hz": 3250.0,
+                "gain_db": 0.0,
+                "q": 2.4,
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {
+                    "dynamic": True,
+                    "threshold": -21.0,
+                    "dynamic_range": dyn_guard_db,
+                    "ratio": 2.5,
+                    "attack": 6.0,
+                    "release": 65.0,
+                },
+            }
+        )
+
+    diag: dict[str, Any] = {
+        "enabled": bool(bands),
+        "lowmid_hz": round(lm_hz, 1),
+        "lowmid_gain_db": round(lm_gain, 2),
+        "glimpse_hz": round(glmp_hz, 1),
+        "glimpse_gain_db": round(um_gain, 2),
+        "dyn_harsh_guard_db": dyn_guard_db,
+        "before_lm_um_p50_db": tc0["lowmid_p50_excess_vs_uppermid_db"],
+        "after_lm_um_p50_db": tc1["lowmid_p50_excess_vs_uppermid_db"],
+        "before_glmp_hi": mg0["glimpse_ratio_3db_hi"],
+        "after_glmp_hi": mg1["glimpse_ratio_3db_hi"],
+        "before_mur_int": mg0["mur_intelligibility"],
+        "after_mur_int": mg1["mur_intelligibility"],
+    }
+    cfg = ceq.validate(
+        {
+            "format": ceq.FORMAT,
+            "voice": voice,
+            "plugin": ceq.PLUGIN,
+            "source": {"auto": "v9.12.closed_loop_tonal_glimpse_eq", **diag},
+            "global": {},
+            "bands": bands,
+        }
+    )
+    return y, cfg, diag
+
+
+# ---- 2. Instantaneous Fine-Bin Harmonic Collision Mid Unmasking (Sidechain Soothe2 equivalent)
+
+
+def harmonic_collision_mid_unmask(
+    inst_stereo: np.ndarray,
+    vocal_mono: np.ndarray,
+    sr: int,
+    *,
+    max_db: float = 1.9,
+    lo_hz: float = 260.0,
+    hi_hz: float = 4800.0,
+    chorus_env: np.ndarray | None = None,
+    verse_scale: float = 0.50,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Carve ONLY instantaneous fine-bin harmonic collisions in backing Mid (Side 100% untouched).
+
+    Directly targets the `harmonic_collision_index` (`sqrt(Pv * Pi)`) so backing harmonics that
+    physically clash with vocal harmonics yield smoothly while non-colliding bins stay full.
+    """
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    if inst.ndim == 1:
+        inst = np.stack([inst, inst])
+    n = inst.shape[1]
+    cap_db = float(np.clip(max_db, 0.0, 2.5))
+    if cap_db <= 0.02 or n < N_FFT:
+        return inst.astype(np.float32), {"mode": "harmonic_collision_mid", "max_db": 0.0}
+
+    key = np.zeros(n, dtype=np.float64)
+    v = np.asarray(vocal_mono, dtype=np.float64)[:n]
+    key[: len(v)] = v
+
+    mid = 0.5 * (inst[0] + inst[1])
+    side = 0.5 * (inst[0] - inst[1])
+
+    win = np.sqrt(signal.get_window("hann", N_FFT, fftbins=True))
+    kw = {
+        "fs": sr,
+        "window": win,
+        "nperseg": N_FFT,
+        "noverlap": N_FFT - HOP,
+        "boundary": "zeros",
+        "padded": True,
+    }
+    freqs, times, z_m = signal.stft(mid, **kw)
+    _, _, z_k = signal.stft(key, **kw)
+    p_m = np.abs(z_m) ** 2
+    p_k = np.abs(z_k) ** 2
+
+    # Smooth gently across 3 frequency bins (~65 Hz) for transparent harmonic tracking
+    p_k_sm = ndimage.uniform_filter1d(p_k, size=3, axis=0, mode="nearest")
+    p_m_sm = ndimage.uniform_filter1d(p_m, size=3, axis=0, mode="nearest")
+
+    # Band weight: gentle in 260-850 Hz (0.65x), full in 900-4800 Hz (1.0x)
+    lf = np.log2(np.maximum(freqs, 1.0))
+    up_lo = 0.5 - 0.5 * np.cos(np.pi * np.clip((lf - (np.log2(lo_hz) - 0.3)) / 0.3, 0.0, 1.0))
+    dn_hi = 0.5 + 0.5 * np.cos(np.pi * np.clip((lf - np.log2(hi_hz)) / 0.3, 0.0, 1.0))
+    hi_focus = 0.65 + 0.35 * np.clip((lf - np.log2(700.0)) / 0.5, 0.0, 1.0)
+    band_w = up_lo * dn_hi * hi_focus
+
+    if chorus_env is not None:
+        c = np.asarray(chorus_env, dtype=np.float64)
+        c = c[:n] if len(c) >= n else np.pad(c, (0, n - len(c)))
+        c_idx = np.clip(np.round(times * sr).astype(int), 0, n - 1)
+        sec_mult = verse_scale + (1.0 - verse_scale) * np.clip(c[c_idx], 0.0, 1.0)
+    else:
+        sec_mult = np.ones(len(times), dtype=np.float64)
+
+    key_tot_db = 10.0 * np.log10(np.sum(p_k, axis=0) + EPS)
+    key_on = key_tot_db > (float(np.max(key_tot_db)) - 42.0)
+
+    # Instantaneous harmonic collision similarity (0..1) + vocal prominence gate
+    p_k_pos = np.maximum(p_k_sm, 0.0)
+    p_m_pos = np.maximum(p_m_sm, 0.0)
+    geo = np.sqrt(p_k_pos * p_m_pos)
+    arith = 0.5 * (p_k_pos + p_m_pos) + EPS
+    coll_bin = np.clip(geo / arith, 0.0, 1.0)
+    # Gate by whether this bin carries real vocal energy relative to the frame average
+    v_frame_mean = np.mean(p_k_pos, axis=0, keepdims=True) + EPS
+    v_prom = np.clip((10.0 * np.log10((p_k_pos + EPS) / v_frame_mean) + 6.0) / 14.0, 0.0, 1.0)
+
+    raw_gr = np.where(
+        key_on[None, :],
+        (coll_bin**0.8) * v_prom * band_w[:, None] * cap_db * sec_mult[None, :],
+        0.0,
+    )
+    gr_sm = np.minimum(ndimage.uniform_filter1d(raw_gr, size=5, axis=1, mode="nearest"), cap_db)
+
+    g = 10.0 ** (-gr_sm / 20.0)
+    ikw = {k: val for k, val in kw.items() if k not in ("boundary", "padded")}
+    _, mid_out = signal.istft(z_m * g, **ikw, boundary=True)
+    mid_out = mid_out[:n]
+    out = np.stack([mid_out + side, mid_out - side]).astype(np.float32)
+
+    on_m = key_on if np.any(key_on) else np.ones_like(key_on, dtype=bool)
+    sel_hi = (freqs >= 900.0) & (freqs <= 4400.0)
+    mean_gr_hi = float(np.mean(gr_sm[sel_hi][:, on_m])) if np.any(sel_hi) else 0.0
+    stats = {
+        "mode": "harmonic_collision_mid_unmask",
+        "max_db": round(cap_db, 2),
+        "verse_scale": round(float(verse_scale), 2),
+        "mean_gr_900_4400_db": round(mean_gr_hi, 3),
+        "max_gr_db": round(float(np.max(gr_sm)), 3),
+    }
+    return out, stats
+
+
+# ---- 3. Calm Two-Tier Distance Controller (Zero Pause-Snap, Strict <= 2 dB/s Slew Cap)
+
+
+def _slew_limit_1d(curve_db: np.ndarray, dt_s: float, max_rate_db_per_s: float = 2.0) -> np.ndarray:
+    """Enforce strict human-fader speed limit (forward + backward zero-phase symmetric pass)."""
+    x = np.asarray(curve_db, dtype=np.float64)
+    if len(x) <= 1 or max_rate_db_per_s <= 0.0:
+        return x.copy()
+    step = float(max_rate_db_per_s) * float(dt_s)
+    fwd = np.empty_like(x)
+    fwd[0] = x[0]
+    for i in range(1, len(x)):
+        d = x[i] - fwd[i - 1]
+        fwd[i] = fwd[i - 1] + np.clip(d, -step, step)
+    bwd = np.empty_like(x)
+    bwd[-1] = x[-1]
+    for i in range(len(x) - 2, -1, -1):
+        d = x[i] - bwd[i + 1]
+        bwd[i] = bwd[i + 1] + np.clip(d, -step, step)
+    return 0.5 * (fwd + bwd)
+
+
+def calm_two_tier_distance_control(
+    lead_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    role_rows: Sequence[dict[str, Any]],
+    role_faders_db: dict[str, float],
+    sr: int,
+    tempo_bpm: float = 120.0,
+    *,
+    section_follow: float = 0.85,
+    max_section_cut_db: float = 7.5,
+    max_section_boost_db: float = 3.0,
+    phrase_strength: float = 0.45,
+    max_phrase_cut_db: float = 2.0,
+    max_phrase_boost_db: float = 2.0,
+    deadband_db: float = 1.0,
+    max_slew_db_per_s: float = 2.0,
+) -> tuple[np.ndarray, dict[str, list[tuple[float, float]]], dict[str, Any]]:
+    """Stabilize song distance smoothly without fader chattering or pause-reset pumping.
+
+    Tier 1 (Per-Section Static Offset): aligns each section (e.g. quiet piano intro vs verse
+      vs chorus) once with silky 1.0-1.8 s boundary crossfades; rock-solid inside each section.
+    Tier 2 (Ultra-Gentle Macro Phrase Ride): slow 2.5 s backing ref + 1.2 s vocal ref,
+      +-1.0 dB deadband, bounded [-2.0, +2.0] dB, interpolated cleanly across ALL pauses
+      (never snaps to 0 dB between words), and strictly slew-limited to <= 2.0 dB/s!
+    """
+    from mix_automation.v8.sections import ramped_steps
+    from mix_automation.v9 import s1_automation as sa
+
+    x0 = np.asarray(lead_mono, dtype=np.float64)
+    n = len(x0)
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    if inst.ndim == 1:
+        inst = np.stack([inst, inst])
+    inst = inst[:, :n] if inst.shape[1] >= n else np.pad(inst, ((0, 0), (0, n - inst.shape[1])))
+
+    empty_pts = {r: [(0.0, round(float(f), 3))] for r, f in role_faders_db.items()}
+    if n < sr or not role_rows:
+        return x0.astype(np.float32), empty_pts, {"enabled": False}
+
+    fmask = v8_dsp.active_mask(x0, sr)
+    sm = pm._active_sample_mask_from_frames(fmask, n)
+    hop20 = max(128, round(0.02 * sr))
+    nf20 = max(1, n // hop20)
+    dt = hop20 / float(sr)
+    sm20 = np.mean(sm[: nf20 * hop20].reshape(nf20, hop20), axis=1) > 0.5
+    if int(np.count_nonzero(sm20)) < 12:
+        return x0.astype(np.float32), empty_pts, {"enabled": False}
+
+    kv0 = v8_dsp.k_weight(np.stack([x0, x0]), sr)
+    ki = v8_dsp.k_weight(inst, sr)
+    ev20_0 = np.mean(kv0[0, : nf20 * hop20].reshape(nf20, hop20) ** 2, axis=1)
+    ki_sq = 0.5 * (ki[0, : nf20 * hop20] ** 2 + ki[1, : nf20 * hop20] ** 2)
+    ei20 = np.mean(ki_sq.reshape(nf20, hop20), axis=1)
+
+    ev1s_0 = 10.0 * np.log10(ndimage.uniform_filter1d(ev20_0, size=50, mode="nearest") + EPS)
+    ei1s = 10.0 * np.log10(ndimage.uniform_filter1d(ei20, size=50, mode="nearest") + EPS)
+    before_iqr = float(
+        np.percentile((ev1s_0 - ei1s)[sm20], 90) - np.percentile((ev1s_0 - ei1s)[sm20], 10)
+    )
+
+    # --- Tier 1: Rock-solid per-section static offset ---
+    sec_vi: list[float | None] = []
+    sec_wt: list[float] = []
+    for row in role_rows:
+        rn = row.get("mix_role")
+        s0 = max(0, round(float(row["t0"]) * sr))
+        s1 = min(n, round(float(row["t1"]) * sr))
+        m_s = sm[s0:s1]
+        if not rn or int(np.count_nonzero(m_s)) < round(0.8 * sr):
+            sec_vi.append(None)
+            sec_wt.append(0.0)
+            continue
+        ev_s = float(np.sum(np.mean(kv0[:, s0:s1][:, m_s] ** 2, axis=1)))
+        ei_s = float(np.sum(np.mean(ki[:, s0:s1][:, m_s] ** 2, axis=1)))
+        sec_vi.append(v8_dsp.lufs_ungated(ev_s) - v8_dsp.lufs_ungated(ei_s))
+        sec_wt.append(float(np.count_nonzero(m_s)) / sr)
+
+    # Anchor baseline to chorus & prechorus sections when available
+    anchor_pairs = [
+        (vi, w)
+        for row, vi, w in zip(role_rows, sec_vi, sec_wt, strict=True)
+        if vi is not None and w > 0 and row.get("mix_role") in ("chorus", "prechorus")
+    ]
+    if not anchor_pairs:
+        anchor_pairs = [(vi, w) for vi, w in zip(sec_vi, sec_wt, strict=True) if vi is not None]
+    if not anchor_pairs:
+        return x0.astype(np.float32), empty_pts, {"enabled": False}
+
+    ref_vi = sum(v * w for v, w in anchor_pairs) / max(sum(w for _, w in anchor_pairs), 1e-6)
+    sec_offsets: list[float] = []
+    sec_summary: list[dict[str, Any]] = []
+    for row, vi in zip(role_rows, sec_vi, strict=True):
+        if vi is None:
+            off = 0.0
+        else:
+            ot = str(row.get("orig_type") or row.get("mix_role") or "verse")
+            rn = str(row.get("mix_role") or "verse")
+            if ot == "quiet":
+                bias = -0.45
+            elif rn == "verse":
+                bias = -0.20
+            elif rn == "chorus":
+                bias = +0.35
+            else:
+                bias = 0.0
+            off = float(
+                np.clip(
+                    section_follow * ((ref_vi + bias) - vi),
+                    -max_section_cut_db,
+                    max_section_boost_db,
+                )
+            )
+        sec_offsets.append(off)
+        if vi is not None:
+            sec_summary.append(
+                {
+                    "label": str(row.get("label", "")),
+                    "role": str(row.get("mix_role", "")),
+                    "before_vi_lu": round(vi, 2),
+                    "offset_db": round(off, 2),
+                }
+            )
+
+    # Carry nearest active offset into instrumental gaps so section ramps stay silky
+    filled_off = list(sec_offsets)
+    last_o = next((o for o, vi in zip(sec_offsets, sec_vi, strict=True) if vi is not None), 0.0)
+    for i, vi in enumerate(sec_vi):
+        if vi is not None:
+            last_o = sec_offsets[i]
+        filled_off[i] = last_o
+
+    bounds = [float(r["t1"]) for r in role_rows[:-1]]
+    ramp_s = float(np.clip(2.0 * 60.0 / max(float(tempo_bpm), 40.0), 0.9, 1.8))
+    tier1_samp_db = ramped_steps(filled_off, bounds, n, sr, ramp_s)
+    frame_t = (np.arange(nf20) + 0.5) * dt
+    tier1_fr_db = np.interp(frame_t, np.arange(n, dtype=np.float64) / float(sr), tier1_samp_db)
+
+    # --- Tier 2: Ultra-gentle slow macro phrase ride (hold across pauses, <= 2 dB/s slew) ---
+    x1 = x0 * (10.0 ** (tier1_samp_db / 20.0))
+    kv1 = v8_dsp.k_weight(np.stack([x1, x1]), sr)[0]
+    ev20_1 = np.mean(kv1[: nf20 * hop20].reshape(nf20, hop20) ** 2, axis=1)
+    # Slow 1.2 s vocal window vs 2.5 s backing window -> ignores individual piano note decays!
+    ev_slow = 10.0 * np.log10(ndimage.uniform_filter1d(ev20_1, size=60, mode="nearest") + EPS)
+    ei_slow = 10.0 * np.log10(ndimage.uniform_filter1d(ei20, size=125, mode="nearest") + EPS)
+    vi_slow = ev_slow - ei_slow
+    med_slow = float(np.median(vi_slow[sm20]))
+
+    err = med_slow - vi_slow
+    err_dead = np.where(np.abs(err) <= deadband_db, 0.0, err - np.sign(err) * deadband_db)
+    raw_t2 = np.clip(phrase_strength * err_dead, -max_phrase_cut_db, max_phrase_boost_db)
+
+    # Hold/interpolate smoothly across ALL pauses & breaths (NEVER snaps back to 0 dB!)
+    act_idx = np.flatnonzero(sm20)
+    t2_held = np.interp(
+        np.arange(nf20, dtype=np.float64), act_idx.astype(np.float64), raw_t2[act_idx]
+    )
+    t2_sm = ndimage.uniform_filter1d(t2_held, size=max(5, round(0.9 / dt)), mode="nearest")
+    t2_slew = _slew_limit_1d(t2_sm, dt_s=dt, max_rate_db_per_s=max_slew_db_per_s)
+    t2_slew = np.clip(t2_slew, -max_phrase_cut_db, max_phrase_boost_db)
+
+    total_fr_db = tier1_fr_db + t2_slew
+
+    # Build sparse, graceful Studio One .envelopex breakpoints per role & apply exact 1:1 curve!
+    dur_s = n / float(sr)
+    sample_t = np.arange(n, dtype=np.float64) / float(sr)
+    role_spans: dict[str, list[tuple[float, float]]] = {}
+    for row in role_rows:
+        rn = row.get("mix_role")
+        if rn:
+            role_spans.setdefault(rn, []).append((float(row["t0"]), float(row["t1"])))
+
+    applied_db = np.zeros(n, dtype=np.float64)
+    role_pts: dict[str, list[tuple[float, float]]] = {}
+    total_pts = 0
+    for rn, base_fdr in role_faders_db.items():
+        spans = role_spans.get(rn) or []
+        if not spans:
+            role_pts[rn] = [(0.0, round(float(base_fdr), 3))]
+            continue
+        in_r = np.zeros(nf20, dtype=bool)
+        for t0, t1 in spans:
+            in_r |= (frame_t >= t0) & (frame_t < t1)
+        if not np.any(in_r):
+            role_pts[rn] = [(0.0, round(float(base_fdr), 3))]
+            continue
+        # Hold role's own values smoothly across inactive gaps so clip entries are always calm
+        r_idx = np.flatnonzero(in_r)
+        d_role = np.interp(
+            np.arange(nf20, dtype=np.float64), r_idx.astype(np.float64), total_fr_db[r_idx]
+        )
+        t_aug = np.concatenate(([0.0], frame_t, [dur_s]))
+        d_aug = np.concatenate(([d_role[0]], d_role, [d_role[-1]]))
+        pts_d = sa.simplify_automation_points(
+            t_aug, d_aug, tol_db=0.20, min_dt_s=0.35, max_points=220
+        )
+        role_pts[rn] = [
+            (t_p, round(float(np.clip(float(base_fdr) + d_p, -24.0, 9.5)), 3))
+            for t_p, d_p in pts_d
+        ]
+        total_pts += len(role_pts[rn])
+        ev_d = sa.eval_piecewise_linear_db(sample_t, pts_d, default_db=0.0)
+        for t0, t1 in spans:
+            s0 = max(0, round(t0 * sr))
+            s1 = min(n, round(t1 * sr))
+            applied_db[s0:s1] = ev_d[s0:s1]
+
+    out = (x0 * (10.0 ** (applied_db / 20.0))).astype(np.float32)
+    kv_out = v8_dsp.k_weight(np.stack([out.astype(np.float64), out.astype(np.float64)]), sr)[0]
+    ev20_out = np.mean(kv_out[: nf20 * hop20].reshape(nf20, hop20) ** 2, axis=1)
+    ev1s_out = 10.0 * np.log10(ndimage.uniform_filter1d(ev20_out, size=50, mode="nearest") + EPS)
+    after_iqr = float(
+        np.percentile((ev1s_out - ei1s)[sm20], 90) - np.percentile((ev1s_out - ei1s)[sm20], 10)
+    )
+    max_slew_meas = float(np.max(np.abs(np.diff(t2_slew))) / dt) if len(t2_slew) > 1 else 0.0
+
+    return out, role_pts, {
+        "enabled": True,
+        "before_dist_iqr_db": round(before_iqr, 2),
+        "after_dist_iqr_db": round(after_iqr, 2),
+        "tier1_section_offsets": sec_summary,
+        "tier2_max_cut_db": round(float(-np.min(t2_slew)), 2),
+        "tier2_max_boost_db": round(float(np.max(t2_slew)), 2),
+        "tier2_max_slew_db_s": round(max_slew_meas, 2),
+        "total_breakpoints": total_pts,
+    }
+
+
+def closed_loop_distance_stabilizer(
+    lead_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    role_rows: Sequence[dict[str, Any]],
+    role_faders_db: dict[str, float],
+    sr: int,
+    *,
+    tempo_bpm: float = 120.0,
+    max_cut_db: float = 7.5,
+    max_boost_db: float = 3.0,
+    **_legacy_kw: object,
+) -> tuple[np.ndarray, dict[str, list[tuple[float, float]]], dict[str, Any]]:
+    """Backward-compatible wrapper around `calm_two_tier_distance_control`."""
+    return calm_two_tier_distance_control(
+        lead_mono,
+        inst_stereo,
+        role_rows,
+        role_faders_db,
+        sr,
+        tempo_bpm=tempo_bpm,
+        max_section_cut_db=max_cut_db,
+        max_section_boost_db=max_boost_db,
+    )
+
+
+# ---- 4. Closed-Loop Spatial DRR & IACC Integration Calibration
+
+
+def calibrate_spatial_drr_iacc(
+    lead_dry_mono: np.ndarray,
+    sends: dict[str, np.ndarray],
+    inst_stereo: np.ndarray,
+    sr: int,
+    *,
+    backing_density: float = 0.5,
+    harmony_stereo: np.ndarray | None = None,
+    max_trim_db: float = 4.0,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Trim spatial return bus in closed loop so physical DRR & mid-IACC sit inside the backing."""
+    if not sends:
+        return sends, {"enabled": False}
+    fmask = v8_dsp.active_mask(lead_dry_mono, sr)
+    sp0 = pm.compute_spatial_integration(
+        lead_dry_mono, sends, inst_stereo, sr, fmask, harmony_stereo=harmony_stereo
+    )
+    t_dens = density_blend_factor(backing_density)
+    # Target DRR: 12.8 dB ballad -> 14.8 dB dense rock (between dry 19 dB and too-wet 10 dB!)
+    target_drr = 12.8 + 2.0 * t_dens
+    drr0 = float(sp0["drr_db"])
+    iacc_gap0 = float(sp0["iacc_gap_mid"])
+
+    # Positive wet_trim boosts wet returns (lowering DRR); negative pulls back over-wet tails
+    raw_trim = float(np.clip(0.85 * (drr0 - target_drr), -max_trim_db, max_trim_db))
+    # Extra early-room presence when vocal Mid is still much more mono than the backing
+    room_extra_db = float(np.clip((iacc_gap0 - 0.65) * 4.5, 0.0, 2.0)) if raw_trim >= -0.5 else 0.0
+
+    adjusted: dict[str, np.ndarray] = {}
+    per_send_trim_db: dict[str, float] = {}
+    for k, w in sends.items():
+        if k == "room":
+            g_db = float(np.clip(raw_trim + room_extra_db, -max_trim_db, max_trim_db + 1.0))
+        elif k == "plate":
+            g_db = raw_trim
+        elif k == "doubler":
+            g_db = float(np.clip(0.55 * raw_trim + 0.5 * room_extra_db, -2.5, 2.5))
+        else:
+            g_db = float(np.clip(0.50 * raw_trim, -2.5, 2.5))
+        per_send_trim_db[k] = round(g_db, 2)
+        adjusted[k] = (np.asarray(w, dtype=np.float64) * (10.0 ** (g_db / 20.0))).astype(np.float32)
+
+    sp1 = pm.compute_spatial_integration(
+        lead_dry_mono, adjusted, inst_stereo, sr, fmask, harmony_stereo=harmony_stereo
+    )
+    return adjusted, {
+        "enabled": True,
+        "target_drr_db": round(target_drr, 2),
+        "applied_wet_trim_db": round(raw_trim, 2),
+        "room_iacc_extra_db": round(room_extra_db, 2),
+        "per_send_trim_db": per_send_trim_db,
+        "before_drr_db": sp0["drr_db"],
+        "after_drr_db": sp1["drr_db"],
+        "before_iacc_gap_mid": sp0["iacc_gap_mid"],
+        "after_iacc_gap_mid": sp1["iacc_gap_mid"],
+    }

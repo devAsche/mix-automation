@@ -19,8 +19,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.11.0"
-V9_VERSION_TAG = "v9_11_0"
+V9_VERSION = "v9.12.1"
+V9_VERSION_TAG = "v9_12_1"
 
 
 class V9Stage(str, Enum):
@@ -135,6 +135,8 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "space_wet_trim_db": (-6.0, 6.0),
     "space_backing_follow_max_db": (0.0, 12.0),
     "post_assembly_lock_max_db": (0.0, 2.5),
+    # Reversible Phase-2 perceptual closed-loop toggle (0.0 = exact v9.11.0, 1.0 = enabled)
+    "perceptual_closed_loop": (0.0, 1.0),
     # Master bus & integrated vocal balance target (active K-LUFS vocal - inst)
     "vocal_target_offset_lu": (-2.0, 3.0),
     "master_sat_amount": (0.0, 1.2),
@@ -229,6 +231,7 @@ class V9Profile:
     space_wet_trim_db: float = 0.0
     space_backing_follow_max_db: float = 5.0
     post_assembly_lock_max_db: float = 1.8
+    perceptual_closed_loop: float = 1.0
 
     # 8. Deeper vocal placement + cohesive 2mix bus glue
     vocal_target_offset_lu: float = 0.85

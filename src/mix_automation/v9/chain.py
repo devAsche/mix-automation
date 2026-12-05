@@ -1545,6 +1545,7 @@ def v9_lead_sculpt_and_comp(
     individual_main_stems: list[Any] | None = None,
     individual_pre_audios: list[np.ndarray] | None = None,
     backing_density: float | None = None,
+    skip_phrase_rider: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """v9.11 3-section adaptive lead processing: Verse / Pre-Chorus / Chorus live chains."""
     from mix_automation.v8.sections import RAMP_BEATS, ramped_steps
@@ -1740,16 +1741,23 @@ def v9_lead_sculpt_and_comp(
             fader_env_db += role_faders_db[rname] * role_envs[rname].astype(np.float64)
         lead_dry_faded = (lead_pre_fader * (10.0 ** (fader_env_db / 20.0))).astype(np.float32)
 
-    lead_dry_ridden, role_auto_s_db, phrase_rider_stats = v9_dsp.compute_phrase_distance_automation(
-        lead_dry_faded,
-        inst_work,
-        role_rows,
-        role_faders_db,
-        sr,
-        strength=profile.phrase_rider_strength,
-        max_boost_db=profile.phrase_rider_max_boost_db,
-        max_cut_db=profile.phrase_rider_max_cut_db,
-    )
+    if skip_phrase_rider:
+        lead_dry_ridden = lead_dry_faded
+        role_auto_s_db = {r: [(0.0, round(float(f), 3))] for r, f in role_faders_db.items()}
+        phrase_rider_stats = {"enabled": False, "delegated_to": "v9_12_calm_distance_control"}
+    else:
+        lead_dry_ridden, role_auto_s_db, phrase_rider_stats = (
+            v9_dsp.compute_phrase_distance_automation(
+                lead_dry_faded,
+                inst_work,
+                role_rows,
+                role_faders_db,
+                sr,
+                strength=profile.phrase_rider_strength,
+                max_boost_db=profile.phrase_rider_max_boost_db,
+                max_cut_db=profile.phrase_rider_max_cut_db,
+            )
+        )
     log.add(
         {
             "stage": "lead_phrase_distance_rider",
