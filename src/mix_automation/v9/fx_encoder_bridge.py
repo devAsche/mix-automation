@@ -141,15 +141,38 @@ def extract_fx_embeddings_batch(
     return out, meta
 
 
+DEFAULT_PRO_REFS_DIR = ROOT / "data" / "references"
+AUDIO_EXTS = (".wav", ".flac", ".ogg", ".mp3")
+
+
 def discover_pro_vocal_stems(pro_stems_dir: Path = DEFAULT_PRO_STEMS_DIR) -> list[Path]:
-    """Find separated pro vocal WAVs cached by BS-RoFormer under `data/processed/roformer_stems`."""
+    """Find separated pro vocal stems (.wav/.flac) under `data/processed/roformer_stems`."""
     if not pro_stems_dir.exists():
         return []
     cands: list[Path] = []
-    for p in sorted(pro_stems_dir.rglob("*.wav")):
+    for p in sorted(pro_stems_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in (".wav", ".flac"):
+            continue
         low = p.name.lower()
-        if ("vocal" in low) and ("inst" not in low) and ("offvocal" not in low):
+        if any(k in low for k in ("vocal", "voc")) and not any(
+            k in low for k in ("inst", "offvocal", "off_vocal", "no_vocals", "instrumental")
+        ):
             cands.append(p)
+    return cands
+
+
+def discover_pro_master_refs(refs_dir: Path = DEFAULT_PRO_REFS_DIR) -> list[Path]:
+    """Find pro 2mix reference audio files under `data/references` (excluding off-vocals)."""
+    if not refs_dir.exists():
+        return []
+    cands: list[Path] = []
+    for p in sorted(refs_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in (".wav", ".flac", ".ogg"):
+            continue
+        low = p.name.lower()
+        if any(k in low for k in ("inst", "offvocal", "off_vocal", "off vocal", "オケ", "karaoke")):
+            continue
+        cands.append(p)
     return cands
 
 

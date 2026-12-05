@@ -1,4 +1,4 @@
-"""v9.12.1 engine entry point: reversible perceptual closed-loop + tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
+"""v9.12.3 engine entry point: reversible perceptual closed-loop + tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
 
 from __future__ import annotations
 
@@ -484,6 +484,7 @@ def run_v9_automix_for_song(
                     inst_work,
                     SR,
                     backing_density=space_plan.density_01,
+                    target_k_vi_lu=space_plan.vocal_target_offset_lu,
                     voice=voice,
                 )
                 cl_report["tonal_glimpse_eq"] = eq_cl_info

@@ -87,6 +87,7 @@ def solve_closed_loop_tonal_glimpse_eq(
     sr: int,
     *,
     backing_density: float = 0.5,
+    target_k_vi_lu: float | None = None,
     max_lowmid_cut_db: float = 3.5,
     max_glimpse_boost_db: float = 2.6,
     max_glimpse_cut_db: float = 1.2,
@@ -117,9 +118,24 @@ def solve_closed_loop_tonal_glimpse_eq(
         )
         return x0, flat_cfg, {"enabled": False}
 
-    # Measure before state
-    tc0 = pm.compute_tonal_percentiles_and_collision(x0, inst_m, sr, fmask)
-    mg0 = pm.compute_masking_and_glimpse(x0, inst_m, sr, fmask)
+    # Place vocal at the true final target_k_vi_lu before measuring GlmpHi / MUR(int)
+    # (otherwise unplaced +3..+5 LU vocal makes GlmpHi look artificially high!)
+    x_eval0 = x0
+    eval_gain_db = 0.0
+    if target_k_vi_lu is not None:
+        sm_eq = pm._active_sample_mask_from_frames(fmask, n)
+        if np.any(sm_eq):
+            kv_eq = v8_dsp.k_weight(np.stack([x0, x0]), sr)
+            ki_eq = v8_dsp.k_weight(inst_stereo[:, :n], sr)
+            cur_kvi = v8_dsp.lufs_ungated(
+                float(np.sum(np.mean(kv_eq[:, sm_eq] ** 2, axis=1)))
+            ) - v8_dsp.lufs_ungated(float(np.sum(np.mean(ki_eq[:, sm_eq] ** 2, axis=1))))
+            eval_gain_db = float(np.clip(float(target_k_vi_lu) - cur_kvi, -12.0, 12.0))
+            x_eval0 = (x0.astype(np.float64) * (10.0 ** (eval_gain_db / 20.0))).astype(np.float32)
+
+    # Measure before state at true target placement level
+    tc0 = pm.compute_tonal_percentiles_and_collision(x_eval0, inst_m, sr, fmask)
+    mg0 = pm.compute_masking_and_glimpse(x_eval0, inst_m, sr, fmask)
 
     lm_hz = float(
         np.clip(_peak_excess_hz_in_band(x0, inst_m, sr, fmask, 240.0, 520.0, 340.0), 250.0, 500.0)
@@ -131,11 +147,11 @@ def solve_closed_loop_tonal_glimpse_eq(
 
     lm_gain = 0.0
     um_gain = 0.0
-    y = x0.copy()
+    y_eval = x_eval0.copy()
 
     for _ in range(max(1, n_iters)):
-        tc = pm.compute_tonal_percentiles_and_collision(y, inst_m, sr, fmask)
-        mg = pm.compute_masking_and_glimpse(y, inst_m, sr, fmask)
+        tc = pm.compute_tonal_percentiles_and_collision(y_eval, inst_m, sr, fmask)
+        mg = pm.compute_masking_and_glimpse(y_eval, inst_m, sr, fmask)
         lm_ex = float(tc["lowmid_p50_excess_vs_uppermid_db"])
         glmp_hi = float(mg["glimpse_ratio_3db_hi"])
         spike = float(tc["uppermid_p90_spike_db"])
@@ -148,19 +164,21 @@ def solve_closed_loop_tonal_glimpse_eq(
             d_lm = 0.50 * (-1.2 - lm_ex)
         lm_gain = float(np.clip(lm_gain + d_lm, -max_lowmid_cut_db, 0.0))
 
-        # Step 2: Gently lift/tame upper-mid glimpse clarity (guarding against p90 harshness spikes)
+        # Step 2: Gently lift/tame upper-mid glimpse clarity (guarding against extreme spikes)
         d_um = 0.0
-        if glmp_hi < target_glmp_hi - 0.025 and spike < 6.2:
+        if glmp_hi < target_glmp_hi - 0.025 and spike < 11.5:
             d_um = 14.0 * (target_glmp_hi - glmp_hi)
         elif glmp_hi > target_glmp_hi + 0.08:
             d_um = -10.0 * (glmp_hi - (target_glmp_hi + 0.06))
         um_gain = float(np.clip(um_gain + d_um, -max_glimpse_cut_db, max_glimpse_boost_db))
 
-        y = _apply_peaking_mono(x0, lm_hz, lm_gain, 1.15, sr)
-        y = _apply_peaking_mono(y, glmp_hz, um_gain, 0.95, sr)
+        y_eval = _apply_peaking_mono(x_eval0, lm_hz, lm_gain, 1.15, sr)
+        y_eval = _apply_peaking_mono(y_eval, glmp_hz, um_gain, 0.95, sr)
 
-    tc1 = pm.compute_tonal_percentiles_and_collision(y, inst_m, sr, fmask)
-    mg1 = pm.compute_masking_and_glimpse(y, inst_m, sr, fmask)
+    tc1 = pm.compute_tonal_percentiles_and_collision(y_eval, inst_m, sr, fmask)
+    mg1 = pm.compute_masking_and_glimpse(y_eval, inst_m, sr, fmask)
+    y = _apply_peaking_mono(x0, lm_hz, lm_gain, 1.15, sr)
+    y = _apply_peaking_mono(y, glmp_hz, um_gain, 0.95, sr)
 
     bands: list[dict[str, Any]] = []
     idx = 1
@@ -319,19 +337,23 @@ def harmonic_collision_mid_unmask(
     key_tot_db = 10.0 * np.log10(np.sum(p_k, axis=0) + EPS)
     key_on = key_tot_db > (float(np.max(key_tot_db)) - 42.0)
 
-    # Instantaneous harmonic collision similarity (0..1) + vocal prominence gate
+    # Level-normalized per-frame harmonic collision similarity (invariant to pre-balance gain!)
     p_k_pos = np.maximum(p_k_sm, 0.0)
     p_m_pos = np.maximum(p_m_sm, 0.0)
-    geo = np.sqrt(p_k_pos * p_m_pos)
-    arith = 0.5 * (p_k_pos + p_m_pos) + EPS
+    sel_norm = (freqs >= lo_hz) & (freqs <= hi_hz)
+    k_scale = np.mean(p_k_pos[sel_norm], axis=0, keepdims=True) + EPS
+    m_scale = np.mean(p_m_pos[sel_norm], axis=0, keepdims=True) + EPS
+    pk_n = p_k_pos / k_scale
+    pm_n = p_m_pos / m_scale
+    geo = np.sqrt(pk_n * pm_n)
+    arith = 0.5 * (pk_n + pm_n) + EPS
     coll_bin = np.clip(geo / arith, 0.0, 1.0)
-    # Gate by whether this bin carries real vocal energy relative to the frame average
-    v_frame_mean = np.mean(p_k_pos, axis=0, keepdims=True) + EPS
-    v_prom = np.clip((10.0 * np.log10((p_k_pos + EPS) / v_frame_mean) + 6.0) / 14.0, 0.0, 1.0)
+    # Prominent vocal harmonic bins (above -6 dB relative to vocal's own in-band mean)
+    v_prom = np.clip((10.0 * np.log10(pk_n + EPS) + 6.0) / 10.0, 0.0, 1.0)
 
     raw_gr = np.where(
         key_on[None, :],
-        (coll_bin**0.8) * v_prom * band_w[:, None] * cap_db * sec_mult[None, :],
+        (coll_bin**0.7) * v_prom * band_w[:, None] * cap_db * sec_mult[None, :],
         0.0,
     )
     gr_sm = np.minimum(ndimage.uniform_filter1d(raw_gr, size=5, axis=1, mode="nearest"), cap_db)

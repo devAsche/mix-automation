@@ -127,60 +127,91 @@ def _audit_one_dir(rep_path: Path, *, run_audiobox: bool) -> dict[str, Any] | No
 
 
 def _attach_fx_encoder_scores(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Run one batched `.venv_fxenc` GPU pass for all renders + pro reference vocal stems."""
+    """Run one batched `.venv_fxenc` GPU pass for renders + pro vocal stems + pro 2mix refs."""
     if not fx_bridge.fxenc_available():
         return {"available": False, "reason": "missing .venv_fxenc or fxenc_worker.py"}
 
     reqs: list[dict[str, Any]] = []
     pro_stems = fx_bridge.discover_pro_vocal_stems()
-    pro_keys: dict[str, str] = {}
+    pro_voc_keys: dict[str, str] = {}
     for p in pro_stems:
-        k = f"pro_voc::{p.parent.name}/{p.stem}"
-        pro_keys[k] = f"{p.parent.name}/{p.stem}"
+        lbl = f"{p.parent.name}/{p.stem}"
+        k = f"pro_voc::{lbl}"
+        pro_voc_keys[k] = lbl
         reqs.append({"key": k, "path": p})
 
-    eva_anchor_key: str | None = None
+    pro_masters = fx_bridge.discover_pro_master_refs()
+    pro_mst_keys: dict[str, str] = {}
+    for p in pro_masters:
+        lbl = f"{p.parent.name}/{p.stem}"
+        k = f"pro_mst::{lbl}"
+        pro_mst_keys[k] = lbl
+        reqs.append({"key": k, "path": p})
+
+    eva_vb_key: str | None = None
+    eva_ms_key: str | None = None
     for i, r in enumerate(rows):
         vb = r.get("vocal_bus_wav")
         ms = r.get("master_wav")
         if vb and Path(vb).exists():
             vk = f"row_vb::{i}"
             reqs.append({"key": vk, "path": Path(vb)})
-            if r["song"] == "エバ" and r["version"] == "v9.8.0" and eva_anchor_key is None:
-                eva_anchor_key = vk
+            if r["song"] == "エバ" and r["version"] == "v9.8.0" and eva_vb_key is None:
+                eva_vb_key = vk
         if ms and Path(ms).exists():
-            reqs.append({"key": f"row_ms::{i}", "path": Path(ms)})
+            mk = f"row_ms::{i}"
+            reqs.append({"key": mk, "path": Path(ms)})
+            if r["song"] == "エバ" and r["version"] == "v9.8.0" and eva_ms_key is None:
+                eva_ms_key = mk
 
-    # Ensure Eva v9.8.0 anchor is included even if outside `--limit`
-    eva_default_vb = ROOT / "data/outputs/エバ_v9_8_0_ryo_default/エバ_v9_8_0_VocalBus.wav"
-    if eva_anchor_key is None and eva_default_vb.exists():
-        eva_anchor_key = "anchor_eva_v9_8_0"
-        reqs.append({"key": eva_anchor_key, "path": eva_default_vb})
+    eva_def_vb = ROOT / "data/outputs/エバ_v9_8_0_ryo_default/エバ_v9_8_0_VocalBus.wav"
+    if eva_vb_key is None and eva_def_vb.exists():
+        eva_vb_key = "anchor_eva_vb"
+        reqs.append({"key": eva_vb_key, "path": eva_def_vb})
+    eva_def_ms = ROOT / "data/outputs/エバ_v9_8_0_ryo_default/エバ_v9_8_0_Master.wav"
+    if eva_ms_key is None and eva_def_ms.exists():
+        eva_ms_key = "anchor_eva_ms"
+        reqs.append({"key": eva_ms_key, "path": eva_def_ms})
 
     print(
-        f"Running Fx-Encoder++ batch ({len(reqs)} items, {len(pro_stems)} pro vocal stems)...",
+        f"Running Fx-Encoder++ batch ({len(reqs)} items: "
+        f"{len(pro_stems)} pro vocals, {len(pro_masters)} pro 2mixes)...",
         flush=True,
     )
     embs, meta = fx_bridge.extract_fx_embeddings_batch(reqs)
     if not meta.get("available"):
         return meta
 
-    pro_embs = {lbl: embs[k] for k, lbl in pro_keys.items() if k in embs}
-    eva_emb = embs.get(eva_anchor_key) if eva_anchor_key else None
+    pro_voc_embs = {lbl: embs[k] for k, lbl in pro_voc_keys.items() if k in embs}
+    pro_mst_embs = {lbl: embs[k] for k, lbl in pro_mst_keys.items() if k in embs}
+    eva_vb = embs.get(eva_vb_key) if eva_vb_key else None
+    eva_ms = embs.get(eva_ms_key) if eva_ms_key else None
 
     for i, r in enumerate(rows):
         vk = f"row_vb::{i}"
         mk = f"row_ms::{i}"
         fx_info: dict[str, Any] = {"available": False}
-        if vk in embs:
-            sc_v = fx_bridge.score_embedding_against_manifold(
-                embs[vk], pro_embs, anchor_emb=eva_emb
-            )
-            fx_info = {"available": True, "vocal_bus": sc_v}
+        if vk in embs or mk in embs:
+            fx_info["available"] = True
+            if vk in embs:
+                fx_info["vocal_bus"] = fx_bridge.score_embedding_against_manifold(
+                    embs[vk], pro_voc_embs, anchor_emb=eva_vb
+                )
             if mk in embs:
-                fx_info["master_dim"] = int(len(embs[mk]))
+                fx_info["master"] = fx_bridge.score_embedding_against_manifold(
+                    embs[mk], pro_mst_embs, anchor_emb=eva_ms
+                )
         r["metrics"]["fx_encoder_pp"] = fx_info
-    return {**meta, "pro_stems_used": len(pro_embs), "has_eva_anchor": eva_emb is not None}
+    return {
+        **meta,
+        "pro_stems_used": len(pro_voc_embs),
+        "pro_masters_used": len(pro_mst_embs),
+        "has_eva_anchor": eva_vb is not None,
+    }
+
+
+def _fmt4(v: Any) -> str:
+    return f"{v:.4f}" if isinstance(v, (int, float)) else "-"
 
 
 def _render_markdown_table(
@@ -244,26 +275,35 @@ def _render_markdown_table(
             lines.append(f"- Unavailable: `{'; '.join(reasons)}`")
 
     if fx_meta is not None:
-        lines.extend(["", "## Pretrained: Sony Fx-Encoder++ (VocalBus FX Embedding)", ""])
+        n_pv = fx_meta.get("pro_stems_used", 0)
+        n_pm = fx_meta.get("pro_masters_used", 0)
+        lines.extend(
+            [
+                "",
+                f"## Pretrained: Sony Fx-Encoder++ (ProVocals={n_pv}, Pro2mix={n_pm})",
+                "",
+            ]
+        )
         fx_ok = [r for r in rows if (r["metrics"].get("fx_encoder_pp") or {}).get("available")]
         if fx_ok:
             lines.extend(
                 [
-                    "| Song | Ver | ProTop5 | ProCent | Eva9.8 | Nearest Pro Ref | Dir |",
-                    "|---|---|---:|---:|---:|---|---|",
+                    "| Song | Ver | VocPro5 | VocCent | VocEva98 | "
+                    "MixPro5 | MixCent | Nearest Pro | Dir |",
+                    "|---|---|---:|---:|---:|---:|---:|---|---|",
                 ]
             )
             for r in fx_ok:
-                vb = r["metrics"]["fx_encoder_pp"]["vocal_bus"]
-                p5 = vb.get("pro_top5_cos")
-                pc = vb.get("pro_centroid_cos")
-                ev = vb.get("eva_anchor_cos")
-                near = (vb.get("pro_nearest") or [{}])[0].get("ref", "-")
-                s_p5 = f"{p5:.4f}" if isinstance(p5, (int, float)) else "-"
-                s_pc = f"{pc:.4f}" if isinstance(pc, (int, float)) else "-"
-                s_ev = f"{ev:.4f}" if isinstance(ev, (int, float)) else "-"
+                fx = r["metrics"]["fx_encoder_pp"]
+                vb = fx.get("vocal_bus") or {}
+                ms = fx.get("master") or {}
+                near_v = (vb.get("pro_nearest") or [{}])[0].get("ref")
+                near_m = (ms.get("pro_nearest") or [{}])[0].get("ref")
+                near = near_v or near_m or "-"
                 lines.append(
-                    f"| {r['song']} | {r['version']} | {s_p5} | {s_pc} | {s_ev} | "
+                    f"| {r['song']} | {r['version']} | {_fmt4(vb.get('pro_top5_cos'))} | "
+                    f"{_fmt4(vb.get('pro_centroid_cos'))} | {_fmt4(vb.get('eva_anchor_cos'))} | "
+                    f"{_fmt4(ms.get('pro_top5_cos'))} | {_fmt4(ms.get('pro_centroid_cos'))} | "
                     f"`{near}` | `{r['dir']}` |"
                 )
         else:
