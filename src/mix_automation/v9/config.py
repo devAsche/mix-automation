@@ -19,8 +19,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.13.0"
-V9_VERSION_TAG = "v9_13_0"
+V9_VERSION = "v9.14.0"
+V9_VERSION_TAG = "v9_14_0"
 
 
 class V9Stage(str, Enum):
@@ -152,7 +152,7 @@ class V9Profile:
     """Deterministic engineering defaults for v9.11.0 (tucked blend + crisp articulation)."""
 
     # 1. Section-local consonant-safe syllable micro-levelling (moderate to preserve 粒立ち)
-    micro_level_strength: float = 0.58
+    micro_level_strength: float = 0.64
     micro_level_max_cut_db: float = 4.5
     micro_level_max_boost_db: float = 4.0
 
@@ -196,8 +196,8 @@ class V9Profile:
     section_balance_max_db: float = 4.5
 
     # 4. Articulation-preserving lead dynamics (open attack -> crisp 粒立ち, gentler LA-2A -> less push)
-    rcomp1_gr_db: float = 2.5
-    rcomp2_gr_db: float = 2.6
+    rcomp1_gr_db: float = 2.8
+    rcomp2_gr_db: float = 2.9
     rcomp1_ratio: float = 3.5
     rcomp2_ratio: float = 2.8
     rcomp1_attack_ms: float = 12.0
@@ -206,8 +206,8 @@ class V9Profile:
     rcomp_release_ms: float = 60.0
     fast_vca_gr_db: float = 3.0
     cla76_target_gr_db: float = 8.5
-    cla76_mix_other: float = 0.08
-    cla76_mix_chorus: float = 0.18
+    cla76_mix_other: float = 0.10
+    cla76_mix_chorus: float = 0.24
     la2a_gr_other_db: float = 1.8
     la2a_gr_chorus_db: float = 3.0
 
@@ -269,9 +269,9 @@ def adapt_profile_for_backing_density(
     def _lerp(lo: float, hi: float) -> float:
         return lo + (hi - lo) * t
 
-    comp_scale = _lerp(0.76, 1.0)
+    comp_scale = _lerp(0.84, 1.0)
     la2a_scale = _lerp(0.66, 1.0)
-    par_scale = _lerp(0.55, 1.0)
+    par_scale = _lerp(0.66, 1.0)
     adapted = replace(
         profile,
         rcomp1_attack_ms=round(_lerp(18.5, profile.rcomp1_attack_ms), 2),

@@ -1,0 +1,82 @@
+"""Unit tests for v9.14.0 structural bug fixes (all reversible via perceptual_closed_loop)."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy import signal
+
+from mix_automation.v9 import dsp as v9_dsp
+from mix_automation.v9 import macro_polish as mp
+from mix_automation.v9 import perceptual_controller as pc
+from mix_automation.v9.config import V9Profile, load_v9_profile
+
+SR = 44100
+
+
+def test_v9_14_openloop_vs_closedloop_prevents_triple_high_boost():
+    rng = np.random.default_rng(77)
+    t = np.arange(5 * SR) / SR
+    muffled = (
+        0.16 * np.sin(2.0 * np.pi * 950.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 480.0 * t)
+        + 0.02 * np.sin(2.0 * np.pi * 2400.0 * t)
+        + 0.008 * np.sin(2.0 * np.pi * 4500.0 * t)
+        + 0.002 * rng.standard_normal(len(t))
+    ).astype(np.float32)
+    inst = (rng.standard_normal((2, len(t))) * 0.04).astype(np.float32)
+
+    prof_ol = load_v9_profile(overrides={"perceptual_closed_loop": 0.0})
+    prof_cl = V9Profile()
+    cfg_ol = v9_dsp.backing_guided_eq_profile(
+        muffled, inst, SR, profile=prof_ol, section_tag="chorus"
+    )
+    cfg_cl = v9_dsp.backing_guided_eq_profile(
+        muffled, inst, SR, profile=prof_cl, section_tag="chorus"
+    )
+
+    # Closed-loop mode scales down static pre-chain push/clarity so it never triple-stacks highs
+    assert cfg_cl["source"]["forward_push_db"] < cfg_ol["source"]["forward_push_db"] - 0.6
+    assert cfg_cl["source"]["clarity_restore_db"] < cfg_ol["source"]["clarity_restore_db"] - 0.6
+
+
+def test_v9_14_tightness_ignores_quiet_break_when_chorus_is_dense():
+    rng = np.random.default_rng(91)
+    # 5 s quiet piano-like break (-16 dB) + 5 s dense brick-walled chorus!
+    chorus_part = np.clip(rng.standard_normal((2, 5 * SR)) * 0.14, -0.16, 0.16)
+    quiet_part = rng.standard_normal((2, 5 * SR)) * 0.015
+    mixed_song = np.concatenate([quiet_part, chorus_part], axis=1).astype(np.float32)
+
+    d_mixed = pc.measure_backing_dynamic_tightness(mixed_song, SR)
+    # Even with a 50% quiet section, top-40% groove detector correctly reads high chorus tightness!
+    assert d_mixed["tightness_01"] > 0.65
+
+
+def test_v9_14_tucked_post_chain_target_kvi_and_dynamic_high_belt_guard():
+    assert mp.clean_post_chain_target_kvi_lu(0.32) < 0.0
+    assert -0.1 <= mp.clean_post_chain_target_kvi_lu(0.45) <= 0.25
+    assert 0.65 <= mp.clean_post_chain_target_kvi_lu(0.76) <= 0.90
+
+    # Verify late-chorus bright spike triggers dynamic 5.4 kHz air-belt guard
+    rng = np.random.default_rng(144)
+    n = 6 * SR
+    t = np.arange(n) / SR
+    voc = (
+        0.10 * np.sin(2.0 * np.pi * 260.0 * t)
+        + 0.04 * np.sin(2.0 * np.pi * 2400.0 * t)
+    ).astype(np.float32)
+    # Sudden loud bright climax in the last 2 seconds
+    voc[4 * SR :] += (
+        0.14 * np.sin(2.0 * np.pi * 3200.0 * t[4 * SR :])
+        + 0.10 * np.sin(2.0 * np.pi * 5600.0 * t[4 * SR :])
+    ).astype(np.float32)
+    sos_bp = signal.butter(2, (120.0, 9000.0), btype="bandpass", fs=SR, output="sos")
+    inst_m = signal.sosfilt(sos_bp, rng.standard_normal(n) * 0.06).astype(np.float32)
+    inst = np.stack([inst_m, inst_m])
+
+    _, cfg, diag = pc.solve_closed_loop_tonal_glimpse_eq(
+        voc, inst, SR, backing_density=0.45, target_k_vi_lu=0.05
+    )
+    assert diag["glimpse_gain_db"] <= 1.8
+    assert diag["dyn_high_belt_guard_db"] >= 1.2
+    dyn_freqs = [b["frequency_hz"] for b in cfg["bands"] if b["extra"].get("dynamic")]
+    assert 5400.0 in dyn_freqs

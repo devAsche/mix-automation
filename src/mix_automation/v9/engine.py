@@ -1,4 +1,4 @@
-"""v9.13.0 engine entry point: reversible perceptual closed-loop + tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
+"""v9.14.0 engine entry point: reversible perceptual closed-loop + tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
 
 from __future__ import annotations
 
@@ -647,32 +647,6 @@ def run_v9_automix_for_song(
             )
 
             sends_base_openloop = dict(sends_base)
-            if use_cl and sends_base:
-                sends_base, drr_info = v9_pc.calibrate_spatial_drr_iacc(
-                    lead_for_sends,
-                    sends_base,
-                    inst_work,
-                    SR,
-                    backing_density=space_plan.density_01,
-                    harmony_stereo=harmony_dry_sum if aux_tracks else None,
-                )
-                cl_report["spatial_drr_iacc"] = drr_info
-                log.add({"stage": "v9_12_closed_loop_space", "plugin": None, **drr_info})
-                # Propagate exact dB trims to Studio One live FX return faders for 1:1 parity!
-                ch_by_send = {
-                    "doubler": v9_chain.CH_FX_DOUBLER,
-                    "room": v9_chain.CH_FX_ROOM,
-                    "plate": v9_chain.CH_FX_PLATE,
-                    "delay": v9_chain.CH_FX_DELAY,
-                }
-                for sk, delta_db in (drr_info.get("per_send_trim_db") or {}).items():
-                    fx_ch = ch_by_send.get(sk)
-                    if fx_ch and abs(float(delta_db)) > 0.02:
-                        for ins in collector.inserts:
-                            if ins.channel == fx_ch and "fx_fader_db" in ins.meta:
-                                ins.meta["fx_fader_db"] = round(
-                                    float(ins.meta["fx_fader_db"]) + float(delta_db), 2
-                                )
 
             # Phase-2E: Post-assembly joint perceptual polish (1:1 live fader/send parity)
             polish_lvl_delta_lu = 0.0

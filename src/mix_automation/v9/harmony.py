@@ -41,6 +41,7 @@ BUS_HARMONY = "Harmony Bus"
 AUX_ROLE_COLORS: dict[str, str] = {
     "melodic_harm": "FF9B59B6",
     "sub_octave": "FF34495E",
+    "super_octave": "FF8E44AD",
     "double": "FF16A085",
     "choir": "FF1ABC9C",
 }
@@ -52,7 +53,7 @@ class ProcessedAuxTrack:
 
     channel_name: str
     source_file: str
-    role: str                    # "melodic_harm" | "sub_octave" | "double" | "choir"
+    role: str                    # "melodic_harm" | "sub_octave" | "super_octave" | "double" | "choir"
     median_semitones: float
     pan_lr: float                # -1.0 (Full L) .. 0.0 (Center) .. +1.0 (Full R)
     fader_db: float              # Studio One mixer channel fader (relative to -18 dBFS pre-insert)
@@ -265,13 +266,15 @@ def process_recorded_aux_tracks(
         fn_role = rec["fn_role"]
         if fn_role == "choir":
             role = "choir"
-        elif med_st <= -9.5:
+        elif fn_role == "sub_octave" or med_st <= -9.5:
             role = "sub_octave"
+        elif fn_role == "super_octave" or med_st >= 9.0:
+            role = "super_octave"
         elif abs(med_st) >= 1.5 or fn_role in ("harmony", "upper_harm", "lower_harm"):
             role = "melodic_harm"
         else:
             role = "double"
-        pre_norm = _active_level_normalize(gated, target_active_rms_db=-18.0)
+        pre_norm, _ = v8_chain._level_to(gated, sr, -18.0)
         classified.append(
             {
                 "path": rec["path"],
@@ -304,7 +307,13 @@ def _process_classified_aux_items(
     for item in classified:
         by_role.setdefault(item["role"], []).append(item)
 
-    role_pan_width = {"melodic_harm": 0.70, "double": 0.74, "choir": 0.80, "sub_octave": 0.22}
+    role_pan_width = {
+        "melodic_harm": 0.70,
+        "super_octave": 0.74,
+        "double": 0.74,
+        "choir": 0.80,
+        "sub_octave": 0.22,
+    }
     for rname, group in by_role.items():
         w = role_pan_width.get(rname, 0.68)
         if rname == "sub_octave":
@@ -321,6 +330,7 @@ def _process_classified_aux_items(
 
     n_melodic = max(1, len(by_role.get("melodic_harm", [])))
     n_sub = max(1, len(by_role.get("sub_octave", [])))
+    n_sup = max(1, len(by_role.get("super_octave", [])))
     n_choir = max(1, len(by_role.get("choir", [])))
     n_dbl = max(1, len(by_role.get("double", [])))
 
@@ -345,6 +355,16 @@ def _process_classified_aux_items(
             "room_send_db": -12.0,
             "plate_send_db": -17.0,
         },
+        "super_octave": {
+            "rel_db": float(-14.5 - 10.0 * np.log10(n_sup)),
+            "hpf_hz": 420.0,
+            "lpf_hz": 3800.0,
+            "box_dip_db": -1.4,
+            "box_hz": 550.0,
+            "mid_dip_db": -2.2,
+            "room_send_db": -7.5,
+            "plate_send_db": -9.5,
+        },
         "choir": {
             "rel_db": float(-11.5 - 10.0 * np.log10(n_choir)),
             "hpf_hz": 360.0,
@@ -367,7 +387,13 @@ def _process_classified_aux_items(
         },
     }
 
-    role_prefix = {"melodic_harm": "Harm", "sub_octave": "SubOct", "choir": "Choir", "double": "Dbl"}
+    role_prefix = {
+        "melodic_harm": "Harm",
+        "sub_octave": "SubOct",
+        "super_octave": "SupOct",
+        "choir": "Choir",
+        "double": "Dbl",
+    }
     role_counts: dict[str, int] = {}
     processed: list[ProcessedAuxTrack] = []
     dry_sum = np.zeros((2, n), dtype=np.float64)
@@ -421,14 +447,23 @@ def _process_classified_aux_items(
         y_st = apply_equal_power_pan(y, float(item["pan_lr"]))
         both = am & lead_sm
         ref_m = both if int(np.count_nonzero(both)) >= sr // 4 else am
-        l_ref = (
-            float(np.sqrt(np.mean(lead_dry_post[ref_m].astype(np.float64) ** 2) + 1e-18))
-            if np.any(ref_m)
-            else lead_rms_global
-        )
-        h_ref = float(np.sqrt(np.mean(y_st[:, ref_m].astype(np.float64) ** 2) + 1e-18))
+        # Use K-weighted top-50% sung energy inside overlap (prevents breath/pause 13 dB jump!)
+        k_lead_ref = v8_dsp.k_weight(np.stack([lead_dry_post, lead_dry_post]), sr)[0]
+        k_aux_ref = v8_dsp.k_weight(y_st, sr)
+        if np.any(ref_m):
+            e_l_arr = k_lead_ref[ref_m].astype(np.float64) ** 2
+            e_h_arr = 0.5 * (
+                k_aux_ref[0, ref_m].astype(np.float64) ** 2
+                + k_aux_ref[1, ref_m].astype(np.float64) ** 2
+            )
+            hi_h = e_h_arr >= float(np.percentile(e_h_arr, 50))
+            l_ref = float(np.sqrt(np.mean(e_l_arr[hi_h]) + 1e-18))
+            h_ref = float(np.sqrt(np.mean(e_h_arr[hi_h]) + 1e-18))
+        else:
+            l_ref = lead_rms_global
+            h_ref = float(np.sqrt(np.mean(y_st.astype(np.float64) ** 2) + 1e-18))
         target_lin = (l_ref / max(h_ref, 1e-12)) * (10.0 ** (sp["rel_db"] / 20.0))
-        fader_db = float(np.clip(20.0 * np.log10(max(target_lin, 1e-6)), -28.0, 4.0))
+        fader_db = float(np.clip(20.0 * np.log10(max(target_lin, 1e-6)), -28.0, 0.0))
         post_st = (y_st.astype(np.float64) * (10.0 ** (fader_db / 20.0))).astype(np.float32)
 
         room_send_st = (

@@ -89,7 +89,7 @@ def solve_closed_loop_tonal_glimpse_eq(
     backing_density: float = 0.5,
     target_k_vi_lu: float | None = None,
     max_lowmid_cut_db: float = 3.5,
-    max_glimpse_boost_db: float = 2.6,
+    max_glimpse_boost_db: float = 1.8,
     max_glimpse_cut_db: float = 1.2,
     n_iters: int = 3,
     voice: str = ceq.DEFAULT_VOICE,
@@ -213,11 +213,11 @@ def solve_closed_loop_tonal_glimpse_eq(
         )
         idx += 1
 
-    # Add a dynamic harshness guard if p90 spike in 2-5 kHz is elevated after clarity lift
+    # Dynamic high/upper-mid guards tame loud belted climaxes without dulling quiet verses
     dyn_guard_db = 0.0
-    if float(tc1["uppermid_p90_spike_db"]) > 5.0:
+    if float(tc1["uppermid_p90_spike_db"]) > 4.8:
         dyn_guard_db = round(
-            float(np.clip((float(tc1["uppermid_p90_spike_db"]) - 4.8) * 0.6, 0.8, 2.0)), 2
+            float(np.clip((float(tc1["uppermid_p90_spike_db"]) - 4.5) * 0.55, 0.8, 2.2)), 2
         )
         bands.append(
             {
@@ -226,7 +226,7 @@ def solve_closed_loop_tonal_glimpse_eq(
                 "type": "Peaking",
                 "frequency_hz": 3250.0,
                 "gain_db": 0.0,
-                "q": 2.4,
+                "q": 2.2,
                 "slope_db_oct": None,
                 "placement": "Stereo",
                 "extra": {
@@ -239,6 +239,33 @@ def solve_closed_loop_tonal_glimpse_eq(
                 },
             }
         )
+        idx += 1
+
+    # Dynamic 5.4 kHz air-belt guard prevents late-chorus bright vocal detachment
+    air_spread = float((tc1.get("bands_vi_percentiles") or {}).get("air", {}).get("spread_db", 0.0))
+    dyn_high_belt_db = 0.0
+    if air_spread > 18.0 or float(tc1["uppermid_p90_spike_db"]) > 5.5:
+        dyn_high_belt_db = round(float(np.clip((air_spread - 15.0) * 0.12, 1.2, 2.4)), 2)
+        bands.append(
+            {
+                "band": idx,
+                "enabled": True,
+                "type": "Peaking",
+                "frequency_hz": 5400.0,
+                "gain_db": 0.0,
+                "q": 1.35,
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {
+                    "dynamic": True,
+                    "threshold": -22.5,
+                    "dynamic_range": dyn_high_belt_db,
+                    "ratio": 2.4,
+                    "attack": 5.0,
+                    "release": 70.0,
+                },
+            }
+        )
 
     diag: dict[str, Any] = {
         "enabled": bool(bands),
@@ -247,6 +274,7 @@ def solve_closed_loop_tonal_glimpse_eq(
         "glimpse_hz": round(glmp_hz, 1),
         "glimpse_gain_db": round(um_gain, 2),
         "dyn_harsh_guard_db": dyn_guard_db,
+        "dyn_high_belt_guard_db": dyn_high_belt_db,
         "before_lm_um_p50_db": tc0["lowmid_p50_excess_vs_uppermid_db"],
         "after_lm_um_p50_db": tc1["lowmid_p50_excess_vs_uppermid_db"],
         "before_glmp_hi": mg0["glimpse_ratio_3db_hi"],
@@ -733,7 +761,8 @@ def measure_backing_dynamic_tightness(
             "tightness_01": 0.5,
         }
 
-    # Competing vocal band (300-4000 Hz)
+    # Evaluate energetic backing sections (top 40% active frames = chorus/groove)
+    # so quiet breaks / piano intros never trick tightness into misreading dense choruses!
     bp = pm._safe_bandpass(inst_m, 300.0, 4000.0, sr)
     hop20 = max(128, round(0.02 * sr))
     nf20 = max(1, n // hop20)
@@ -743,22 +772,28 @@ def measure_backing_dynamic_tightness(
     act20 = db20 >= (peak_db - 24.0)
     if int(np.count_nonzero(act20)) < 10:
         act20 = np.ones(nf20, dtype=bool)
+    hi_thr = float(np.percentile(db20[act20], 60))
+    groove20 = act20 & (db20 >= hi_thr)
+    if int(np.count_nonzero(groove20)) < 10:
+        groove20 = act20
 
-    act_samp = np.repeat(act20, hop20)[:n]
+    act_samp = np.repeat(groove20, hop20)[:n]
     bp_act = bp[: len(act_samp)][act_samp]
     rms = float(np.sqrt(np.mean(bp_act**2) + EPS))
     pk995 = float(np.percentile(np.abs(bp_act), 99.5))
     crest_db = float(20.0 * np.log10((pk995 + EPS) / (rms + EPS)))
 
-    # 400 ms K-weighted loudness range across active backing frames
+    # Local 250 ms fluctuation relative to 2.5 s slow macro envelope (ignores verse/chorus drops!)
     ki = v8_dsp.k_weight(np.stack([inst_m, inst_m]), sr)[0]
     ki20 = np.mean(ki[: nf20 * hop20].reshape(nf20, hop20) ** 2, axis=1)
-    k400 = 10.0 * np.log10(ndimage.uniform_filter1d(ki20, size=20, mode="nearest") + EPS)
-    lra_db = float(np.percentile(k400[act20], 90) - np.percentile(k400[act20], 10))
+    k_fast = 10.0 * np.log10(ndimage.uniform_filter1d(ki20, size=13, mode="nearest") + EPS)
+    k_macro = 10.0 * np.log10(ndimage.uniform_filter1d(ki20, size=125, mode="nearest") + EPS)
+    local_swing = (k_fast - k_macro)[groove20]
+    lra_db = float(np.percentile(local_swing, 90) - np.percentile(local_swing, 10))
 
-    # Map crest [14.5 -> 9.0 dB] & LRA [10.0 -> 3.0 dB] to tightness [0.0 -> 1.0]
-    c_score = float(np.clip((14.5 - crest_db) / 5.5, 0.0, 1.0))
-    l_score = float(np.clip((10.0 - lra_db) / 7.0, 0.0, 1.0))
+    # Map crest [14.0 -> 8.5 dB] & local groove swing [6.5 -> 1.5 dB] to tightness [0.0 -> 1.0]
+    c_score = float(np.clip((14.0 - crest_db) / 5.5, 0.0, 1.0))
+    l_score = float(np.clip((6.5 - lra_db) / 5.0, 0.0, 1.0))
     tightness = float(np.clip(0.55 * c_score + 0.45 * l_score, 0.0, 1.0))
     return {
         "inst_comp_crest_db": round(crest_db, 2),

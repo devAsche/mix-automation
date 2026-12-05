@@ -25,9 +25,9 @@ from mix_automation.v9.config import density_blend_factor
 
 
 def clean_post_chain_target_kvi_lu(backing_density: float) -> float:
-    """True post-chain active-mask K-LUFS target (+0.62 ballad -> +1.38 dense rock)."""
+    """True unity-gain post-chain K-LUFS target (-0.20 ballad -> +0.80 dense rock)."""
     t = density_blend_factor(backing_density)
-    return round(0.62 + 0.76 * t, 2)
+    return round(-0.20 + 1.00 * t, 2)
 
 
 def solve_post_assembly_joint_polish(
@@ -39,8 +39,8 @@ def solve_post_assembly_joint_polish(
     target_k_vi_lu: float,
     backing_density: float = 0.5,
     harmony_stereo: np.ndarray | None = None,
-    max_level_delta_db: float = 0.65,
-    max_wet_delta_db: float = 1.8,
+    max_level_delta_db: float = 0.45,
+    max_wet_delta_db: float = 2.8,
 ) -> tuple[dict[str, np.ndarray], float, dict[str, Any]]:
     """Close residual post-assembly drift on intelligibility (GlmpHi/MUR) and space (DRR/IACC)."""
     n = min(len(lead_base), inst_unmasked.shape[1])
@@ -80,9 +80,9 @@ def solve_post_assembly_joint_polish(
         lead_p0, inst, sr, wet_stems=sends_p0, harmony_stereo=harm_p0
     )
     t_dens = density_blend_factor(backing_density)
-    tgt_glmp_hi = 0.41 + 0.06 * t_dens  # 0.41 ballad -> 0.47 dense rock
-    tgt_mur_int = 0.33 + 0.04 * t_dens  # 0.33 ballad -> 0.37 dense rock
-    tgt_drr = 13.0 + 2.2 * t_dens       # 13.0 dB ballad -> 15.2 dB dense rock
+    tgt_glmp_hi = 0.38 + 0.08 * t_dens  # 0.38 ballad -> 0.46 dense rock
+    tgt_mur_int = 0.32 + 0.05 * t_dens  # 0.32 ballad -> 0.37 dense rock
+    tgt_drr = 12.8 + 2.4 * t_dens       # 12.8 dB ballad -> 15.2 dB dense rock
 
     mg0 = before_suite["masking_glimpse"]
     sp0 = before_suite["spatial_integration"]

@@ -679,9 +679,14 @@ def backing_guided_eq_profile(
 
     t_dens = 1.0 if backing_density is None else density_blend_factor(backing_density)
     dens_push_scale = 0.82 + 0.18 * t_dens
+    # When post-chain closed-loop EQ is active, keep pre-chain static presence/clarity modest
+    # so open-loop EQ + SlickEQ + closed-loop EQ never triple-stack upper highs!
+    cl_push_scale = 0.48 if float(getattr(prof, "perceptual_closed_loop", 0.0)) >= 0.5 else 1.0
     sec_push_scale = (
-        0.78 if section_tag == "verse" else (0.92 if section_tag == "prechorus" else 1.0)
-    ) * dens_push_scale
+        (0.78 if section_tag == "verse" else (0.92 if section_tag == "prechorus" else 1.0))
+        * dens_push_scale
+        * cl_push_scale
+    )
 
     bands: list[dict[str, Any]] = [
         {
@@ -856,17 +861,19 @@ def backing_guided_eq_profile(
 
     # 3b. Articulation-preserving forward core push (1.6-3.4 kHz)
     forward_push_db = 0.0
-    if push_rel_db < -4.5 and prof.eq_forward_push_max_db > 0.05:
+    max_fwd_db = prof.eq_forward_push_max_db * cl_push_scale
+    if push_rel_db < -4.5 and max_fwd_db > 0.05:
         raw_push = (-4.5 - push_rel_db) * 0.78 * sec_push_scale
-        forward_push_db = float(np.clip(raw_push, 0.45, prof.eq_forward_push_max_db))
+        forward_push_db = float(np.clip(raw_push, min(0.45, max_fwd_db), max_fwd_db))
         push_hz = 2300.0 if section_tag == "verse" else 2500.0
         _add_band(push_hz, forward_push_db, 0.95, tag="forward_core_push")
 
     # 4. Crisp syllable contour clarity restoration (3-6 kHz)
     clarity_restore_db = 0.0
-    if edge_rel_db < -9.8 and prof.eq_clarity_restore_max_db > 0.05:
+    max_clar_db = prof.eq_clarity_restore_max_db * cl_push_scale
+    if edge_rel_db < -9.8 and max_clar_db > 0.05:
         raw_clar = (-9.8 - edge_rel_db) * 0.65 * sec_push_scale
-        clarity_restore_db = float(np.clip(raw_clar, 0.45, prof.eq_clarity_restore_max_db))
+        clarity_restore_db = float(np.clip(raw_clar, min(0.45, max_clar_db), max_clar_db))
         _add_band(4400.0, clarity_restore_db, 0.95, tag="contour_clarity_restore")
 
     # 5. Narrow HF metallic ring control (8-14 kHz, surgical Q=5.0)

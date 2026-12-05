@@ -492,7 +492,11 @@ def _calibrate_vca(
     makeup_db = 0.0
     out_audio = cal.audio
     if apply_unity_makeup and cal.measured > 0.05:
-        makeup_db = float(np.clip(cal.measured, 0.0, 12.0))
+        # Measure true end-to-end gain drop (including plugin neutral insertion loss!)
+        # so Vocal Bus Glue output matches input at 0.0 dB and never skews placement/audit.
+        true_drop_db = float(v8_dsp.gr_db(x, cal.audio, mask, sr))
+        raw_mk = true_drop_db if np.isfinite(true_drop_db) else float(cal.measured)
+        makeup_db = float(np.clip(raw_mk, 0.0, 12.0))
         set_vst3_param_strict(plug, "output_db", round(makeup_db, 2))
         out_audio = (cal.audio * (10.0 ** (makeup_db / 20.0))).astype(np.float32)
 
@@ -920,10 +924,10 @@ def _run_resonance_tamer_slot(
         soothe_render,
         lambda y_: v8_chain.band_attenuation_db(x, y_, sr, mask, (2200.0, 12000.0)),
         tgt,
-        0.4,
+        0.1,
         4.5,
-        iters=4,
-        tol=0.12,
+        iters=5,
+        tol=0.10,
     )
     set_vst3_param_strict(plug, "depth", float(cal.value))
     rec["params"] = v8_chain._changed(before, plug)
@@ -1369,7 +1373,12 @@ def _run_role_lead_chain(
     eq_src = eq_cfg.get("source") or {}
     body_rel = float(eq_src.get("body_180_700_rel_db", 0.0))
     air_rel = float(eq_src.get("air_8k_14k_rel_db", -15.0))
-    sec_air_scale = (0.72 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0)) * dens_air_scale
+    cl_air_scale = 0.48 if float(getattr(profile, "perceptual_closed_loop", 0.0)) >= 0.5 else 1.0
+    sec_air_scale = (
+        (0.72 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0))
+        * dens_air_scale
+        * cl_air_scale
+    )
     low_body_db = (
         float(np.clip((-0.5 - body_rel) * 0.42, 0.4, profile.slick_low_body_max_db))
         if (profile.slick_low_body_max_db > 0.05 and body_rel < -0.5)
@@ -1384,8 +1393,9 @@ def _run_role_lead_chain(
         if profile.slick_mid_push_max_db > 0.05
         else 0.0
     )
+    air_cap_db = profile.slick_air_max_db * cl_air_scale
     air_gain_db = (
-        float(np.clip((-15.0 - air_rel) * 0.42 * sec_air_scale, 0.0, profile.slick_air_max_db))
+        float(np.clip((-15.0 - air_rel) * 0.42 * sec_air_scale, 0.0, air_cap_db))
         if air_rel < -15.0
         else 0.0
     )
