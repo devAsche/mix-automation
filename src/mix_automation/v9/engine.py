@@ -1,4 +1,4 @@
-"""v9.12.3 engine entry point: reversible perceptual closed-loop + tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
+"""v9.13.0 engine entry point: reversible perceptual closed-loop + tucked blend, crisp articulation, & explicit inst/bpm/stem support."""
 
 from __future__ import annotations
 
@@ -205,23 +205,36 @@ def _render_stage_mix(
         vb0 = vb0_locked.astype(np.float64)
         stage2_lock_info = {"enabled": True, **lk}
 
+    # Use fresh post-chain active mask when perceptual_closed_loop is ON (fixes +1.1 LU stale-mask drift)
+    eval_mask = mask
+    if float(profile.perceptual_closed_loop) >= 0.5:
+        fresh_m = v8_dsp.active_mask(lead_base, sr)
+        if int(np.count_nonzero(fresh_m)) >= 8:
+            eval_mask = fresh_m
+
     vbus_clip_info: dict[str, Any] = {"enabled": False}
     if flags.enable_2mix_glue and rack.vocal_bus_clipper != "none" and profile.vocal_bus_clip_gr_db > 0.05:
         vb0_clipped, vbus_clip_info = v9_chain.v9_vocal_bus_clipper(
-            vb0, mask, sr, profile, rack, log, collector=collector
+            vb0, eval_mask, sr, profile, rack, log, collector=collector
         )
         vb0 = vb0_clipped.astype(np.float64)
 
     vbus_glue_info: dict[str, Any] = {"enabled": False}
     if flags.enable_2mix_glue and rack.vocal_bus_glue != "none" and profile.vocal_bus_glue_gr_db > 0.05:
         vb0_glued, vbus_glue_info = v9_chain.v9_vocal_bus_glue(
-            vb0, mask, sr, profile, rack, log, collector=collector
+            vb0, eval_mask, sr, profile, rack, log, collector=collector
         )
         vb0 = vb0_glued.astype(np.float64)
 
-    target_lu = float(plan.vocal_target_offset_lu) + float(vocal_offset_delta_lu)
+    if float(profile.perceptual_closed_loop) >= 0.5:
+        from mix_automation.v9.macro_polish import clean_post_chain_target_kvi_lu
+
+        base_tgt_lu = clean_post_chain_target_kvi_lu(plan.density_01)
+    else:
+        base_tgt_lu = float(plan.vocal_target_offset_lu)
+    target_lu = base_tgt_lu + float(vocal_offset_delta_lu)
     gain_db, bal_info = v9_chain.solve_vocal_balance_gain_db(
-        vb0, inst_used, sr, target_lu=target_lu, active_frame_mask=mask
+        vb0, inst_used, sr, target_lu=target_lu, active_frame_mask=eval_mask
     )
     lin = 10.0 ** (gain_db / 20.0)
     lead_placed = (lead_base * lin).astype(np.float32)
@@ -239,7 +252,7 @@ def _render_stage_mix(
         collector=collector,
         fixed_glue_compression_db=fixed_glue_compression_db,
     )
-    bal_after = v9_dsp.compute_competing_balance_db(vb_placed, inst_used, sr, mask)
+    bal_after = v9_dsp.compute_competing_balance_db(vb_placed, inst_used, sr, eval_mask)
     return (
         master,
         lead_placed,
@@ -365,9 +378,18 @@ def run_v9_automix_for_song(
             else:
                 tempo_bpm, n_beats = estimate_tempo_bpm(inst_raw, SR)
 
+            from mix_automation.v9 import perceptual_controller as _v9_pc_init
+
             inst_work = v8_chain.prepare_inst(inst_raw, SR, log)
             space_probe = v9_dsp.analyze_backing_space(inst_work, SR, tempo_bpm, profile=base_profile)
-            profile = adapt_profile_for_backing_density(base_profile, space_probe.density_01)
+            backing_dyn = _v9_pc_init.measure_backing_dynamic_tightness(inst_work, SR)
+            use_dyn_tight = float(base_profile.perceptual_closed_loop) >= 0.5
+            profile = adapt_profile_for_backing_density(
+                base_profile,
+                space_probe.density_01,
+                backing_tightness_01=(backing_dyn["tightness_01"] if use_dyn_tight else None),
+            )
+            log.add({"stage": "backing_dynamic_tightness", "plugin": None, **backing_dyn})
             if explicit_keys:
                 profile = validate_v9_profile(replace(profile, **explicit_keys))
             space_plan = v9_dsp.analyze_backing_space(inst_work, SR, tempo_bpm, profile=profile)
@@ -437,7 +459,14 @@ def run_v9_automix_for_song(
             from mix_automation.v9 import perceptual_metrics as v9_pm
             from mix_automation.v9.slice_lab import add_shared_backing_room_glue
 
+            from mix_automation.v9 import macro_polish as v9_mp
+
             use_cl = float(profile.perceptual_closed_loop) >= 0.5
+            v9_mp_tgt = (
+                v9_mp.clean_post_chain_target_kvi_lu(space_plan.density_01)
+                if use_cl
+                else float(space_plan.vocal_target_offset_lu)
+            )
             lead_base_openloop = lead_base.copy()
             cl_report: dict[str, Any] = {"enabled": use_cl}
 
@@ -484,7 +513,7 @@ def run_v9_automix_for_song(
                     inst_work,
                     SR,
                     backing_density=space_plan.density_01,
-                    target_k_vi_lu=space_plan.vocal_target_offset_lu,
+                    target_k_vi_lu=v9_mp_tgt,
                     voice=voice,
                 )
                 cl_report["tonal_glimpse_eq"] = eq_cl_info
@@ -645,6 +674,35 @@ def run_v9_automix_for_song(
                                     float(ins.meta["fx_fader_db"]) + float(delta_db), 2
                                 )
 
+            # Phase-2E: Post-assembly joint perceptual polish (1:1 live fader/send parity)
+            polish_lvl_delta_lu = 0.0
+            if use_cl and AblationFlags.from_stage(target_stage).enable_space:
+                sends_base, polish_lvl_delta_lu, mp_info = v9_mp.solve_post_assembly_joint_polish(
+                    lead_base,
+                    sends_base,
+                    inst_unmasked,
+                    SR,
+                    target_k_vi_lu=v9_mp_tgt,
+                    backing_density=space_plan.density_01,
+                    harmony_stereo=harmony_dry_sum if aux_tracks else None,
+                )
+                cl_report["post_assembly_joint_polish"] = mp_info
+                log.add({"stage": "v9_13_post_assembly_joint_polish", "plugin": None, **mp_info})
+                ch_by_send_mp = {
+                    "doubler": v9_chain.CH_FX_DOUBLER,
+                    "room": v9_chain.CH_FX_ROOM,
+                    "plate": v9_chain.CH_FX_PLATE,
+                    "delay": v9_chain.CH_FX_DELAY,
+                }
+                for sk, d_db in (mp_info.get("per_send_delta_db") or {}).items():
+                    fx_ch = ch_by_send_mp.get(sk)
+                    if fx_ch and abs(float(d_db)) > 0.02:
+                        for ins in collector.inserts:
+                            if ins.channel == fx_ch and "fx_fader_db" in ins.meta:
+                                ins.meta["fx_fader_db"] = round(
+                                    float(ins.meta["fx_fader_db"]) + float(d_db), 2
+                                )
+
             master, lead_placed, inst_used, sends_placed, mix_stats, bal_stats = _render_stage_mix(
                 lead_base,
                 mask,
@@ -659,6 +717,7 @@ def run_v9_automix_for_song(
                 rack=rack,
                 collector=collector,
                 harmony_dry_stereo=harmony_dry_sum if aux_tracks else None,
+                vocal_offset_delta_lu=polish_lvl_delta_lu,
             )
 
             ablation_files: dict[str, str] = {}

@@ -1,4 +1,4 @@
-"""Standalone GPU worker executed inside `.venv_fxenc` to extract Fx-Encoder++ embeddings.
+r"""Standalone GPU worker executed inside `.venv_fxenc` to extract Fx-Encoder++ embeddings.
 
 Uses the verified local compatibility recipe (sys.argv cleared before laion-clap import,
 torch safe globals for numpy scalar/dtype, 44.1 kHz stereo input, model loaded once on GPU).
@@ -40,19 +40,57 @@ from fxencoder_plusplus import load_model  # noqa: E402
 TARGET_SR = 44100
 
 
+def _find_ffmpeg() -> str:
+    import shutil
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    winget = Path(
+        r"C:\Users\user\AppData\Local\Microsoft\WinGet\Packages"
+        r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1.2-full_build\bin\ffmpeg.exe"
+    )
+    if winget.exists():
+        return str(winget)
+    raise FileNotFoundError("ffmpeg not found for non-WAV decoding")
+
+
 def _load_stereo_44k(path: Path) -> np.ndarray:
-    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    arr = x.T
-    if arr.shape[0] == 1:
-        arr = np.vstack([arr, arr])
-    elif arr.shape[0] > 2:
-        arr = arr[:2]
-    if int(sr) != TARGET_SR:
-        gcd = int(np.gcd(int(sr), TARGET_SR))
-        arr = signal.resample_poly(
-            arr, TARGET_SR // gcd, int(sr) // gcd, axis=-1
-        ).astype(np.float32)
-    return arr.astype(np.float32, copy=False)
+    if path.suffix.lower() in (".wav", ".flac", ".ogg"):
+        x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        arr = x.T
+        if arr.shape[0] == 1:
+            arr = np.vstack([arr, arr])
+        elif arr.shape[0] > 2:
+            arr = arr[:2]
+        if int(sr) != TARGET_SR:
+            gcd = int(np.gcd(int(sr), TARGET_SR))
+            arr = signal.resample_poly(
+                arr, TARGET_SR // gcd, int(sr) // gcd, axis=-1
+            ).astype(np.float32)
+        return arr.astype(np.float32, copy=False)
+
+    import subprocess
+
+    cmd = [
+        _find_ffmpeg(),
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ar",
+        str(TARGET_SR),
+        "-ac",
+        "2",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=True)
+    raw = np.frombuffer(proc.stdout, dtype=np.float32)
+    return raw.reshape(-1, 2).T.astype(np.float32, copy=False)
 
 
 def _select_active_chunks(
@@ -87,6 +125,20 @@ def _select_active_chunks(
     return [stereo[:, s0 : s0 + win] for s0 in picked_starts]
 
 
+def _rms_match_chunk(chunk: np.ndarray, target_rms_db: float = -16.0) -> np.ndarray:
+    """Loudness-match chunk RMS so FX similarity compares tone/space/dynamics, not master LUFS."""
+    rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2) + 1e-18))
+    cur_db = 20.0 * np.log10(rms + 1e-18)
+    if cur_db < -60.0:
+        return chunk
+    g = 10.0 ** (float(np.clip(target_rms_db - cur_db, -18.0, 18.0)) / 20.0)
+    y = chunk.astype(np.float64) * g
+    pk = float(np.max(np.abs(y)))
+    if pk > 0.95:
+        y *= 0.95 / pk
+    return y.astype(np.float32)
+
+
 def _extract_embedding(
     model: object,
     device: str,
@@ -95,8 +147,11 @@ def _extract_embedding(
     text_query: str | None = None,
     chunk_s: float = 10.0,
     max_chunks: int = 4,
+    normalize_rms: bool = True,
 ) -> list[float]:
     chunks = _select_active_chunks(stereo, chunk_s=chunk_s, max_chunks=max_chunks)
+    if normalize_rms:
+        chunks = [_rms_match_chunk(c) for c in chunks]
     vecs: list[np.ndarray] = []
     with torch.no_grad():
         for ch in chunks:

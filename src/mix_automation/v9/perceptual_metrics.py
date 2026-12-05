@@ -480,8 +480,28 @@ def _select_active_stereo_chunks(
     return [stereo[:, s0 : s0 + win] for s0 in picked]
 
 
-def try_audiobox_aesthetics(master_wav: Path | None) -> dict[str, Any]:
-    """Optional hook for Meta Audiobox Aesthetics (bypasses torchcodec via soundfile tensors)."""
+def _loudness_match_stereo(
+    stereo: np.ndarray, sr: int, target_lufs: float = -14.0
+) -> np.ndarray:
+    """Normalize stereo audio to `target_lufs` (K-weighted) so neural scores ignore master LUFS."""
+    x = np.asarray(stereo, dtype=np.float64)
+    kw = v8_dsp.k_weight(x, sr)
+    cur = v8_dsp.lufs_ungated(float(np.sum(np.mean(kw**2, axis=1))))
+    if not np.isfinite(cur) or cur < -65.0:
+        return stereo.astype(np.float32)
+    y = x * (10.0 ** (float(np.clip(target_lufs - cur, -18.0, 18.0)) / 20.0))
+    pk = float(np.max(np.abs(y)))
+    if pk > 0.95:
+        y = y * (0.95 / pk)
+    return y.astype(np.float32)
+
+
+def try_audiobox_aesthetics(
+    master_wav: Path | None,
+    *,
+    loudness_match_lufs: float | None = -14.0,
+) -> dict[str, Any]:
+    """Optional hook for Meta Audiobox Aesthetics (-14 LUFS loudness-matched by default)."""
     global _AUDIOBOX_PREDICTOR  # noqa: PLW0603
     if master_wav is None or not Path(master_wav).exists():
         return {"available": False, "reason": "no_master_wav"}
@@ -501,8 +521,29 @@ def try_audiobox_aesthetics(master_wav: Path | None) -> dict[str, Any]:
         elif stereo.shape[0] > 2:
             stereo = stereo[:2]
         chunks = _select_active_stereo_chunks(stereo, int(sr), chunk_s=15.0, max_chunks=3)
-        batch = [{"wav": torch.from_numpy(ch.copy()), "sample_rate": int(sr)} for ch in chunks]
-        outs = _AUDIOBOX_PREDICTOR.forward(batch)
+        if loudness_match_lufs is not None:
+            chunks = [
+                _loudness_match_stereo(c, int(sr), float(loudness_match_lufs)) for c in chunks
+            ]
+        # audiobox_aesthetics expects key "path" (accepting a Tensor + sample_rate);
+        # if a build insists on str path + torchaudio.load, fall back to a soundfile shim.
+        batch_t = [{"path": torch.from_numpy(ch.copy()), "sample_rate": int(sr)} for ch in chunks]
+        try:
+            outs = _AUDIOBOX_PREDICTOR.forward(batch_t)
+        except Exception:  # noqa: BLE001
+            import torchaudio
+
+            orig_load = torchaudio.load
+
+            def _sf_load(uri: Any, *_a: Any, **_kw: Any) -> tuple[Any, int]:
+                d_arr, s_r = sf.read(str(uri), dtype="float32", always_2d=True)
+                return torch.from_numpy(d_arr.T.copy()), int(s_r)
+
+            torchaudio.load = _sf_load  # type: ignore[assignment]
+            try:
+                outs = _AUDIOBOX_PREDICTOR.forward([{"path": str(master_wav)}])
+            finally:
+                torchaudio.load = orig_load
         keys = sorted(outs[0].keys())
         avg = {k: round(float(np.mean([float(o[k]) for o in outs])), 4) for k in keys}
         return {"available": True, "chunks": len(chunks), **avg}

@@ -19,8 +19,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.12.3"
-V9_VERSION_TAG = "v9_12_3"
+V9_VERSION = "v9.13.0"
+V9_VERSION_TAG = "v9_13_0"
 
 
 class V9Stage(str, Enum):
@@ -250,9 +250,19 @@ def density_blend_factor(density_01: float) -> float:
     return float(min(1.0, max(0.0, (float(density_01) - 0.30) / 0.45)))
 
 
-def adapt_profile_for_backing_density(profile: V9Profile, density_01: float) -> V9Profile:
-    """Scale dense-rock defaults smoothly down for ballads/mid-pop while preserving Eva at 1.0."""
-    t = density_blend_factor(density_01)
+def adapt_profile_for_backing_density(
+    profile: V9Profile,
+    density_01: float,
+    *,
+    backing_tightness_01: float | None = None,
+) -> V9Profile:
+    """Scale dense-rock defaults smoothly by backing density + measured physical tightness."""
+    eff_density = (
+        float(0.55 * float(density_01) + 0.45 * float(backing_tightness_01))
+        if backing_tightness_01 is not None
+        else float(density_01)
+    )
+    t = density_blend_factor(eff_density)
     if t >= 0.99:
         return profile
 

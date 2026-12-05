@@ -710,3 +710,58 @@ def calibrate_spatial_drr_iacc(
         "before_iacc_gap_mid": sp0["iacc_gap_mid"],
         "after_iacc_gap_mid": sp1["iacc_gap_mid"],
     }
+
+# ---- 5. Physical Backing Dynamic Tightness (Band Crest + Short-Term LRA)
+
+
+def measure_backing_dynamic_tightness(
+    inst_stereo: np.ndarray,
+    sr: int,
+) -> dict[str, float]:
+    """Measure backing physical compression tightness from competing-band crest & 400 ms LRA.
+
+    Decouples vocal compressor adaptation from tempo alone: a slow wall-of-sound rock ballad
+    scores high tightness, while a fast sparse acoustic track scores low tightness.
+    """
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    inst_m = np.mean(inst, axis=0) if inst.ndim == 2 else inst
+    n = len(inst_m)
+    if n < sr:
+        return {
+            "inst_comp_crest_db": 11.5,
+            "inst_lra_400ms_db": 6.5,
+            "tightness_01": 0.5,
+        }
+
+    # Competing vocal band (300-4000 Hz)
+    bp = pm._safe_bandpass(inst_m, 300.0, 4000.0, sr)
+    hop20 = max(128, round(0.02 * sr))
+    nf20 = max(1, n // hop20)
+    e20 = np.mean(bp[: nf20 * hop20].reshape(nf20, hop20) ** 2, axis=1)
+    db20 = 10.0 * np.log10(e20 + EPS)
+    peak_db = float(np.percentile(db20, 96))
+    act20 = db20 >= (peak_db - 24.0)
+    if int(np.count_nonzero(act20)) < 10:
+        act20 = np.ones(nf20, dtype=bool)
+
+    act_samp = np.repeat(act20, hop20)[:n]
+    bp_act = bp[: len(act_samp)][act_samp]
+    rms = float(np.sqrt(np.mean(bp_act**2) + EPS))
+    pk995 = float(np.percentile(np.abs(bp_act), 99.5))
+    crest_db = float(20.0 * np.log10((pk995 + EPS) / (rms + EPS)))
+
+    # 400 ms K-weighted loudness range across active backing frames
+    ki = v8_dsp.k_weight(np.stack([inst_m, inst_m]), sr)[0]
+    ki20 = np.mean(ki[: nf20 * hop20].reshape(nf20, hop20) ** 2, axis=1)
+    k400 = 10.0 * np.log10(ndimage.uniform_filter1d(ki20, size=20, mode="nearest") + EPS)
+    lra_db = float(np.percentile(k400[act20], 90) - np.percentile(k400[act20], 10))
+
+    # Map crest [14.5 -> 9.0 dB] & LRA [10.0 -> 3.0 dB] to tightness [0.0 -> 1.0]
+    c_score = float(np.clip((14.5 - crest_db) / 5.5, 0.0, 1.0))
+    l_score = float(np.clip((10.0 - lra_db) / 7.0, 0.0, 1.0))
+    tightness = float(np.clip(0.55 * c_score + 0.45 * l_score, 0.0, 1.0))
+    return {
+        "inst_comp_crest_db": round(crest_db, 2),
+        "inst_lra_400ms_db": round(lra_db, 2),
+        "tightness_01": round(tightness, 3),
+    }

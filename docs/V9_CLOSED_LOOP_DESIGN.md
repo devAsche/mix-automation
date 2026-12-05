@@ -1,13 +1,10 @@
-# v9.12.3 設計書: 閉ループ EQ の最終配置基準化・倍音衝突のレベル不変化・Audiobox/FxEnc 修正
+# v9.13.0 設計書: ステイルマスク配置バグ修正・合算後統合ポリッシュ・音量揃え事前学習評価
 
-## v9.12.3 での 4 つの重要修正（`v9_perceptual_audit_3.md` 実測からの発見）
-
-1. **閉ループ EQ の「未配置レベル計測バグ」修正（`perceptual_controller.py` / `engine.py`）**:
-   - v9.12.0〜v9.12.1 では、`solve_closed_loop_tonal_glimpse_eq` が最終バランス配置（心做し `-3.38 dB`）より**前**の `+3.08 LU` 状態で `GlmpHi` を測っていたため、「すでに `0.47` と高い」と誤認して上中域の明瞭度補正を `0.0 dB` でスキップし、最終配置後に `0.359` まで落ちていました。
-   - `target_k_vi_lu=space_plan.vocal_target_offset_lu` へ仮配置した状態で `GlmpHi`・`MUR(int)` を評価するよう修正し、奥へ引っ込めた状態でも粒立ちと歌詞の抜けが確保されるようにしました。
-2. **倍音衝突アンマスキングのレベル不変化（`harmonic_collision_mid_unmask`）**:
-   - v9.12.0〜v9.12.1 では声とオケの絶対レベル差により `mean_gr_900_4400_db = 0.103 dB` とほとんど効いていませんでした。フレームごとに帯域内平均パワーで正規化してから衝突度 `sqrt(Pk * Pm) / (0.5*(Pk+Pm))` を算出する方式へ改め、未配置レベル差に左右されず衝突倍音だけを的確に整理できるようにしました。
-3. **Meta Audiobox Aesthetics の `torchcodec` エラー回避（`perceptual_metrics.py`）**:
-   - ファイルパス渡し（内部で `torchaudio.load` → `torchcodec` 要求）をやめ、`soundfile` で読み込んだ最大 3 本の 15 秒アクティブ窓テンソル（`{"wav": tensor, "sample_rate": sr}`）を直接渡して平均化する形へ変更。追加パッケージ不要で動作します。
-4. **Sony Fx-Encoder++ のプロ比較拡張（`fx_encoder_bridge.py` / `audit_v9_metrics.py`）**:
-   - 従来の `.wav` 限定検索を `.wav` / `.flac` へ広げ、さらに `data/references/` のプロ 2mix 音源とも `Master.wav` を比較できるようにしました。なお、エバ（高密度ロック）の `VocalBus` にバラードの `VocalBus` を直接近づけるのは異ジャンル比較で逆効果になるため、`Master` 対プロ 2mix 群および同系統プロ曲との比較で評価します。
+## v9.13.0 の 3 つの進化
+1. **配置段階のステイルマスク（`+1.1 LU` ズレ）バグの修正（`engine.py` / `dsp.py` / `config.py`）**:
+   - 従来の `_render_stage_mix` は、コンプ・距離制御・EQ よりも**前**の生ボーカルから作った `active_mask` を使って `solve_vocal_balance_gain_db` と `Vocal Bus Glue` を較正していたため、心做しのようなダイナミックレンジの大きいバラードでは目標 `-0.30 LU` に対して実着地が `+0.81〜+1.01 LU` へ `+1.1 LU` もズレていました。
+   - `perceptual_closed_loop >= 0.5` では処理後の `lead_base` から最新 `active_mask` を取り直すように修正し、目標曲線も耳で好評だった実着地水準（バラード約 `+0.62 LU`・ミドル約 `+0.85 LU`・高密度ロック約 `+1.37 LU`）へ整合させました。
+2. **合算後ジョイント・マクロポリッシュ（`src/mix_automation/v9/macro_polish.py`）**:
+   - リード・ハモリ・空間リターンをすべて合算した**実 Vocal Bus** に対して、厳格な安全幅（レベル `±0.65 dB`・空間 `±1.8 dB`）の中で `GlmpHi` / `MUR(int)` / `DRR` / `IACC_gap(M)` の残差を同時に整え、結果を Studio One のライブフェーダーへ 1:1 反映します。
+3. **事前学習モデル評価のラウドネス正規化（`perceptual_metrics.py` / `fxenc_worker.py` / `fx_encoder_bridge.py`）**:
+   - `v9_perceptual_audit_5.md` で判明した「音圧の高い旧マスター（`-8.7 LUFS`）が音圧の低いバラード（`-10.1 LUFS`）より `Audiobox PQ` や `Fx-Encoder++` で高く出てしまう問題」を解消するため、両モデルへの入力窓を評価直前にラウドネス揃え（`-14 LUFS` / `-16 dB RMS`）するよう統一しました。

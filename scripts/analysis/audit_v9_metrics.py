@@ -1,4 +1,4 @@
-"""Read-only perceptual, physical, Audiobox Aesthetics & Fx-Encoder++ audit for v9 renders.
+r"""Read-only perceptual, physical, Audiobox Aesthetics & Fx-Encoder++ audit for v9 renders.
 
 Scans rendered v9 output directories (zero modification to DSP or existing files), computes
 upward-masking MUR, Glimpse Ratio, tonal balance percentiles, harmonic collision, band-wise
@@ -173,6 +173,14 @@ def _attach_fx_encoder_scores(rows: list[dict[str, Any]]) -> dict[str, Any]:
         eva_ms_key = "anchor_eva_ms"
         reqs.append({"key": eva_ms_key, "path": eva_def_ms})
 
+    if not pro_stems and fx_bridge.DEFAULT_PRO_STEMS_DIR.exists():
+        sample_files = [
+            p.relative_to(fx_bridge.DEFAULT_PRO_STEMS_DIR).as_posix()
+            for p in sorted(fx_bridge.DEFAULT_PRO_STEMS_DIR.rglob("*"))
+            if p.is_file()
+        ][:5]
+        if sample_files:
+            print(f"  [info] roformer_stems sample files: {sample_files}", flush=True)
     print(
         f"Running Fx-Encoder++ batch ({len(reqs)} items: "
         f"{len(pro_stems)} pro vocals, {len(pro_masters)} pro 2mixes)...",
@@ -250,7 +258,7 @@ def _render_markdown_table(
         ab_ok = [
             r for r in rows if (r["metrics"].get("audiobox_aesthetics") or {}).get("available")
         ]
-        lines.extend(["", "## Pretrained: Meta Audiobox Aesthetics", ""])
+        lines.extend(["", "## Pretrained: Meta Audiobox Aesthetics (-14 LUFS Matched)", ""])
         if ab_ok:
             lines.extend(
                 [
@@ -280,7 +288,8 @@ def _render_markdown_table(
         lines.extend(
             [
                 "",
-                f"## Pretrained: Sony Fx-Encoder++ (ProVocals={n_pv}, Pro2mix={n_pm})",
+                f"## Pretrained: Sony Fx-Encoder++ (RMS-Matched, "
+                f"ProVocals={n_pv}, Pro2mix={n_pm})",
                 "",
             ]
         )
