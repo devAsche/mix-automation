@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, signal
 
 from mix_automation.config.plugin_registry import get_plugin_map
 from mix_automation.dsp.vst3_adapter import configure_rx10_voice_denoise, set_vst3_param_strict
@@ -401,6 +401,170 @@ def extract_unbroken_phrase_clips(
                 )
             )
     return all_clips
+
+
+def _rbj_peaking_sos(freq_hz: float, gain_db: float, q: float, sr: int) -> np.ndarray:
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * min(float(freq_hz), 0.45 * sr) / float(sr)
+    cw = float(np.cos(w0))
+    alpha = float(np.sin(w0)) / (2.0 * max(float(q), 0.1))
+    b = np.array([1.0 + alpha * a, -2.0 * cw, 1.0 - alpha * a], dtype=np.float64)
+    den = np.array([1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a], dtype=np.float64)
+    return (np.concatenate([b, den]) / den[0])[None, :]
+
+
+def _rbj_high_shelf_sos(freq_hz: float, gain_db: float, q: float, sr: int) -> np.ndarray:
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * min(float(freq_hz), 0.45 * sr) / float(sr)
+    cw = float(np.cos(w0))
+    sw = float(np.sin(w0))
+    alpha = sw / (2.0 * max(float(q), 0.1))
+    t = 2.0 * np.sqrt(a) * alpha
+    b0 = a * ((a + 1.0) + (a - 1.0) * cw + t)
+    b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cw)
+    b2 = a * ((a + 1.0) + (a - 1.0) * cw - t)
+    a0 = (a + 1.0) - (a - 1.0) * cw + t
+    a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw)
+    a2 = (a + 1.0) - (a - 1.0) * cw - t
+    return (np.array([b0, b1, b2, a0, a1, a2], dtype=np.float64) / a0)[None, :]
+
+
+def _measure_stem_upper_rel_db(audio: np.ndarray, sr: int) -> tuple[float, float] | None:
+    """Measure active-frame (1.6-4 kHz, 4-12 kHz) energy relative to 200-1600 Hz vocal body."""
+    x = np.asarray(audio, dtype=np.float64)
+    hop = max(64, int(0.05 * sr))
+    nf = len(x) // hop
+    if nf < 12:
+        return None
+    fr = np.sqrt(np.mean(x[: nf * hop].reshape(nf, hop) ** 2, axis=1))
+    pk = float(np.max(fr))
+    if pk < 1e-5:
+        return None
+    act = fr > (pk * 0.05)
+    if int(np.count_nonzero(act)) < 16:
+        return None
+    seg = x[: nf * hop].reshape(nf, hop)[act].ravel()
+    nper = min(4096, len(seg))
+    freqs, psd = signal.welch(seg, fs=sr, nperseg=nper)
+    body = float(np.sum(psd[(freqs >= 200.0) & (freqs < 1600.0)])) + 1e-20
+    um = float(np.sum(psd[(freqs >= 1600.0) & (freqs < 4000.0)])) + 1e-20
+    hi = float(np.sum(psd[(freqs >= 4000.0) & (freqs < 12000.0)])) + 1e-20
+    return float(10.0 * np.log10(um / body)), float(10.0 * np.log10(hi / body))
+
+
+def match_same_role_stem_tonal_balance(
+    pre_audios: list[np.ndarray],
+    clips: list[StemPhraseClip],
+    sr: int,
+    *,
+    strength: float = 0.75,
+    deadband_db: float = 2.0,
+    max_cut_db: float = 3.8,
+    max_boost_db: float = 1.8,
+) -> tuple[list[np.ndarray], dict[str, Any]]:
+    """Gently tame extreme upper-band tonal outliers among multi-take main stems of the SAME role.
+
+    - Leaves cleanly recorded uniform takes (within +-deadband_db) 100% untouched (0.0 dB).
+    - Never matches quiet verses against belted choruses (only compares within the same role;
+      uses song-wide main median as 3rd tie-breaker when a role has exactly 2 stems).
+    - Operates directly on `pre_audios` so Studio One 5.5 `lead_stem_XX_pre.wav` matches 1:1.
+    """
+    st = float(np.clip(strength, 0.0, 1.0))
+    if st <= 0.02 or len(pre_audios) < 2 or not clips:
+        return list(pre_audios), {"enabled": False, "adjusted": []}
+
+    # Determine each stem's dominant section role by total clip duration
+    dur_by_stem_role: dict[int, dict[str, float]] = {}
+    for c in clips:
+        d_s = max(0.0, float(c.end_s) - float(c.start_s))
+        dur_by_stem_role.setdefault(c.stem_index, {})
+        dur_by_stem_role[c.stem_index][c.role] = dur_by_stem_role[c.stem_index].get(c.role, 0.0) + d_s
+
+    meas: dict[int, tuple[float, float]] = {}
+    role_of_stem: dict[int, str] = {}
+    for idx0, audio in enumerate(pre_audios):
+        s_idx = idx0 + 1
+        r_map = dur_by_stem_role.get(s_idx)
+        if not r_map:
+            continue
+        m = _measure_stem_upper_rel_db(audio, sr)
+        if m is None:
+            continue
+        meas[s_idx] = m
+        role_of_stem[s_idx] = max(r_map, key=lambda r: r_map[r])
+
+    if len(meas) < 2:
+        return list(pre_audios), {"enabled": False, "adjusted": []}
+
+    song_med_um = float(np.median([v[0] for v in meas.values()]))
+    song_med_hi = float(np.median([v[1] for v in meas.values()]))
+
+    by_role: dict[str, list[int]] = {}
+    for s_idx, rname in role_of_stem.items():
+        by_role.setdefault(rname, []).append(s_idx)
+
+    out_audios = [np.asarray(a, dtype=np.float32) for a in pre_audios]
+    adjusted_rows: list[dict[str, Any]] = []
+
+    for rname, s_idxs in sorted(by_role.items()):
+        if len(s_idxs) < 2:
+            continue
+        ums = [meas[i][0] for i in s_idxs]
+        his = [meas[i][1] for i in s_idxs]
+        if len(s_idxs) == 2:
+            ref_um = float(np.median([ums[0], ums[1], song_med_um]))
+            ref_hi = float(np.median([his[0], his[1], song_med_hi]))
+        else:
+            ref_um = float(np.median(ums))
+            ref_hi = float(np.median(his))
+
+        for s_idx in s_idxs:
+            cur_um, cur_hi = meas[s_idx]
+            ex_um = cur_um - ref_um
+            ex_hi = cur_hi - ref_hi
+            g_um = 0.0
+            if abs(ex_um) > deadband_db:
+                g_um = float(
+                    np.clip(
+                        -st * (ex_um - np.sign(ex_um) * deadband_db),
+                        -max_cut_db,
+                        max_boost_db,
+                    )
+                )
+            g_hi = 0.0
+            if abs(ex_hi) > deadband_db:
+                g_hi = float(
+                    np.clip(
+                        -st * (ex_hi - np.sign(ex_hi) * deadband_db),
+                        -max_cut_db,
+                        max_boost_db,
+                    )
+                )
+            if abs(g_um) < 0.30 and abs(g_hi) < 0.30:
+                continue
+            y = out_audios[s_idx - 1].astype(np.float64)
+            if abs(g_um) >= 0.30:
+                y = signal.sosfilt(_rbj_peaking_sos(2600.0, g_um, 0.95, sr), y)
+            if abs(g_hi) >= 0.30:
+                y = signal.sosfilt(_rbj_high_shelf_sos(4500.0, g_hi, 0.707, sr), y)
+            out_audios[s_idx - 1] = y.astype(np.float32)
+            adjusted_rows.append(
+                {
+                    "stem_index": s_idx,
+                    "role": rname,
+                    "um_excess_db": round(ex_um, 2),
+                    "hi_excess_db": round(ex_hi, 2),
+                    "applied_um_2k6_db": round(g_um, 2),
+                    "applied_hi_shelf_4k5_db": round(g_hi, 2),
+                }
+            )
+
+    return out_audios, {
+        "enabled": True,
+        "strength": round(st, 2),
+        "deadband_db": round(float(deadband_db), 2),
+        "adjusted": adjusted_rows,
+    }
 
 
 def build_role_inputs_from_clips(

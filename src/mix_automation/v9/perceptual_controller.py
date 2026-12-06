@@ -78,6 +78,36 @@ def _peak_excess_hz_in_band(
     return float(freqs[sel][int(np.argmax(ratio_sm))])
 
 
+def _band_10ms_peak_percentiles_dbfs(
+    x_mono: np.ndarray,
+    fc_hz: float,
+    q: float,
+    sr: int,
+    fmask: np.ndarray,
+) -> tuple[float, float, float]:
+    """Measure active-region (p50, p75, p90) 10 ms peak dBFS inside a peaking band."""
+    bw = float(fc_hz) / max(float(q), 0.25)
+    lo = max(80.0, float(fc_hz) - 0.5 * bw)
+    hi = min(0.45 * sr, float(fc_hz) + 0.5 * bw)
+    bp = np.abs(pm._safe_bandpass(np.asarray(x_mono, dtype=np.float64), lo, hi, sr))
+    n = len(bp)
+    sm = pm._active_sample_mask_from_frames(fmask, n)
+    hop = max(64, int(0.01 * sr))
+    nf = n // hop
+    if nf < 12:
+        return -30.0, -24.0, -19.0
+    sm10 = np.mean(sm[: nf * hop].reshape(nf, hop), axis=1) > 0.5
+    pk_db = 20.0 * np.log10(np.max(bp[: nf * hop].reshape(nf, hop), axis=1) + EPS)
+    if int(np.count_nonzero(sm10)) >= 8:
+        act = pk_db[sm10]
+    else:
+        act = pk_db[pk_db > (float(np.max(pk_db)) - 35.0)]
+    if len(act) < 6:
+        return -30.0, -24.0, -19.0
+    p50, p75, p90 = np.percentile(act, [50, 75, 90])
+    return float(p50), float(p75), float(p90)
+
+
 # ---- 1. Closed-Loop Post-Chain Tonal & Glimpse Polish EQ (live Persistent Q)
 
 
@@ -92,6 +122,7 @@ def solve_closed_loop_tonal_glimpse_eq(
     max_lowmid_boost_db: float = 1.6,
     max_glimpse_boost_db: float = 1.8,
     max_glimpse_cut_db: float = 1.2,
+    adaptive_dyn_guard: bool = True,
     n_iters: int = 3,
     voice: str = ceq.DEFAULT_VOICE,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, Any]]:
@@ -221,12 +252,19 @@ def solve_closed_loop_tonal_glimpse_eq(
         )
         idx += 1
 
-    # Dynamic high/upper-mid guards tame loud belted climaxes without dulling quiet verses
+    # Dynamic high/upper-mid guards tame loud belted climaxes without dulling quiet verses.
+    # Measure 10 ms band peaks on `y` (actual work-level signal entering Persistent Q in Python & S1).
+    p50_3k, p75_3k, p90_3k = _band_10ms_peak_percentiles_dbfs(y, 3250.0, 2.2, sr, fmask)
+    p50_5k, p75_5k, p90_5k = _band_10ms_peak_percentiles_dbfs(y, 5400.0, 1.35, sr, fmask)
+    dyn_harsh_thr = round(float(np.clip(p75_3k - 1.5, -28.0, -14.0)), 1) if adaptive_dyn_guard else -21.0
+    dyn_high_thr = round(float(np.clip(p75_5k - 2.0, -30.0, -15.0)), 1) if adaptive_dyn_guard else -22.5
+    surge_3k = p90_3k - p50_3k
+    surge_5k = p90_5k - p50_5k
+
     dyn_guard_db = 0.0
-    if float(tc1["uppermid_p90_spike_db"]) > 4.8:
-        dyn_guard_db = round(
-            float(np.clip((float(tc1["uppermid_p90_spike_db"]) - 4.5) * 0.55, 0.8, 2.2)), 2
-        )
+    if float(tc1["uppermid_p90_spike_db"]) > 4.8 or (adaptive_dyn_guard and surge_3k > 8.5):
+        base_r = max((float(tc1["uppermid_p90_spike_db"]) - 4.5) * 0.55, (surge_3k - 7.0) * 0.45 if adaptive_dyn_guard else 0.0)
+        dyn_guard_db = round(float(np.clip(base_r, 0.8, 3.2 if adaptive_dyn_guard else 2.2)), 2)
         bands.append(
             {
                 "band": idx,
@@ -239,9 +277,9 @@ def solve_closed_loop_tonal_glimpse_eq(
                 "placement": "Stereo",
                 "extra": {
                     "dynamic": True,
-                    "threshold": -21.0,
+                    "threshold": dyn_harsh_thr,
                     "dynamic_range": dyn_guard_db,
-                    "ratio": 2.5,
+                    "ratio": 3.0 if adaptive_dyn_guard else 2.5,
                     "attack": 6.0,
                     "release": 65.0,
                 },
@@ -252,8 +290,16 @@ def solve_closed_loop_tonal_glimpse_eq(
     # Dynamic 5.4 kHz air-belt guard prevents late-chorus bright vocal detachment
     air_spread = float((tc1.get("bands_vi_percentiles") or {}).get("air", {}).get("spread_db", 0.0))
     dyn_high_belt_db = 0.0
-    if air_spread > 18.0 or float(tc1["uppermid_p90_spike_db"]) > 5.5:
-        dyn_high_belt_db = round(float(np.clip((air_spread - 15.0) * 0.12, 1.2, 2.4)), 2)
+    if (
+        air_spread > 18.0
+        or float(tc1["uppermid_p90_spike_db"]) > 5.5
+        or (adaptive_dyn_guard and surge_5k > 8.5)
+    ):
+        base_hi = max(
+            (air_spread - 15.0) * 0.12,
+            (surge_5k - 6.5) * 0.50 if adaptive_dyn_guard else 0.0,
+        )
+        dyn_high_belt_db = round(float(np.clip(base_hi, 1.2, 3.5 if adaptive_dyn_guard else 2.4)), 2)
         bands.append(
             {
                 "band": idx,
@@ -266,9 +312,9 @@ def solve_closed_loop_tonal_glimpse_eq(
                 "placement": "Stereo",
                 "extra": {
                     "dynamic": True,
-                    "threshold": -22.5,
+                    "threshold": dyn_high_thr,
                     "dynamic_range": dyn_high_belt_db,
-                    "ratio": 2.4,
+                    "ratio": 3.0 if adaptive_dyn_guard else 2.4,
                     "attack": 5.0,
                     "release": 70.0,
                 },
@@ -282,7 +328,10 @@ def solve_closed_loop_tonal_glimpse_eq(
         "glimpse_hz": round(glmp_hz, 1),
         "glimpse_gain_db": round(um_gain, 2),
         "dyn_harsh_guard_db": dyn_guard_db,
+        "dyn_harsh_thr_dbfs": dyn_harsh_thr,
         "dyn_high_belt_guard_db": dyn_high_belt_db,
+        "dyn_high_belt_thr_dbfs": dyn_high_thr,
+        "adaptive_dyn_guard": bool(adaptive_dyn_guard),
         "before_lm_um_p50_db": tc0["lowmid_p50_excess_vs_uppermid_db"],
         "after_lm_um_p50_db": tc1["lowmid_p50_excess_vs_uppermid_db"],
         "before_glmp_hi": mg0["glimpse_ratio_3db_hi"],

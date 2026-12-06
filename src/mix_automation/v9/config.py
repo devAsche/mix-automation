@@ -19,8 +19,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.14.1"
-V9_VERSION_TAG = "v9_14_1"
+V9_VERSION = "v9.14.2"
+V9_VERSION_TAG = "v9_14_2"
 
 
 class V9Stage(str, Enum):
@@ -144,6 +144,9 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "tier1_verse_bias_lu": (-1.5, 0.5),
     "tier1_prechorus_bias_lu": (-1.0, 0.5),
     "cl_eq_lowmid_max_boost_db": (0.0, 2.5),
+    # v9.14.2 reversible temporal/stem tonal continuity & adaptive dynamic high guard
+    "stem_tonal_match_strength": (0.0, 1.0),
+    "dyn_high_guard_adaptive": (0.0, 1.0),
     # Master bus & integrated vocal balance target (active K-LUFS vocal - inst)
     "vocal_target_offset_lu": (-2.0, 3.0),
     "master_sat_amount": (0.0, 1.2),
@@ -245,6 +248,8 @@ class V9Profile:
     tier1_verse_bias_lu: float = -0.55
     tier1_prechorus_bias_lu: float = -0.25
     cl_eq_lowmid_max_boost_db: float = 1.6
+    stem_tonal_match_strength: float = 0.75
+    dyn_high_guard_adaptive: float = 1.0
 
     # 8. Deeper vocal placement + cohesive 2mix bus glue
     vocal_target_offset_lu: float = 0.85

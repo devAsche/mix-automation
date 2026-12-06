@@ -517,6 +517,7 @@ def run_v9_automix_for_song(
                     backing_density=space_plan.density_01,
                     target_k_vi_lu=v9_mp_tgt,
                     max_lowmid_boost_db=float(profile.cl_eq_lowmid_max_boost_db),
+                    adaptive_dyn_guard=(float(profile.dyn_high_guard_adaptive) >= 0.5),
                     voice=voice,
                 )
                 cl_report["tonal_glimpse_eq"] = eq_cl_info
@@ -787,9 +788,10 @@ def run_v9_automix_for_song(
             _write(out_dir / "stems" / f"wet_{k}.wav", w, SR, "FLOAT")
 
         lead_stem_manifest: list[dict[str, Any]] = []
-        if len(ind_mains) >= 2 and ind_pre_audios is not None and sec_bundle.get("multi_stem_lead"):
+        export_pre_audios = sec_bundle.get("matched_pre_audios") or ind_pre_audios
+        if len(ind_mains) >= 2 and export_pre_audios is not None and sec_bundle.get("multi_stem_lead"):
             stem_clips = sec_bundle.get("lead_stem_clips") or []
-            for s_obj, s_pre in zip(ind_mains, ind_pre_audios, strict=True):
+            for s_obj, s_pre in zip(ind_mains, export_pre_audios, strict=True):
                 swav = out_dir / "stems" / f"lead_stem_{s_obj.index:02d}_pre.wav"
                 _write(swav, s_pre, SR, "FLOAT")
                 s_clips = [

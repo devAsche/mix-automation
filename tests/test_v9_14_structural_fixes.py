@@ -151,3 +151,61 @@ def test_v9_14_1_reversibility_drr_tier1_arc_and_lowmid_restore():
     )
     assert info_141["targets"]["drr_db"] > info_140["targets"]["drr_db"] + 1.5
     assert info_141["after"]["drr_db"] > info_140["after"]["drr_db"] + 0.8
+
+
+def test_v9_14_2_same_role_stem_tonal_match_leaves_clean_takes_untouched_and_tames_outlier():
+    from mix_automation.v9.lead_stems import StemPhraseClip, match_same_role_stem_tonal_balance
+
+    n = 4 * SR
+    t = np.arange(n) / SR
+    body = 0.14 * np.sin(2.0 * np.pi * 420.0 * t) + 0.10 * np.sin(2.0 * np.pi * 900.0 * t)
+    normal = (body + 0.03 * np.sin(2.0 * np.pi * 2600.0 * t) + 0.01 * np.sin(2.0 * np.pi * 5800.0 * t)).astype(np.float32)
+    bright_outlier = (body + 0.09 * np.sin(2.0 * np.pi * 2600.0 * t) + 0.05 * np.sin(2.0 * np.pi * 5800.0 * t)).astype(np.float32)
+
+    clips_clean = [
+        StemPhraseClip(1, "main1", "chorus", 0.0, 4.0, 0.0, "c1"),
+        StemPhraseClip(2, "main2", "chorus", 0.0, 4.0, 0.0, "c2"),
+        StemPhraseClip(3, "main3", "chorus", 0.0, 4.0, 0.0, "c3"),
+    ]
+    out_clean, info_clean = match_same_role_stem_tonal_balance([normal, normal, normal], clips_clean, SR)
+    assert info_clean["enabled"] is True
+    assert info_clean["adjusted"] == []
+    assert np.allclose(out_clean[0], normal)
+
+    # One bright outlier among 3 chorus stems -> ONLY stem 3 is gently trimmed, stems 1 & 2 untouched
+    out_mix, info_mix = match_same_role_stem_tonal_balance([normal, normal, bright_outlier], clips_clean, SR)
+    assert len(info_mix["adjusted"]) == 1
+    assert info_mix["adjusted"][0]["stem_index"] == 3
+    assert info_mix["adjusted"][0]["applied_um_2k6_db"] < -1.0
+    assert info_mix["adjusted"][0]["applied_hi_shelf_4k5_db"] < -1.0
+    assert np.allclose(out_mix[0], normal)
+    assert np.allclose(out_mix[1], normal)
+
+    # Reversibility: strength=0.0 disables matching completely
+    out_off, info_off = match_same_role_stem_tonal_balance(
+        [normal, normal, bright_outlier], clips_clean, SR, strength=0.0
+    )
+    assert info_off["enabled"] is False
+    assert np.allclose(out_off[2], bright_outlier)
+
+
+def test_v9_14_2_adaptive_dyn_high_guard_tracks_signal_level_and_is_reversible():
+    rng = np.random.default_rng(919)
+    n = 6 * SR
+    t = np.arange(n) / SR
+    quiet_voc = (0.04 * np.sin(2.0 * np.pi * 320.0 * t) + 0.015 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
+    quiet_voc[4 * SR :] += (0.06 * np.sin(2.0 * np.pi * 3250.0 * t[4 * SR :]) + 0.04 * np.sin(2.0 * np.pi * 5400.0 * t[4 * SR :])).astype(np.float32)
+    inst_m = (rng.standard_normal(n) * 0.025).astype(np.float32)
+    inst = np.stack([inst_m, inst_m])
+
+    _, _, d_adapt = pc.solve_closed_loop_tonal_glimpse_eq(
+        quiet_voc, inst, SR, backing_density=0.45, adaptive_dyn_guard=True
+    )
+    _, _, d_fixed = pc.solve_closed_loop_tonal_glimpse_eq(
+        quiet_voc, inst, SR, backing_density=0.45, adaptive_dyn_guard=False
+    )
+    assert d_fixed["dyn_harsh_thr_dbfs"] == -21.0
+    assert d_fixed["dyn_high_belt_thr_dbfs"] == -22.5
+    assert d_adapt["adaptive_dyn_guard"] is True
+    assert -30.0 <= d_adapt["dyn_high_belt_thr_dbfs"] <= -15.0
+    assert d_adapt["dyn_high_belt_thr_dbfs"] != -22.5

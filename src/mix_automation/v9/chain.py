@@ -1579,6 +1579,7 @@ def v9_lead_sculpt_and_comp(
     from mix_automation.v9.lead_stems import (
         build_role_inputs_from_clips,
         extract_unbroken_phrase_clips,
+        match_same_role_stem_tonal_balance,
     )
 
     pmap = get_plugin_map()
@@ -1613,12 +1614,26 @@ def v9_lead_sculpt_and_comp(
     )
     lead_stem_clips: list[Any] = []
     role_inputs: dict[str, np.ndarray] = {}
+    matched_pre_audios: list[np.ndarray] | None = None
+    stem_tonal_match_info: dict[str, Any] = {"enabled": False, "adjusted": []}
     if multi_stem_lead and individual_main_stems and individual_pre_audios:
         lead_stem_clips = extract_unbroken_phrase_clips(
             individual_main_stems, individual_pre_audios, role_rows, sr
         )
+        matched_pre_audios = list(individual_pre_audios)
+        if (
+            float(getattr(profile, "perceptual_closed_loop", 0.0)) >= 0.5
+            and float(getattr(profile, "stem_tonal_match_strength", 0.0)) > 0.02
+        ):
+            matched_pre_audios, stem_tonal_match_info = match_same_role_stem_tonal_balance(
+                matched_pre_audios,
+                lead_stem_clips,
+                sr,
+                strength=float(profile.stem_tonal_match_strength),
+            )
+            log.add({"stage": "lead_stem_tonal_match", "plugin": None, **stem_tonal_match_info})
         role_inputs = build_role_inputs_from_clips(
-            individual_pre_audios, lead_stem_clips, active_roles, n, sr
+            matched_pre_audios, lead_stem_clips, active_roles, n, sr
         )
         active_with_clips = [r for r in active_roles if any(c.role == r for c in lead_stem_clips)]
         if active_with_clips:
@@ -1908,6 +1923,8 @@ def v9_lead_sculpt_and_comp(
         "par_comp_wet": par_comp_info.get("wet"),
         "multi_stem_lead": multi_stem_lead,
         "lead_stem_clips": lead_stem_clips,
+        "matched_pre_audios": matched_pre_audios,
+        "stem_tonal_match": stem_tonal_match_info,
     }
     return lead_with_par, primary_eq_cfg, role_rows, sec_bal_rows, section_bundle
 
