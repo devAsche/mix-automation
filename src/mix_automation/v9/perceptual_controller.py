@@ -89,6 +89,7 @@ def solve_closed_loop_tonal_glimpse_eq(
     backing_density: float = 0.5,
     target_k_vi_lu: float | None = None,
     max_lowmid_cut_db: float = 3.5,
+    max_lowmid_boost_db: float = 1.6,
     max_glimpse_boost_db: float = 1.8,
     max_glimpse_cut_db: float = 1.2,
     n_iters: int = 3,
@@ -137,9 +138,14 @@ def solve_closed_loop_tonal_glimpse_eq(
     tc0 = pm.compute_tonal_percentiles_and_collision(x_eval0, inst_m, sr, fmask)
     mg0 = pm.compute_masking_and_glimpse(x_eval0, inst_m, sr, fmask)
 
-    lm_hz = float(
-        np.clip(_peak_excess_hz_in_band(x0, inst_m, sr, fmask, 240.0, 520.0, 340.0), 250.0, 500.0)
-    )
+    if float(tc0["lowmid_p50_excess_vs_uppermid_db"]) < -2.2 and max_lowmid_boost_db > 0.05:
+        lm_hz = 310.0
+    else:
+        lm_hz = float(
+            np.clip(
+                _peak_excess_hz_in_band(x0, inst_m, sr, fmask, 240.0, 520.0, 340.0), 250.0, 500.0
+            )
+        )
     t_dens = density_blend_factor(backing_density)
     glmp_hz = round(2900.0 + 400.0 * t_dens, 1)  # 2.9 kHz ballad -> 3.3 kHz dense rock
     target_lm_um = -0.15
@@ -156,13 +162,15 @@ def solve_closed_loop_tonal_glimpse_eq(
         glmp_hi = float(mg["glimpse_ratio_3db_hi"])
         spike = float(tc["uppermid_p90_spike_db"])
 
-        # Step 1: Trim low-mid bloat whenever LM-UM(p50) > +0.4 dB
+        # Step 1: Trim low-mid bloat (> +0.4 dB) or gently restore thin low-mid deficit (< -2.2 dB)
         d_lm = 0.0
         if lm_ex > 0.4:
             d_lm = -0.75 * (lm_ex - target_lm_um)
+        elif lm_ex < -2.2 and max_lowmid_boost_db > 0.05:
+            d_lm = 0.55 * (-1.2 - lm_ex)
         elif lm_ex < -1.8 and lm_gain < -0.3:
             d_lm = 0.50 * (-1.2 - lm_ex)
-        lm_gain = float(np.clip(lm_gain + d_lm, -max_lowmid_cut_db, 0.0))
+        lm_gain = float(np.clip(lm_gain + d_lm, -max_lowmid_cut_db, max_lowmid_boost_db))
 
         # Step 2: Gently lift/tame upper-mid glimpse clarity (guarding against extreme spikes)
         d_um = 0.0
@@ -182,7 +190,7 @@ def solve_closed_loop_tonal_glimpse_eq(
 
     bands: list[dict[str, Any]] = []
     idx = 1
-    if lm_gain <= -0.35:
+    if abs(lm_gain) >= 0.35:
         bands.append(
             {
                 "band": idx,
@@ -443,6 +451,10 @@ def calm_two_tier_distance_control(
     max_phrase_boost_db: float = 2.0,
     deadband_db: float = 1.0,
     max_slew_db_per_s: float = 2.0,
+    quiet_bias_lu: float = -0.85,
+    verse_bias_lu: float = -0.55,
+    prechorus_bias_lu: float = -0.25,
+    chorus_bias_lu: float = 0.35,
 ) -> tuple[np.ndarray, dict[str, list[tuple[float, float]]], dict[str, Any]]:
     """Stabilize song distance smoothly without fader chattering or pause-reset pumping.
 
@@ -525,11 +537,13 @@ def calm_two_tier_distance_control(
             ot = str(row.get("orig_type") or row.get("mix_role") or "verse")
             rn = str(row.get("mix_role") or "verse")
             if ot == "quiet":
-                bias = -0.45
+                bias = float(quiet_bias_lu)
             elif rn == "verse":
-                bias = -0.20
+                bias = float(verse_bias_lu)
+            elif rn == "prechorus":
+                bias = float(prechorus_bias_lu)
             elif rn == "chorus":
-                bias = +0.35
+                bias = float(chorus_bias_lu)
             else:
                 bias = 0.0
             off = float(

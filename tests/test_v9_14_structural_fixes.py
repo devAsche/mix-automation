@@ -80,3 +80,74 @@ def test_v9_14_tucked_post_chain_target_kvi_and_dynamic_high_belt_guard():
     assert diag["dyn_high_belt_guard_db"] >= 1.2
     dyn_freqs = [b["frequency_hz"] for b in cfg["bands"] if b["extra"].get("dynamic")]
     assert 5400.0 in dyn_freqs
+
+
+def test_v9_14_1_reversibility_drr_tier1_arc_and_lowmid_restore():
+    # Exact v9.14.0 behavior remains 100% restorable via V9Profile overrides
+    p_141 = V9Profile()
+    p_140 = load_v9_profile(
+        overrides={
+            "polish_drr_ballad_db": 12.8,
+            "polish_drr_rock_db": 15.2,
+            "tier1_quiet_bias_lu": -0.45,
+            "tier1_verse_bias_lu": -0.20,
+            "tier1_prechorus_bias_lu": 0.0,
+            "cl_eq_lowmid_max_boost_db": 0.0,
+        }
+    )
+    assert p_141.polish_drr_ballad_db > p_140.polish_drr_ballad_db + 1.5
+    assert p_141.tier1_verse_bias_lu < p_140.tier1_verse_bias_lu - 0.25
+    assert p_140.cl_eq_lowmid_max_boost_db == 0.0
+
+    # Thin/bright vocal (LM-UM << -2.2 dB) receives bounded low-mid body restore when enabled
+    rng = np.random.default_rng(515)
+    n = 4 * SR
+    t = np.arange(n) / SR
+    thin_voc = (
+        0.015 * np.sin(2.0 * np.pi * 320.0 * t) + 0.14 * np.sin(2.0 * np.pi * 2800.0 * t)
+    ).astype(np.float32)
+    inst_m = (
+        0.10 * np.sin(2.0 * np.pi * 320.0 * t)
+        + 0.03 * np.sin(2.0 * np.pi * 2800.0 * t)
+        + 0.01 * rng.standard_normal(n)
+    ).astype(np.float32)
+    inst = np.stack([inst_m, inst_m])
+
+    _, _cfg_on, d_on = pc.solve_closed_loop_tonal_glimpse_eq(
+        thin_voc, inst, SR, backing_density=0.45, max_lowmid_boost_db=1.6
+    )
+    _, _cfg_off, d_off = pc.solve_closed_loop_tonal_glimpse_eq(
+        thin_voc, inst, SR, backing_density=0.45, max_lowmid_boost_db=0.0
+    )
+    assert d_on["lowmid_gain_db"] >= 0.8
+    assert d_on["after_lm_um_p50_db"] > d_on["before_lm_um_p50_db"] + 0.5
+    assert d_off["lowmid_gain_db"] == 0.0
+
+    # Macro polish DRR target follows the explicit ballad/rock bounds cleanly
+    lead = (0.12 * np.sin(2.0 * np.pi * 260.0 * t)).astype(np.float32)
+    sends = {
+        "room": rng.standard_normal((2, n)).astype(np.float32) * 0.014,
+        "plate": rng.standard_normal((2, n)).astype(np.float32) * 0.011,
+    }
+    _, _, info_141 = mp.solve_post_assembly_joint_polish(
+        lead,
+        sends,
+        inst,
+        SR,
+        target_k_vi_lu=0.20,
+        backing_density=0.45,
+        target_drr_ballad_db=p_141.polish_drr_ballad_db,
+        target_drr_rock_db=p_141.polish_drr_rock_db,
+    )
+    _, _, info_140 = mp.solve_post_assembly_joint_polish(
+        lead,
+        sends,
+        inst,
+        SR,
+        target_k_vi_lu=0.20,
+        backing_density=0.45,
+        target_drr_ballad_db=p_140.polish_drr_ballad_db,
+        target_drr_rock_db=p_140.polish_drr_rock_db,
+    )
+    assert info_141["targets"]["drr_db"] > info_140["targets"]["drr_db"] + 1.5
+    assert info_141["after"]["drr_db"] > info_140["after"]["drr_db"] + 0.8

@@ -15,3 +15,22 @@
    - `measure_backing_dynamic_tightness` を曲全体ではなく上位 40% 高エネルギーフレーム（サビ相当）の 300–4000 Hz クレスト＋250 ms ローカル変動幅へ改め、落ちサビが静かな曲でコンプが不当に緩むバグを解消しました。クリッパーはオフのまま、`rcomp1/2`・並列 `CLA-76`・`micro_level` を胴体密度が保てる水準へ整えています。
 5. **オク上ハモリ（`super_octave`）専用ロール化とハモリ 13 dB 暴れ修正（`harmony.py`）**:
    - `+9 st` 以上を `super_octave` へ分離（HPF `420 Hz`・LPF `3800 Hz`・`2.5 kHz -2.2 dB`・`-14.5 dB / N`）し、リードのハイを汚さない構造にしました。あわせてハモリのプリ正規化を P56 基準、フェーダー較正を共通アクティブ区間の上位 50% K 重みエネルギー基準へ改め、トラック間の 13 dB 暴れを防いでいます。
+
+## v9.14.1 追加修正（23 曲バッチ監査＋`渇愛論Ⅱ` 実聴で露出した 5 件の構造修正）
+### 可逆性（`v9.14.0` への完全復元）
+- `V9Profile.perceptual_closed_loop = 0.0` による `v9.11.0` 開ループ復元に加え、以下の 6 パラメータを `v9.14.0` 値へ上書きすることで `v9.14.0` 相当の空間・距離・EQ 挙動へ即座に戻せます:
+  - `polish_drr_ballad_db=12.8`, `polish_drr_rock_db=15.2`（`v9.14.1` 既定: `14.6` / `16.8`）
+  - `tier1_quiet_bias_lu=-0.45`, `tier1_verse_bias_lu=-0.20`, `tier1_prechorus_bias_lu=0.0`（`v9.14.1` 既定: `-0.85` / `-0.55` / `-0.25`）
+  - `cl_eq_lowmid_max_boost_db=0.0`（`v9.14.1` 既定: `1.6`）
+
+### 修正内容
+1. **Soothe2 VST3 `depth` 負値レンジ修正（`vst3_adapter.py` / `chain.py`）**:
+   - 実機計測により `Soothe2` の VST3 `depth` パラメータは `[-18.0, +18.0]`（`-18.0` = `0.0 dB` 無処理、`0.0` = 既に 50% 相当で約 `0.60 dB` 減衰）であることが判明。探索下限 `0.1` が 23/23 曲非収束の直接原因だったため、探索レンジを `[-14.0, +6.0]`（ディエッサー用途は `[-14.0, +8.0]`）へ広げ、`vst3_adapter.py` のクリップ下限も `-18.0` へ修正しました。
+2. **Vocal Bus Glue の K-LUFS エネルギー基準ユニティ補償（`chain.py`）**:
+   - `_calibrate_vca` がフレーム dB の算術平均（`gr_db`）でメイクアップ量を決めていたため、ダイナミクスの大きい曲（例: `Amo_Henceforth`）ではエネルギー平均の K-LUFS 減衰と最大 `+1.1 LU` 乖離し、配置・監査値・A/B メロの相対浮きに影響していました。アクティブ区間のステレオ K 重みエネルギー減衰でユニティ補償するよう改めています。
+3. **Macro Polish の目標 DRR 引き上げ（`config.py` / `macro_polish.py` / `engine.py`）**:
+   - `tgt_drr` を `12.8..15.2 dB` から `14.6..16.8 dB` へ引き上げ（`V9Profile` で可逆指定可能）、`渇愛論Ⅱ` および 23 曲全体で起きていた過剰ウェット化（`DRR 13.7..14.4 dB`）を解消しました。
+4. **Tier 1 距離制御の A/B メロ対サビ段差の復元（`config.py` / `perceptual_controller.py` / `engine.py`）**:
+   - `quiet / verse / prechorus / chorus` のバイアスを `-0.85 / -0.55 / -0.25 / +0.35 LU` へ拡張（`V9Profile` で可逆指定可能）し、静かな A/B メロがサビと同じ距離へ張り付く現象を緩和しました。
+5. **`LM-UM(p50)` 不足側の対称ガードと `mix_parallel_glue` 量子化許容幅（`perceptual_controller.py` / `chain.py`）**:
+   - `LM-UM(p50) < -2.2 dB` の極端に細く明るい曲に対し、`310 Hz` 付近で最大 `+1.6 dB`（`cl_eq_lowmid_max_boost_db` で可逆）の胴体復元を追加。また Softube VCA の `1.0 dB` 整数ステップ量子化に合わせて `mix_parallel_glue` の収束許容幅を `tol=0.35` へ調整しました。

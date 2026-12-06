@@ -492,9 +492,25 @@ def _calibrate_vca(
     makeup_db = 0.0
     out_audio = cal.audio
     if apply_unity_makeup and cal.measured > 0.05:
-        # Measure true end-to-end gain drop (including plugin neutral insertion loss!)
-        # so Vocal Bus Glue output matches input at 0.0 dB and never skews placement/audit.
-        true_drop_db = float(v8_dsp.gr_db(x, cal.audio, mask, sr))
+        # Measure true end-to-end active stereo K-LUFS drop (matches solve_vocal_balance_gain_db
+        # & perceptual_audit energy weighting, avoiding +1 LU drift on dynamic vocals).
+        from mix_automation.v9 import perceptual_metrics as _v9_pm
+
+        x2 = np.asarray(x, dtype=np.float64)
+        x2 = np.stack([x2, x2]) if x2.ndim == 1 else x2
+        y2 = np.asarray(cal.audio, dtype=np.float64)
+        y2 = np.stack([y2, y2]) if y2.ndim == 1 else y2
+        n_m = min(x2.shape[1], y2.shape[1])
+        sm = _v9_pm._active_sample_mask_from_frames(mask, n_m)
+        if int(np.count_nonzero(sm)) >= sr // 8:
+            kx = v8_dsp.k_weight(x2[:, :n_m], sr)
+            ky = v8_dsp.k_weight(y2[:, :n_m], sr)
+            true_drop_db = float(
+                v8_dsp.lufs_ungated(float(np.sum(np.mean(kx[:, sm] ** 2, axis=1))))
+                - v8_dsp.lufs_ungated(float(np.sum(np.mean(ky[:, sm] ** 2, axis=1))))
+            )
+        else:
+            true_drop_db = float(v8_dsp.gr_db(x, cal.audio, mask, sr))
         raw_mk = true_drop_db if np.isfinite(true_drop_db) else float(cal.measured)
         makeup_db = float(np.clip(raw_mk, 0.0, 12.0))
         set_vst3_param_strict(plug, "output_db", round(makeup_db, 2))
@@ -924,10 +940,10 @@ def _run_resonance_tamer_slot(
         soothe_render,
         lambda y_: v8_chain.band_attenuation_db(x, y_, sr, mask, (2200.0, 12000.0)),
         tgt,
-        0.1,
-        4.5,
-        iters=5,
-        tol=0.10,
+        -14.0,
+        6.0,
+        iters=6,
+        tol=0.08,
     )
     set_vst3_param_strict(plug, "depth", float(cal.value))
     rec["params"] = v8_chain._changed(before, plug)
@@ -1012,8 +1028,9 @@ def _run_deesser_slot(
             soothe_render,
             lambda y_: v8_chain.band_attenuation_db(x, y_, sr, sib, v8_chain._DEESS_BAND),
             profile.deess_target_db,
-            0.4,
-            5.5,
+            -14.0,
+            8.0,
+            iters=6,
         )
         set_vst3_param_strict(plug, "depth", float(cal.value))
     else:
@@ -2638,6 +2655,7 @@ def v9_master_bus(
                     profile.master_glue_gr_db,
                     -32.0,
                     -6.0,
+                    tol=0.35,
                 )
                 glue_comp_db = float(cal.value)
                 glue_gr = float(cal.measured)

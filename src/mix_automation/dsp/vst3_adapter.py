@@ -438,7 +438,7 @@ def configure_soothe2_precision(
     set_vst3_param_strict(plug, "delta", False)
     set_vst3_param_strict(plug, "mix", 100.0)
     set_vst3_param_strict(plug, "mode", mode)
-    set_vst3_param_strict(plug, "depth", float(np.clip(depth, 0.2, 8.0)))
+    set_vst3_param_strict(plug, "depth", float(np.clip(depth, -18.0, 12.0)))
     set_vst3_param_strict(plug, "sharpness", float(np.clip(sharpness, 2.0, 9.0)))
     set_vst3_param_strict(plug, "selectivity", float(np.clip(selectivity, 1.5, 8.5)))
     set_vst3_param_strict(plug, "attack", float(np.clip(attack, 0.0, 10.0)))

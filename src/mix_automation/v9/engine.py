@@ -455,11 +455,10 @@ def run_v9_automix_for_song(
             )
 
             from mix_automation.v9 import harmony as v9_harmony
+            from mix_automation.v9 import macro_polish as v9_mp
             from mix_automation.v9 import perceptual_controller as v9_pc
             from mix_automation.v9 import perceptual_metrics as v9_pm
             from mix_automation.v9.slice_lab import add_shared_backing_room_glue
-
-            from mix_automation.v9 import macro_polish as v9_mp
 
             use_cl = float(profile.perceptual_closed_loop) >= 0.5
             v9_mp_tgt = (
@@ -480,6 +479,9 @@ def run_v9_automix_for_song(
                     sec_bundle.get("role_faders_db", {}),
                     SR,
                     tempo_bpm=tempo_bpm,
+                    quiet_bias_lu=float(profile.tier1_quiet_bias_lu),
+                    verse_bias_lu=float(profile.tier1_verse_bias_lu),
+                    prechorus_bias_lu=float(profile.tier1_prechorus_bias_lu),
                 )
                 cl_report["distance_stabilizer"] = stab_info
                 log.add({"stage": "v9_12_closed_loop_distance", "plugin": None, **stab_info})
@@ -514,6 +516,7 @@ def run_v9_automix_for_song(
                     SR,
                     backing_density=space_plan.density_01,
                     target_k_vi_lu=v9_mp_tgt,
+                    max_lowmid_boost_db=float(profile.cl_eq_lowmid_max_boost_db),
                     voice=voice,
                 )
                 cl_report["tonal_glimpse_eq"] = eq_cl_info
@@ -659,6 +662,8 @@ def run_v9_automix_for_song(
                     target_k_vi_lu=v9_mp_tgt,
                     backing_density=space_plan.density_01,
                     harmony_stereo=harmony_dry_sum if aux_tracks else None,
+                    target_drr_ballad_db=float(profile.polish_drr_ballad_db),
+                    target_drr_rock_db=float(profile.polish_drr_rock_db),
                 )
                 cl_report["post_assembly_joint_polish"] = mp_info
                 log.add({"stage": "v9_13_post_assembly_joint_polish", "plugin": None, **mp_info})

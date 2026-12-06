@@ -41,6 +41,8 @@ def solve_post_assembly_joint_polish(
     harmony_stereo: np.ndarray | None = None,
     max_level_delta_db: float = 0.45,
     max_wet_delta_db: float = 2.8,
+    target_drr_ballad_db: float = 14.6,
+    target_drr_rock_db: float = 16.8,
 ) -> tuple[dict[str, np.ndarray], float, dict[str, Any]]:
     """Close residual post-assembly drift on intelligibility (GlmpHi/MUR) and space (DRR/IACC)."""
     n = min(len(lead_base), inst_unmasked.shape[1])
@@ -82,7 +84,9 @@ def solve_post_assembly_joint_polish(
     t_dens = density_blend_factor(backing_density)
     tgt_glmp_hi = 0.38 + 0.08 * t_dens  # 0.38 ballad -> 0.46 dense rock
     tgt_mur_int = 0.32 + 0.05 * t_dens  # 0.32 ballad -> 0.37 dense rock
-    tgt_drr = 12.8 + 2.4 * t_dens       # 12.8 dB ballad -> 15.2 dB dense rock
+    tgt_drr = float(target_drr_ballad_db) + (
+        float(target_drr_rock_db) - float(target_drr_ballad_db)
+    ) * t_dens
 
     mg0 = before_suite["masking_glimpse"]
     sp0 = before_suite["spatial_integration"]
