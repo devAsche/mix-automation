@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(r"C:\MIX_automation")
 STUDIO_ONE_EXE = Path(r"C:\Program Files\PreSonus\Studio One 5\Studio One.exe")
 DEFAULT_TEMPLATE_SONG = PROJECT_ROOT / "data" / "templates" / "test20261124" / "test20261124.song"
 DEFAULT_PROFILES_JSON = PROJECT_ROOT / "profiles" / "pro_target_profiles.json"
-ENGINES = ("v7", "v8", "v9")
+ENGINES = ("v7", "v8", "v9", "v10")
 
 
 @app.command()
@@ -243,6 +243,20 @@ def mix_song(
             help="v9: synthesize chord-safe Nectar 3 harmonies & clean HPF sub-octave into Harmony Bus when song has no recorded harmonies",
         ),
     ] = False,
+    v10_fast_comp: Annotated[
+        bool,
+        typer.Option(
+            "--v10-fast-comp",
+            help="v10: use Softube VCA instead of Waves RComp/UAD LA-2A for faster testing",
+        ),
+    ] = False,
+    v10_export_s1: Annotated[
+        bool,
+        typer.Option(
+            "--v10-export-s1",
+            help="v10: also export an editable 1:1 Studio One 5.5 .song",
+        ),
+    ] = False,
     inst: Annotated[
         Path | None,
         typer.Option(
@@ -269,8 +283,8 @@ def mix_song(
     if engine not in ENGINES:
         console.print(f"[red]Unknown --engine '{engine}'. Choose one of: {', '.join(ENGINES)}[/red]")
         raise typer.Exit(code=2)
-    if (inst is not None or stem or bpm is not None) and engine != "v9":
-        console.print("[red]--inst / --stem / --bpm are only supported with --engine v9.[/red]")
+    if (inst is not None or stem or bpm is not None) and engine not in ("v9", "v10"):
+        console.print("[red]--inst / --stem / --bpm are only supported with --engine v9 or v10.[/red]")
         raise typer.Exit(code=2)
     stem_roles: dict[Path, str] = {}
     for item in stem or []:
@@ -279,6 +293,37 @@ def mix_song(
             console.print(f"[red]--stem expects ROLE=PATH, got {item!r}[/red]")
             raise typer.Exit(code=2)
         stem_roles[Path(path_s.strip())] = role.strip()
+
+    if engine == "v10":
+        from mix_automation.v10 import run_v10_automix_for_song
+
+        v10_report = run_v10_automix_for_song(
+            song_folder=song_folder,
+            output_root=output_root,
+            fast_comp=v10_fast_comp,
+            export_s1=v10_export_s1,
+            inst_file=inst,
+            stem_roles=stem_roles or None,
+            tempo_bpm_override=bpm,
+        )
+        vg = v10_report["veto_gate"]
+        m = vg["metrics"]
+        verdict_color = "green" if vg["passed"] else "red"
+        verdict_str = vg.get("verdict") or ("PASS" if vg["passed"] else "VETO")
+        console.print(f"\n[bold {verdict_color}]v10 ({v10_report['version']}) Auto-MIX Complete -- Veto Gate: {verdict_str}[/bold {verdict_color}]")
+        console.print(f"  Output dir : [cyan]{v10_report['output_dir']}[/cyan]")
+        console.print(f"  Master WAV : [cyan]{v10_report['master_wav']}[/cyan]")
+        console.print(
+            f"  Metrics    : canonical V-I {m['canonical_vi_lu']} LU | "
+            f"IACC gap {m['iacc_gap_mid']} | 200ms spread {m['vi_200ms_p90_p10_lu']} LU | "
+            f"loud breaths {m['loud_breath_count']} | master {v10_report['master']['master_lufs']} LUFS"
+        )
+        if vg["violations"]:
+            console.print(f"  [yellow]Violations ({len(vg['violations'])}):[/yellow] " + ", ".join(v["code"] for v in vg["violations"]))
+        if "studio_one_export" in v10_report:
+            s1 = v10_report["studio_one_export"]
+            console.print(f"  Studio One : [cyan]{s1['song']}[/cyan] (issues: {len(s1['check_issues'])})")
+        return
 
     if engine == "v9":
         from mix_automation.v9 import parse_role_overrides, run_v9_automix_for_song
