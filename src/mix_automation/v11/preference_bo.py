@@ -186,20 +186,26 @@ def propose_next_pair(
     rng = np.random.default_rng(seed + len(records) * 17)
     base = prior_intent or V11MacroIntent()
 
-    # Round 1: High-contrast diagnostic pair (neutral baseline vs deeper + tighter compression)
-    # so the user immediately hears a meaningful musical contrast on the very first listen!
+    # Round 1:
+    # - If prior_intent is already learned (non-neutral from previous songs), pit the learned
+    #   cross-song preference directly against the neutral 0.0 baseline (true blind generalization test!).
+    # - If starting fresh (neutral prior), pit neutral baseline against deeper + tighter compression.
     if len(records) == 0:
+        neutral = V11MacroIntent()
         cand_a = base
-        cand_b = V11MacroIntent(
-            depth_offset_db=float(np.clip(base.depth_offset_db - 1.0, -2.5, 2.0)),
-            compression_tightness=float(np.clip(base.compression_tightness + 0.55, -1.0, 1.0)),
-            tonal_warmth=float(np.clip(base.tonal_warmth + 0.35, -1.0, 1.0)),
-            presence_clarity=base.presence_clarity,
-            saturation_drive=base.saturation_drive,
-            space_amount=float(np.clip(base.space_amount - 0.15, -1.0, 1.0)),
-            space_brightness=float(np.clip(base.space_brightness - 0.20, -1.0, 1.0)),
-            distance_lock_strength=float(np.clip(base.distance_lock_strength + 0.15, 0.0, 1.0)),
-        )
+        if float(np.linalg.norm(base.to_vector() - neutral.to_vector())) >= 0.25:
+            cand_b = neutral
+        else:
+            cand_b = V11MacroIntent(
+                depth_offset_db=float(np.clip(base.depth_offset_db - 1.0, -2.5, 2.0)),
+                compression_tightness=float(np.clip(base.compression_tightness + 0.55, -1.0, 1.0)),
+                tonal_warmth=float(np.clip(base.tonal_warmth + 0.35, -1.0, 1.0)),
+                presence_clarity=base.presence_clarity,
+                saturation_drive=base.saturation_drive,
+                space_amount=float(np.clip(base.space_amount - 0.15, -1.0, 1.0)),
+                space_brightness=float(np.clip(base.space_brightness - 0.20, -1.0, 1.0)),
+                distance_lock_strength=float(np.clip(base.distance_lock_strength + 0.15, 0.0, 1.0)),
+            )
         return cand_a, cand_b
 
     gp, X, _comps = _build_gp_from_history(records)
@@ -216,9 +222,10 @@ def propose_next_pair(
     global_pts = rng.uniform(0.0, 1.0, size=(n_global, len(MACRO_AXES)))
     pool = np.vstack([local_pts, global_pts])
 
-    # Filter out candidates too close to the champion so the pair is audibly distinguishable
+    # Filter out candidates too close to the champion so every round has a clearly audible contrast
+    min_dist = 0.36 if len(records) < 4 else 0.26
     dists = np.linalg.norm(pool - x_best[None, :], axis=1)
-    valid = dists >= 0.18
+    valid = dists >= min_dist
     pool = pool[valid] if np.any(valid) else pool
 
     # Acquisition: UCB + uncertainty bonus (maximizes Expected Utility of Best Option)
@@ -443,8 +450,10 @@ function updateCmd() {{
   const reasons = [...document.querySelectorAll('#tagBox input:checked')].map(i => i.value).join(',');
   const memo = document.getElementById('memo').value.replace(/"/g, "'");
   const sessDir = {json.dumps(str(session_dir.resolve()))};
+  const rPart = reasons ? ` --reasons "${{reasons}}"` : '';
+  const mPart = memo ? ` --memo "${{memo}}"` : '';
   document.getElementById('cmdOut').textContent =
-    `mix-auto v11-ab-record "${{sessDir}}" --winner ${{chosen}} --reasons "${{reasons}}" --memo "${{memo}}" --next`;
+    `mix-auto v11-ab-record "${{sessDir}}" --winner ${{chosen}}${{rPart}}${{mPart}} --next`;
 }}
 syncVolumes();
 </script>
