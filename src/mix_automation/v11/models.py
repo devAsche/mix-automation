@@ -1,0 +1,286 @@
+"""Core data models for MIX Automation v11."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import numpy as np
+
+# Canonical 8-dimensional macro intent axis definitions: (name, low, high, default, label_ja)
+MACRO_AXES: tuple[tuple[str, float, float, float, str], ...] = (
+    ("depth_offset_db", -2.5, 2.0, 0.0, "奥行き・基準距離オフセット (dB)"),
+    ("compression_tightness", -1.0, 1.0, 0.0, "コンプ内圧・密度"),
+    ("tonal_warmth", -1.0, 1.0, 0.0, "声質の暖かさ (対オケ傾斜)"),
+    ("presence_clarity", -1.0, 1.0, 0.0, "中域プレゼンスの芯"),
+    ("saturation_drive", -1.0, 1.0, 0.0, "倍音サチュレーション傾向"),
+    ("space_amount", -1.0, 1.0, 0.0, "空間の馴染み量"),
+    ("space_brightness", -1.0, 1.0, 0.0, "空間の明るさ (対オケ拡散音場)"),
+    ("distance_lock_strength", 0.0, 1.0, 0.65, "距離感ロック追従の強さ"),
+)
+
+
+@dataclass(frozen=True)
+class V11MacroIntent:
+    """8 interpretable continuous macro controls for human-in-the-loop optimization."""
+
+    depth_offset_db: float = 0.0
+    compression_tightness: float = 0.0
+    tonal_warmth: float = 0.0
+    presence_clarity: float = 0.0
+    saturation_drive: float = 0.0
+    space_amount: float = 0.0
+    space_brightness: float = 0.0
+    distance_lock_strength: float = 0.65
+
+    def to_vector(self) -> np.ndarray:
+        """Map to normalized [0, 1]^8 vector for Pairwise GP."""
+        vals = []
+        for name, lo, hi, _default, _lbl in MACRO_AXES:
+            v = float(getattr(self, name))
+            vals.append(float(np.clip((v - lo) / max(hi - lo, 1e-9), 0.0, 1.0)))
+        return np.asarray(vals, dtype=np.float64)
+
+    @classmethod
+    def from_vector(cls, vec: np.ndarray) -> V11MacroIntent:
+        """Construct from normalized [0, 1]^8 vector."""
+        arr = np.asarray(vec, dtype=np.float64).ravel()
+        if arr.size != len(MACRO_AXES):
+            raise ValueError(f"Expected {len(MACRO_AXES)} macro dimensions, got {arr.size}")
+        kwargs: dict[str, float] = {}
+        for idx, (name, lo, hi, _default, _lbl) in enumerate(MACRO_AXES):
+            u = float(np.clip(arr[idx], 0.0, 1.0))
+            kwargs[name] = round(lo + u * (hi - lo), 4)
+        return cls(**kwargs)
+
+    def to_dict(self) -> dict[str, float]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> V11MacroIntent:
+        kwargs = {}
+        for name, lo, hi, default, _lbl in MACRO_AXES:
+            val = float(data.get(name, default))
+            kwargs[name] = float(np.clip(val, lo, hi))
+        return cls(**kwargs)
+
+
+@dataclass(frozen=True)
+class DistanceCueWeights:
+    """Learnable perceptual weights for the 4 auditory distance cues.
+
+    All weights are non-negative and normalized to sum to 1.0.
+    Updated incrementally from user blind A/B preference feedback.
+    """
+
+    mid_margin: float = 0.40          # 300Hz-3.5kHz vowel-core masking margin above backing
+    hf_forward: float = 0.25          # 3.5-9kHz consonant/transient protrusion above backing
+    micro_instability: float = 0.20   # 100ms P90-P10 syllable-to-syllable depth wobble
+    spatial_dryness: float = 0.15     # Direct-to-diffuse deviation from backing ambience
+
+    def normalized(self) -> DistanceCueWeights:
+        vals = np.maximum(
+            np.asarray(
+                [self.mid_margin, self.hf_forward, self.micro_instability, self.spatial_dryness],
+                dtype=np.float64,
+            ),
+            0.02,
+        )
+        vals = vals / float(np.sum(vals))
+        return DistanceCueWeights(
+            mid_margin=round(float(vals[0]), 4),
+            hf_forward=round(float(vals[1]), 4),
+            micro_instability=round(float(vals[2]), 4),
+            spatial_dryness=round(float(vals[3]), 4),
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return asdict(self.normalized())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DistanceCueWeights:
+        return cls(
+            mid_margin=float(data.get("mid_margin", 0.40)),
+            hf_forward=float(data.get("hf_forward", 0.25)),
+            micro_instability=float(data.get("micro_instability", 0.20)),
+            spatial_dryness=float(data.get("spatial_dryness", 0.15)),
+        ).normalized()
+
+
+@dataclass(frozen=True)
+class VocalDiagnosis:
+    """Objective acoustic diagnosis of the raw lead vocal take (mic + performance)."""
+
+    active_ratio: float
+    active_lufs: float
+    crest_db: float                      # P99 - RMS on active frames
+    micro_dyn_p90_p10_db: float          # 100ms short-term loudness spread
+    macro_swing_p95_p15_db: float        # 1.0s phrase/section dynamic swing
+    syllable_rate_hz: float              # Estimated onset/syllable speed (events/s)
+    vowel_frame_ratio: float             # Fraction of active frames classified as vowel-core
+    sibilant_frame_ratio: float          # Fraction of active frames classified as sibilant/fricative
+    # Relative dB vs core_mid (750-2000 Hz = 0 dB) on VOWEL frames
+    band_rel_db: dict[str, float]
+    # Deviation from neutral human vocal physiological corridor (LTASS) in dB (+ = excess, - = deficient)
+    ltass_dev_db: dict[str, float]
+    sibilance_excess_db: float           # Sibilant-frame 5-9.5kHz peak excess over vowel core
+    resonance_severity_db: float         # Max 1/6-oct narrowband peak prominence (180-4500 Hz)
+    resonance_peaks_hz: tuple[tuple[float, float], ...]  # (freq_hz, prominence_db)
+    mic_character: str                   # "dark_muffled" | "neutral" | "bright_harsh" | "boxy_roomy"
+    harmonic_density: float              # 0..1 spectral richness / natural grit of the voice
+
+
+@dataclass(frozen=True)
+class BackingDiagnosis:
+    """Objective acoustic & diffuse-field spatial diagnosis of the stereo backing track."""
+
+    integrated_lufs: float
+    active_crest_db: float               # Crest on top-40% energetic frames
+    micro_tightness_p90_p10_db: float    # 100ms spread on top-40% frames (smaller = tighter wall)
+    packing_density: float               # 0..1 overall wall-of-sound density
+    mid_occupancy: float                 # 0..1 vocal-band (400-3500 Hz) crowding
+    spectral_tilt_db_per_oct: float      # Negative = warm/dark, less negative/positive = bright/crisp
+    brightness_centroid_hz: float        # ERB-weighted spectral centroid
+    backing_band_rel_db: dict[str, float]
+    harmonic_grit: float                 # 0..1 distortion/synth-wall density
+    # Diffuse-field space extraction (separated from panned dry instruments via L/R coherence)
+    diffuse_energy_ratio: float          # 0..1 fraction of stereo energy that is low-coherence diffuse
+    diffuse_brightness_hz: float         # Spectral centroid of the diffuse ambience alone
+    diffuse_lpf_80pct_hz: float          # Frequency containing 80% of diffuse ambience energy
+    diffuse_width_sm_db: float           # Side/Mid ratio of diffuse component
+    blind_rt60_s: float                  # Ratnam blind RT60 estimate (clamped, NaN-safe)
+    gap_ratio: float                     # Fraction of frames with rhythmic/pause decay openings
+    space_confidence: float              # 0..1 trust in backing space measurement
+    backing_archetype: str               # "sparse_acoustic" | "warm_band" | "dense_rock_wall" | "bright_pop_electronic"
+
+
+@dataclass(frozen=True)
+class SongDiagnosis:
+    """Combined vocal + backing diagnosis used by the Dynamic Chain Planner."""
+
+    song_name: str
+    sr: int
+    duration_s: float
+    tempo_bpm: float
+    vocal: VocalDiagnosis
+    backing: BackingDiagnosis
+    # Derived bidirectional tonal deltas (dB) requested to reconcile vocal physiology & backing tilt
+    tonal_target_delta_db: dict[str, float]
+    notes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PluginStageSpec:
+    """One dynamically chosen plugin slot in the planned vocal/bus/FX chain."""
+
+    slot_id: str                         # e.g. "pre_eq", "comp_1", "comp_2", "sat", "post_eq", "deess"
+    role: str                            # Functional role description
+    plugin_key: str                      # Verified key in plugin_registry.py
+    channel: str                         # Target Studio One channel ("Vocal_Lead", "Vocal_Bus", etc.)
+    reason: str                          # Human-readable rationale why this plugin was chosen
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SpacePlan:
+    """Dynamic spatial plan derived from backing diffuse-field analysis + lyric density."""
+
+    room_plugin: str                     # "phoenix_verb" | "none"
+    room_send_db: float
+    room_decay_s: float
+    room_predelay_ms: float
+    room_hpf_hz: float
+    room_lpf_hz: float
+    plate_plugin: str                    # "exponential_r2" | "rev_plate_140" | "none"
+    plate_send_db: float
+    plate_decay_s: float
+    plate_predelay_ms: float
+    plate_hpf_hz: float
+    plate_lpf_hz: float
+    plate_duck_db: float
+    delay_plugin: str                    # "waves_h_delay" | "khs_dual_delay" | "none"
+    delay_send_db: float
+    delay_lpf_hz: float
+    delay_hpf_hz: float
+    confidence_used: float
+    rationale: str
+
+
+@dataclass(frozen=True)
+class ChainPlan:
+    """Complete dynamically selected plugin chain and acoustic targets for a song."""
+
+    song_name: str
+    comp_stage_count: int                # 1, 2, or 3 dynamically selected
+    saturation_enabled: bool
+    pre_surgical_enabled: bool
+    soothe_enabled: bool
+    deesser_enabled: bool
+    backing_ducking_enabled: bool        # OFF by default (vocal-first discipline)
+    target_output_micro_dyn_db: float    # Target 100ms P90-P10 after compression chain
+    target_mid_margin_db: float          # Target vowel-core mid margin vs backing
+    max_automation_db: float             # Hard bound (<= 3.0 dB)
+    max_slew_db_per_s: float             # Smoothness bound (<= 1.2 dB/s)
+    lead_stages: tuple[PluginStageSpec, ...]
+    bus_stages: tuple[PluginStageSpec, ...]
+    master_stages: tuple[PluginStageSpec, ...]
+    space: SpacePlan
+    macro_intent: V11MacroIntent
+    summary_lines: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class DistanceTelemetry:
+    """Measured multi-cue auditory distance metrics for a rendered mix."""
+
+    mid_margin_db: float
+    hf_forward_db: float
+    micro_instability_db: float
+    spatial_dryness_db: float
+    composite_distance_score: float      # Lower = better aligned with target distance
+    distance_stability_std_db: float     # Phrase-to-phrase distance wobble
+    k_vi_lu: float                       # Reference K-weighted Vocal - Inst LU (diagnostic only)
+    automation_min_db: float
+    automation_max_db: float
+    cue_weights: DistanceCueWeights
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class V11RenderResult:
+    """Outputs and diagnostics from a v11 render (slice or full song)."""
+
+    song_name: str
+    out_dir: str
+    mix_wav: str
+    vocal_bus_wav: str
+    song_path: str | None
+    diagnosis: SongDiagnosis
+    plan: ChainPlan
+    distance: DistanceTelemetry
+    stage_log: list[dict[str, Any]]
+    s1_issues: list[str]
+    elapsed_s: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "song_name": self.song_name,
+            "out_dir": self.out_dir,
+            "mix_wav": self.mix_wav,
+            "vocal_bus_wav": self.vocal_bus_wav,
+            "song_path": self.song_path,
+            "diagnosis": self.diagnosis.to_dict(),
+            "plan": self.plan.to_dict(),
+            "distance": self.distance.to_dict(),
+            "stage_log": self.stage_log,
+            "s1_issues": self.s1_issues,
+            "elapsed_s": round(self.elapsed_s, 2),
+        }

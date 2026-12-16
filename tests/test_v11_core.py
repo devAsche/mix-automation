@@ -1,0 +1,226 @@
+"""Unit tests verifying all 5 architectural principles & Pairwise GP of MIX Automation v11."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy import signal
+
+from mix_automation.v11.analyzer import (
+    compute_bidirectional_tonal_targets,
+    diagnose_backing,
+    diagnose_song,
+    diagnose_vocal,
+    measure_perceived_distance,
+)
+from mix_automation.v11.dsp_core import _slew_limit_curve
+from mix_automation.v11.models import DistanceCueWeights, V11MacroIntent
+from mix_automation.v11.planner import build_chain_plan, format_plan_markdown
+from mix_automation.v11.preference_bo import (
+    ComparisonRecord,
+    PairwiseGP,
+    estimate_best_intent,
+    propose_next_pair,
+    update_distance_cue_weights,
+)
+
+
+def _synth_voice(
+    sr: int = 44100,
+    dur_s: float = 6.0,
+    *,
+    mic_mode: str = "neutral",
+    dynamic_swing_db: float = 6.0,
+    seed: int = 0,
+) -> np.ndarray:
+    """Synthesize a speech/singing-like harmonic signal with controlled mic color & dynamic swing."""
+    rng = np.random.default_rng(seed)
+    n = int(sr * dur_s)
+    t = np.arange(n, dtype=np.float64) / sr
+    # Harmonic vocal-like source (F0 ~ 220 Hz + realistic singing-formant rolloff)
+    sig = np.zeros(n, dtype=np.float64)
+    for k in range(1, 36):
+        f = 220.0 * k
+        if f > 9000.0:
+            break
+        amp = 1.0 / (k**1.45)
+        sig += amp * np.sin(2.0 * np.pi * f * t + rng.uniform(0, 2 * np.pi))
+    sig += 0.006 * rng.standard_normal(n)
+
+    # Syllable amplitude modulation + macro section swing
+    syl = 0.55 + 0.45 * np.maximum(0.0, np.sin(2.0 * np.pi * 3.0 * t))
+    macro = np.where(t < dur_s * 0.5, 10.0 ** (-dynamic_swing_db / 20.0), 1.0)
+    sig = sig * syl * macro
+
+    if mic_mode == "dark_muffled":
+        sos = signal.butter(2, 1400.0, btype="lowpass", fs=sr, output="sos")
+        sig = signal.sosfiltfilt(sos, sig)
+    elif mic_mode == "bright_harsh":
+        sos_hi = signal.butter(2, [4500.0, 8500.0], btype="bandpass", fs=sr, output="sos")
+        sig = sig + 3.2 * signal.sosfiltfilt(sos_hi, sig)
+    return (0.18 * sig / max(np.max(np.abs(sig)), 1e-9)).astype(np.float32)
+
+
+def _synth_backing(
+    sr: int = 44100,
+    dur_s: float = 6.0,
+    *,
+    style: str = "warm_sparse",
+    seed: int = 1,
+) -> np.ndarray:
+    """Synthesize contrasting stereo backing tracks (sparse warm vs dense bright rock vs diffuse hall)."""
+    rng = np.random.default_rng(seed)
+    n = int(sr * dur_s)
+    t = np.arange(n, dtype=np.float64) / sr
+    base = rng.standard_normal(n)
+
+    if style == "warm_sparse":
+        # Sparse acoustic piano-like chord decay with natural crest and silence gaps
+        sos = signal.butter(3, 1800.0, btype="lowpass", fs=sr, output="sos")
+        chord = np.sin(2.0 * np.pi * 261.6 * t) + 0.7 * np.sin(2.0 * np.pi * 329.6 * t) + 0.5 * np.sin(2.0 * np.pi * 392.0 * t)
+        chord += 0.04 * signal.sosfiltfilt(sos, base)
+        decay = np.exp(-3.8 * (t % 1.5)) * np.where((t % 1.5) < 0.9, 1.0, 0.02)
+        left = chord * decay
+        right = chord * decay * 0.95
+    elif style == "dense_rock_wall":
+        # Continuous compressed broadband wall with high harmonic grit
+        sos = signal.butter(2, [120.0, 7500.0], btype="bandpass", fs=sr, output="sos")
+        ch = np.tanh(3.5 * signal.sosfiltfilt(sos, base))
+        left = ch + 0.25 * signal.sosfiltfilt(sos, rng.standard_normal(n))
+        right = ch + 0.25 * signal.sosfiltfilt(sos, rng.standard_normal(n))
+    elif style == "bright_diffuse_ballad":
+        # Bright wide uncorrelated stereo ambience with gaps
+        sos = signal.butter(2, [400.0, 9500.0], btype="bandpass", fs=sr, output="sos")
+        d_l = signal.sosfiltfilt(sos, rng.standard_normal(n))
+        d_r = signal.sosfiltfilt(sos, rng.standard_normal(n))
+        gate = np.where((t % 2.0) < 1.1, 1.0, 0.25)
+        left = d_l * gate
+        right = d_r * gate
+    else:
+        left = right = base
+    st = np.stack([left, right], axis=0)
+    return (0.25 * st / max(np.max(np.abs(st)), 1e-9)).astype(np.float32)
+
+
+def test_principle1_bidirectional_tonal_targets_allow_dark_mic_boost_and_harsh_cut() -> None:
+    sr = 44100
+    bright_bk = diagnose_backing(_synth_backing(sr, style="bright_diffuse_ballad"), sr)
+    warm_bk = diagnose_backing(_synth_backing(sr, style="warm_sparse"), sr)
+
+    dark_v = diagnose_vocal(_synth_voice(sr, mic_mode="dark_muffled"), sr)
+    harsh_v = diagnose_vocal(_synth_voice(sr, mic_mode="bright_harsh"), sr)
+
+    t_dark = compute_bidirectional_tonal_targets(dark_v, bright_bk)
+    t_harsh = compute_bidirectional_tonal_targets(harsh_v, warm_bk)
+
+    assert dark_v.mic_character == "dark_muffled"
+    assert t_dark["presence"] > 1.0, f"Dark client mic MUST be allowed >=2kHz boost, got {t_dark}"
+    assert t_harsh["sibilance_harsh"] < -1.0, f"Harsh mic over warm backing must be cut, got {t_harsh}"
+
+
+def test_principle2_and_3_dynamic_chain_selection_and_vocal_first_discipline() -> None:
+    sr = 44100
+    # Case A: controlled voice over sparse warm acoustic backing -> 1 comp, saturation OFF, ducking OFF
+    v_calm = _synth_voice(sr, mic_mode="neutral", dynamic_swing_db=2.0)
+    b_sparse = _synth_backing(sr, style="warm_sparse")
+    diag_sparse = diagnose_song(v_calm, b_sparse, sr, song_name="sparse_ballad", tempo_bpm=84.0)
+    plan_sparse = build_chain_plan(diag_sparse)
+
+    assert plan_sparse.comp_stage_count == 1
+    assert plan_sparse.saturation_enabled is False
+    assert plan_sparse.backing_ducking_enabled is False
+    assert not any(s.role == "harmonic_saturator" for s in plan_sparse.lead_stages)
+
+    # Case B: wide dynamic voice over dense rock wall -> 3 comp stages, saturation ON
+    v_wild = _synth_voice(sr, mic_mode="neutral", dynamic_swing_db=16.0)
+    b_rock = _synth_backing(sr, style="dense_rock_wall")
+    diag_rock = diagnose_song(v_wild, b_rock, sr, song_name="rock_wall", tempo_bpm=142.0)
+    plan_rock = build_chain_plan(diag_rock)
+
+    assert plan_rock.comp_stage_count == 3
+    assert plan_rock.saturation_enabled is True
+    assert plan_rock.backing_ducking_enabled is False
+    assert any(s.role == "bus_glue_comp" for s in plan_rock.bus_stages)
+
+    md = format_plan_markdown(diag_rock, plan_rock)
+    assert "3 段" in md and "Vocal_Lead" in md
+
+
+def test_principle4_distance_model_and_slew_bound_discipline() -> None:
+    sr = 44100
+    v = _synth_voice(sr, dynamic_swing_db=8.0)
+    b = _synth_backing(sr, style="dense_rock_wall")
+    vw = np.stack([v, v], axis=0)
+    tel, fwd = measure_perceived_distance(vw, v, b, sr)
+
+    assert np.isfinite(tel.mid_margin_db)
+    assert np.isfinite(tel.hf_forward_db)
+    assert tel.micro_instability_db > 0.0
+    assert fwd.size > 10
+
+    # Slew & +/-3 dB hard cap verification
+    wild = np.array([-8.0, 9.0, -9.0, 8.0, 8.0, -8.0] * 10, dtype=np.float64)
+    clamped = _slew_limit_curve(wild, hop_s=0.05, max_slew_db_per_s=1.2, max_abs_db=3.0)
+    assert float(np.max(np.abs(clamped))) <= 3.0 + 1e-9
+    max_step = float(np.max(np.abs(np.diff(clamped))))
+    assert max_step <= 1.2 * 0.05 + 1e-6
+
+
+def test_principle5_diffuse_space_adapts_bright_vs_warm_without_hardcoding() -> None:
+    sr = 44100
+    v = _synth_voice(sr)
+    d_warm = diagnose_song(v, _synth_backing(sr, style="warm_sparse"), sr, song_name="warm", tempo_bpm=100.0)
+    d_bright = diagnose_song(v, _synth_backing(sr, style="bright_diffuse_ballad"), sr, song_name="bright", tempo_bpm=100.0)
+
+    p_warm = build_chain_plan(d_warm)
+    p_bright = build_chain_plan(d_bright)
+
+    assert p_bright.space.plate_lpf_hz > p_warm.space.plate_lpf_hz + 1000.0
+    assert d_bright.backing.diffuse_energy_ratio > d_warm.backing.diffuse_energy_ratio
+
+
+def test_preferential_bo_pairwise_gp_and_distance_weight_learning() -> None:
+    # Synthetic ground-truth preference: deeper (-1.5 dB) & tighter (+0.7) is preferred
+    target = V11MacroIntent(depth_offset_db=-1.5, compression_tightness=0.7, tonal_warmth=0.4).to_vector()
+
+    records: list[ComparisonRecord] = []
+    for r in range(1, 10):
+        ca, cb = propose_next_pair(records, seed=r)
+        va, vb = ca.to_vector(), cb.to_vector()
+        da = float(np.linalg.norm(va - target))
+        db = float(np.linalg.norm(vb - target))
+        win = "A" if da < db else "B"
+        records.append(
+            ComparisonRecord(
+                round_idx=r,
+                cand_a=ca.to_dict(),
+                cand_b=cb.to_dict(),
+                winner=win,
+                reasons=["コンプの張り付き・密度が良い"],
+                memo="",
+                telemetry_a={"mid_margin_db": 0.2, "hf_forward_db": 0.0, "micro_instability_db": 4.8, "spatial_dryness_db": 0.1},
+                telemetry_b={"mid_margin_db": 1.5, "hf_forward_db": 2.0, "micro_instability_db": 7.5, "spatial_dryness_db": 1.2},
+                timestamp="2026-12-16T19:00:00",
+            )
+        )
+
+    best = estimate_best_intent(records)
+    # Pairwise GP should move cleanly toward negative depth_offset_db and positive compression_tightness
+    assert best.depth_offset_db < 0.0
+    assert best.compression_tightness > 0.0
+
+    w0 = DistanceCueWeights()
+    w1 = update_distance_cue_weights(
+        w0,
+        {"mid_margin_db": 0.2, "hf_forward_db": 0.0, "micro_instability_db": 4.8, "spatial_dryness_db": 0.1},
+        {"mid_margin_db": 1.5, "hf_forward_db": 2.0, "micro_instability_db": 7.5, "spatial_dryness_db": 1.2},
+        ["コンプの張り付き・密度が良い"],
+    )
+    assert w1.micro_instability > w0.micro_instability
+    assert abs(w1.mid_margin + w1.hf_forward + w1.micro_instability + w1.spatial_dryness - 1.0) < 1e-3
+
+    # Sanity check direct PairwiseGP monotonicity
+    gp = PairwiseGP()
+    X = np.array([[0.1] * 8, [0.9] * 8])
+    gp.fit(X, [(0, 1, 1.0)])
+    mu, _sd = gp.predict(X)
+    assert mu[0] > mu[1]

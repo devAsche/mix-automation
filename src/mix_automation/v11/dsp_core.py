@@ -1,0 +1,991 @@
+"""Real VST3 dynamic chain executor, output-dynamics calibrator, and multi-cue distance lock."""
+
+from __future__ import annotations
+
+import contextlib
+from typing import Any
+
+import numpy as np
+from scipy import signal
+
+from mix_automation.config.plugin_registry import get_plugin_map
+from mix_automation.dsp.vst3_adapter import (
+    configure_clean_plate_r2,
+    configure_early_room_phoenix,
+    configure_rx10_spectral_deess,
+    configure_slick_eq,
+    configure_softube_saturation,
+    configure_softube_vca,
+    configure_soothe2_precision,
+    configure_uad_la2a,
+    set_vst3_param_strict,
+)
+from mix_automation.v8 import chain as v8_chain
+from mix_automation.v8 import dsp as v8_dsp
+from mix_automation.v9.plugin_slots import (
+    PresetCollector,
+    is_mono_only_plugin,
+    lead_mono_plugin_key,
+)
+from mix_automation.v11.analyzer import (
+    _frame_rms_db,
+    _to_mono,
+    _to_stereo_2xn,
+    measure_perceived_distance,
+)
+from mix_automation.v11.models import (
+    ChainPlan,
+    DistanceCueWeights,
+    SongDiagnosis,
+)
+
+LEAD_WORK_LEVEL_DB = -18.0
+INST_WORK_LUFS = -18.0
+MASTER_TARGET_LUFS = -9.8
+
+CH_LEAD = "Vocal_Lead"
+CH_VOCAL_BUS = "Vocal_Bus"
+CH_FX_ROOM = "FX_Room"
+CH_FX_PLATE = "FX_Plate"
+CH_FX_DELAY = "FX_Delay"
+CH_MASTER = "Master"
+
+# Empirically verified plugins that MUST be loaded fresh (never reused across calls):
+# - phoenix_verb rejects 2nd rvb_time write
+# - vocal_doubler drifts +2.2 dB on 2nd call
+# - persistent_q global states can linger between distinct pre/post EQ instances
+_NO_CACHE_KEYS = frozenset({"phoenix_verb", "vocal_doubler", "persistent_q"})
+
+
+class PluginPool:
+    """Safe session-level VST3 cache to eliminate redundant 25s WaveShell reloads across A/B slices."""
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._cache: dict[str, tuple[Any, dict[str, Any]]] = {}
+
+    def acquire(self, plugin_key: str) -> tuple[Any, dict[str, Any]]:
+        pmap = get_plugin_map()
+        if plugin_key not in pmap:
+            raise KeyError(f"Unknown plugin key: {plugin_key!r}")
+        if self.enabled and plugin_key not in _NO_CACHE_KEYS and plugin_key in self._cache:
+            plug, rec0 = self._cache[plugin_key]
+            with contextlib.suppress(Exception):
+                plug.reset()
+            return plug, dict(rec0)
+        plug, rec0 = v8_chain.load_stage_plugin(pmap[plugin_key])
+        if self.enabled and plugin_key not in _NO_CACHE_KEYS:
+            self._cache[plugin_key] = (plug, dict(rec0))
+        return plug, dict(rec0)
+
+
+def _run_plug(plug: Any, x: np.ndarray, sr: int, *, mono_only: bool = False) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if mono_only:
+        m = arr if arr.ndim == 1 else np.mean(arr, axis=0)
+        out = plug(m[None, :].astype(np.float32), sr, reset=True)
+        return np.asarray(out[0], dtype=np.float32)
+    return v8_chain.run_plugin(plug, arr, sr)
+
+
+def _active_mask_samples(mono: np.ndarray, sr: int) -> np.ndarray:
+    rms100 = _frame_rms_db(mono, sr, win_ms=100.0, hop_ms=25.0)
+    thr = float(np.percentile(rms100, 95)) - 22.0
+    act_f = rms100 > thr
+    hop = max(8, round(sr * 0.025))
+    sm = np.repeat(act_f, hop)[: mono.size]
+    if sm.size < mono.size:
+        sm = np.pad(sm, (0, mono.size - sm.size), mode="edge")
+    if int(np.count_nonzero(sm)) < sr // 8:
+        return np.ones(mono.size, dtype=bool)
+    return sm
+
+
+def _extract_calib_slice(mono: np.ndarray, sr: int, max_s: float = 24.0) -> np.ndarray:
+    """Extract a fast contiguous/concatenated active calibration buffer (<= 24s) for speed."""
+    max_n = round(sr * max_s)
+    if mono.size <= max_n:
+        return mono.astype(np.float32)
+    # Pick 3 x 8s high-activity windows from early/mid/late song so calibration sees verse + chorus
+    chunk = max_n // 3
+    seg_len = mono.size // 3
+    parts: list[np.ndarray] = []
+    win = max(16, round(sr * 0.25))
+    for i in range(3):
+        lo = i * seg_len
+        hi = min(mono.size, (i + 1) * seg_len)
+        sub = mono[lo:hi]
+        if sub.size <= chunk:
+            parts.append(sub)
+            continue
+        sq = sub.astype(np.float64) ** 2
+        csum = np.concatenate([[0.0], np.cumsum(sq)])
+        # Stride by 0.25s to find the most energetic chunk inside this third
+        starts = np.arange(0, sub.size - chunk + 1, win)
+        energies = csum[starts + chunk] - csum[starts]
+        best = int(starts[int(np.argmax(energies))])
+        parts.append(sub[best : best + chunk])
+    return np.concatenate(parts).astype(np.float32)
+
+
+def _measure_micro_dyn_db(mono: np.ndarray, sr: int) -> float:
+    """Measure sung-syllable 100ms P90-P10 dynamic spread (excluding quiet breath tails)."""
+    rms100 = _frame_rms_db(mono.astype(np.float64), sr, win_ms=100.0, hop_ms=25.0)
+    thr = float(np.percentile(rms100, 95)) - 14.0
+    act = rms100[rms100 > thr]
+    if act.size < 4:
+        act = rms100
+    return float(np.percentile(act, 90) - np.percentile(act, 10))
+
+
+def _measure_active_lufs_mono(mono: np.ndarray, sr: int) -> float:
+    x2 = np.stack([mono.astype(np.float64), mono.astype(np.float64)], axis=0)
+    sm = _active_mask_samples(mono.astype(np.float64), sr)
+    kx = v8_dsp.k_weight(x2, sr)
+    return float(v8_dsp.lufs_ungated(float(np.sum(np.mean(kx[:, sm] ** 2, axis=1)))))
+
+
+def _measure_active_lufs_stereo(st_2xn: np.ndarray, sr: int) -> float:
+    st = _to_stereo_2xn(st_2xn)
+    kx = v8_dsp.k_weight(st, sr)
+    return float(v8_dsp.lufs_ungated(float(np.sum(np.mean(kx**2, axis=1)))))
+
+
+def _level_mono_to_work(mono: np.ndarray, sr: int, target_db: float = LEAD_WORK_LEVEL_DB) -> tuple[np.ndarray, float]:
+    cur = _measure_active_lufs_mono(mono, sr)
+    if not np.isfinite(cur) or cur < -70.0:
+        return mono.astype(np.float32), 0.0
+    g_db = float(np.clip(target_db - cur, -24.0, 24.0))
+    return (mono.astype(np.float64) * (10.0 ** (g_db / 20.0))).astype(np.float32), round(g_db, 2)
+
+
+def _configure_persistent_q_bands(
+    plug: Any,
+    *,
+    hpf_hz: float | None,
+    bands: list[dict[str, float]],
+) -> None:
+    """Configure Persistent Q cleanly with ONLY the planned bands (no leftover defaults)."""
+    set_vst3_param_strict(plug, "bypass", False)
+    set_vst3_param_strict(plug, "mix", 100.0)
+    for b_idx in range(1, 19):
+        for suffix in ("enabled", "dynamic", "spectral"):
+            k = f"band_{b_idx}_{suffix}"
+            if k in plug.parameters:
+                set_vst3_param_strict(plug, k, False)
+
+    slot = 1
+    if hpf_hz is not None and hpf_hz > 25.0:
+        set_vst3_param_strict(plug, f"band_{slot}_enabled", True)
+        set_vst3_param_strict(plug, f"band_{slot}_type", "Highpass")
+        set_vst3_param_strict(plug, f"band_{slot}_frequency", float(np.clip(hpf_hz, 40.0, 200.0)))
+        set_vst3_param_strict(plug, f"band_{slot}_slope", 18.0)
+        slot += 1
+
+    for b in bands:
+        if slot > 16:
+            break
+        g = float(np.clip(b.get("gain_db", 0.0), -6.0, 4.5))
+        if abs(g) < 0.2:
+            continue
+        fc = float(np.clip(b.get("freq_hz", 1000.0), 60.0, 16000.0))
+        q = float(np.clip(b.get("q", 1.2), 0.5, 8.0))
+        btype = "HighShelf" if b.get("band") == "air" else "Peaking"
+        set_vst3_param_strict(plug, f"band_{slot}_enabled", True)
+        set_vst3_param_strict(plug, f"band_{slot}_type", btype)
+        set_vst3_param_strict(plug, f"band_{slot}_frequency", fc)
+        set_vst3_param_strict(plug, f"band_{slot}_gain", g)
+        set_vst3_param_strict(plug, f"band_{slot}_q", q)
+        slot += 1
+
+
+def _configure_fx_post_eq_pq(plug: Any, hpf_hz: float, lpf_hz: float) -> None:
+    """Configure a clean HPF + LPF Persistent Q for FX return channels."""
+    set_vst3_param_strict(plug, "bypass", False)
+    set_vst3_param_strict(plug, "mix", 100.0)
+    for b_idx in range(1, 19):
+        for suffix in ("enabled", "dynamic", "spectral"):
+            k = f"band_{b_idx}_{suffix}"
+            if k in plug.parameters:
+                set_vst3_param_strict(plug, k, False)
+    set_vst3_param_strict(plug, "band_1_enabled", True)
+    set_vst3_param_strict(plug, "band_1_type", "Highpass")
+    set_vst3_param_strict(plug, "band_1_frequency", float(np.clip(hpf_hz, 80.0, 800.0)))
+    set_vst3_param_strict(plug, "band_1_slope", 12.0)
+    set_vst3_param_strict(plug, "band_2_enabled", True)
+    set_vst3_param_strict(plug, "band_2_type", "Lowpass")
+    set_vst3_param_strict(plug, "band_2_frequency", float(np.clip(lpf_hz, 1800.0, 12000.0)))
+    set_vst3_param_strict(plug, "band_2_slope", 12.0)
+
+
+def _calibrate_peak_catcher(
+    plug: Any,
+    plugin_key: str,
+    x_full: np.ndarray,
+    sr: int,
+    params: dict[str, Any],
+    *,
+    mono_only: bool,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Calibrate Stage-1 fast peak-catcher on fast calibration slice, then render full audio."""
+    cal_x = _extract_calib_slice(x_full, sr, max_s=20.0)
+    mask_cal = v8_dsp.active_mask(cal_x, sr)
+    tgt_gr = float(params.get("target_gr_db", 3.0))
+    atk_ms = float(params.get("attack_ms", 2.0))
+    rel_ms = float(params.get("release_ms", 65.0))
+    ratio = float(params.get("ratio", 3.5))
+
+    if plugin_key == "waves_rcomp":
+        for k, v in (
+            ("bypass", False),
+            ("mix", 100.0),
+            ("ratio", ratio),
+            ("attack", atk_ms),
+            ("release", rel_ms),
+            ("gain", 0.0),
+            ("threshold", 0.0),
+        ):
+            if k in plug.parameters:
+                set_vst3_param_strict(plug, k, v)
+        neutral = _run_plug(plug, cal_x, sr, mono_only=mono_only)
+        act_in, _ = v8_dsp.p56_threshold_db(cal_x, sr)
+        lo = float(np.clip(act_in - 20.0, -55.0, 0.0))
+        hi = float(np.clip(act_in + 6.0, -55.0, 0.0))
+        cal = v8_dsp.calibrate(
+            lambda thr: (set_vst3_param_strict(plug, "threshold", float(thr)), _run_plug(plug, cal_x, sr, mono_only=mono_only))[1],
+            lambda y_: v8_chain._static_gain_comp_gr(cal_x, y_, neutral, mask_cal, sr),
+            tgt_gr,
+            lo,
+            hi,
+            iters=4,
+            tol=0.25,
+        )
+        set_vst3_param_strict(plug, "threshold", float(cal.value))
+        mk = float(np.clip(cal.measured, 0.0, 10.0))
+        set_vst3_param_strict(plug, "gain", round(mk, 2))
+        y_full = _run_plug(plug, x_full, sr, mono_only=mono_only)
+        return y_full, {"gr_db": round(cal.measured, 2), "threshold": round(cal.value, 2), "makeup_db": round(mk, 2)}
+
+    if plugin_key == "waves_c1":
+        for k, v in (
+            ("bypass", False),
+            ("ratio", ratio),
+            ("attack", atk_ms),
+            ("release", rel_ms),
+            ("makeup", 0.0),
+            ("threshold", 0.0),
+        ):
+            if k in plug.parameters:
+                set_vst3_param_strict(plug, k, v)
+        neutral = _run_plug(plug, cal_x, sr, mono_only=mono_only)
+        act_in, _ = v8_dsp.p56_threshold_db(cal_x, sr)
+        lo = float(np.clip(act_in - 20.0, -55.0, 0.0))
+        hi = float(np.clip(act_in + 6.0, -55.0, 0.0))
+        cal = v8_dsp.calibrate(
+            lambda thr: (set_vst3_param_strict(plug, "threshold", float(thr)), _run_plug(plug, cal_x, sr, mono_only=mono_only))[1],
+            lambda y_: v8_chain._static_gain_comp_gr(cal_x, y_, neutral, mask_cal, sr),
+            tgt_gr,
+            lo,
+            hi,
+            iters=4,
+            tol=0.25,
+        )
+        set_vst3_param_strict(plug, "threshold", float(cal.value))
+        mk = float(np.clip(cal.measured, 0.0, 10.0))
+        if "makeup" in plug.parameters:
+            set_vst3_param_strict(plug, "makeup", round(mk, 2))
+        y_full = _run_plug(plug, x_full, sr, mono_only=mono_only)
+        return y_full, {"gr_db": round(cal.measured, 2), "threshold": round(cal.value, 2), "makeup_db": round(mk, 2)}
+
+    if plugin_key == "waves_cla76":
+        for k, v in (
+            ("bypass", False),
+            ("comp_off", "Cmp On "),
+            ("ratio", "4 "),
+            ("mix", 100.0),
+            ("attack", 4.5),   # CLA-76 higher number = faster attack
+            ("release", 6.5),
+            ("output", -18.0),
+        ):
+            if k in plug.parameters:
+                set_vst3_param_strict(plug, k, v)
+        ref_in = -48.0
+        set_vst3_param_strict(plug, "input", ref_in)
+        ref_low = _run_plug(plug, cal_x, sr, mono_only=False)
+        holder = {"inp": ref_in}
+
+        def _render_76(inp_db: float) -> np.ndarray:
+            holder["inp"] = float(inp_db)
+            set_vst3_param_strict(plug, "input", float(inp_db))
+            return _run_plug(plug, cal_x, sr, mono_only=False)
+
+        def _meas_76(y_: np.ndarray) -> float:
+            ref_s = ref_low * (10.0 ** ((holder["inp"] - ref_in) / 20.0))
+            return max(0.0, v8_dsp.gr_db(ref_s, y_, mask_cal, sr))
+
+        cal = v8_dsp.calibrate(_render_76, _meas_76, tgt_gr, -34.0, -6.0, iters=4, tol=0.35)
+        set_vst3_param_strict(plug, "input", float(cal.value))
+        y_probe = _run_plug(plug, cal_x, sr, mono_only=False)
+        in_l = _measure_active_lufs_mono(cal_x, sr)
+        out_l = _measure_active_lufs_mono(_to_mono(y_probe), sr)
+        if np.isfinite(in_l) and np.isfinite(out_l) and "output" in plug.parameters:
+            out_knob = float(np.clip(-18.0 + (in_l - out_l), -48.0, 0.0))
+            set_vst3_param_strict(plug, "output", round(out_knob, 1))
+        y_full = _to_mono(_run_plug(plug, x_full, sr, mono_only=False)).astype(np.float32)
+        return y_full, {"gr_db": round(cal.measured, 2), "input": round(cal.value, 2)}
+
+    raise ValueError(f"Unsupported peak_catcher plugin: {plugin_key!r}")
+
+
+def _calibrate_output_dynamics_leveler(
+    plug: Any,
+    plugin_key: str,
+    x_full: np.ndarray,
+    sr: int,
+    params: dict[str, Any],
+    *,
+    mono_only: bool,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Calibrate optical/leveling compressor directly to OUTPUT 100ms P90-P10 micro-dynamics!
+
+    Respects a hard `max_gr_db` ceiling so the vocal achieves locked internal density without pumping.
+    """
+    cal_x = _extract_calib_slice(x_full, sr, max_s=24.0)
+    mask_cal = v8_dsp.active_mask(cal_x, sr)
+    target_micro = float(params.get("target_micro_dyn_db", 5.2))
+    max_gr = float(params.get("max_gr_db", 7.5))
+    in_micro = _measure_micro_dyn_db(cal_x, sr)
+    in_lufs = _measure_active_lufs_mono(cal_x, sr)
+
+    if plugin_key == "uad_la2a":
+        configure_uad_la2a(plug, peak_reduct=0.0, gain=35.0, mode="Comp")
+        neutral = _to_mono(_run_plug(plug, cal_x, sr, mono_only=False))
+        # Binary search peak_reduct in [12, 82] to reach target_micro while keeping GR <= max_gr
+        lo, hi = 12.0, 82.0
+        best_pr, best_err, best_micro, best_gr = 40.0, 1e9, in_micro, 0.0
+        for _ in range(5):
+            mid = 0.5 * (lo + hi)
+            set_vst3_param_strict(plug, "peak_reduct", round(mid))
+            y_c = _to_mono(_run_plug(plug, cal_x, sr, mono_only=False))
+            gr = float(v8_chain._static_gain_comp_gr(cal_x, y_c, neutral, mask_cal, sr))
+            mic = _measure_micro_dyn_db(y_c, sr)
+            err = abs(mic - target_micro) + max(0.0, gr - max_gr) * 3.0
+            if err < best_err:
+                best_pr, best_err, best_micro, best_gr = mid, err, mic, gr
+            # Higher peak_reduct -> smaller micro_dyn and larger GR
+            if gr > max_gr or mic < target_micro:
+                hi = mid
+            else:
+                lo = mid
+        live_pr = round(best_pr)
+        set_vst3_param_strict(plug, "peak_reduct", live_pr)
+        # Unity K-LUFS makeup using LA-2A's own gain knob
+        cal_g = v8_dsp.calibrate(
+            lambda gv: (set_vst3_param_strict(plug, "gain", round(gv)), _to_mono(_run_plug(plug, cal_x, sr, mono_only=False)))[1],
+            lambda y_: _measure_active_lufs_mono(y_, sr),
+            in_lufs,
+            22.0,
+            62.0,
+            iters=4,
+            tol=0.25,
+        )
+        live_gain = round(cal_g.value)
+        set_vst3_param_strict(plug, "gain", live_gain)
+        y_full = _to_mono(_run_plug(plug, x_full, sr, mono_only=False)).astype(np.float32)
+        return y_full, {
+            "peak_reduct": live_pr,
+            "gain": live_gain,
+            "gr_db": round(best_gr, 2),
+            "in_micro_dyn_db": round(in_micro, 2),
+            "out_micro_dyn_db": round(best_micro, 2),
+            "target_micro_dyn_db": round(target_micro, 2),
+        }
+
+    if plugin_key == "waves_cla3a":
+        for k, v in (("bypass", False), ("mix", 100.0), ("gain", 5.0), ("peak_reduction", 0.0)):
+            if k in plug.parameters:
+                set_vst3_param_strict(plug, k, v)
+        neutral = _run_plug(plug, cal_x, sr, mono_only=mono_only)
+        lo, hi = 0.8, 9.2
+        best_pr, best_err, best_micro, best_gr = 4.5, 1e9, in_micro, 0.0
+        for _ in range(5):
+            mid = 0.5 * (lo + hi)
+            set_vst3_param_strict(plug, "peak_reduction", round(mid, 2))
+            y_c = _run_plug(plug, cal_x, sr, mono_only=mono_only)
+            gr = float(v8_chain._static_gain_comp_gr(cal_x, y_c, neutral, mask_cal, sr))
+            mic = _measure_micro_dyn_db(y_c, sr)
+            err = abs(mic - target_micro) + max(0.0, gr - max_gr) * 3.0
+            if err < best_err:
+                best_pr, best_err, best_micro, best_gr = mid, err, mic, gr
+            if gr > max_gr or mic < target_micro:
+                hi = mid
+            else:
+                lo = mid
+        set_vst3_param_strict(plug, "peak_reduction", round(best_pr, 2))
+        y_full = _run_plug(plug, x_full, sr, mono_only=mono_only)
+        y_full, mk = _level_mono_to_work(y_full, sr, LEAD_WORK_LEVEL_DB)
+        return y_full, {
+            "peak_reduction": round(best_pr, 2),
+            "gr_db": round(best_gr, 2),
+            "in_micro_dyn_db": round(in_micro, 2),
+            "out_micro_dyn_db": round(best_micro, 2),
+            "target_micro_dyn_db": round(target_micro, 2),
+            "makeup_db": mk,
+        }
+
+    # waves_c1 or waves_rcomp used as single-stage smooth leveler
+    ratio = float(params.get("ratio", 2.5))
+    atk_ms = float(params.get("attack_ms", 8.0))
+    rel_ms = float(params.get("release_ms", 110.0))
+    for k, v in (
+        ("bypass", False),
+        ("mix", 100.0),
+        ("ratio", ratio),
+        ("attack", atk_ms),
+        ("release", rel_ms),
+        ("gain", 0.0),
+        ("makeup", 0.0),
+        ("threshold", 0.0),
+    ):
+        if k in plug.parameters:
+            set_vst3_param_strict(plug, k, v)
+    neutral = _run_plug(plug, cal_x, sr, mono_only=mono_only)
+    act_in, _ = v8_dsp.p56_threshold_db(cal_x, sr)
+    lo, hi = float(np.clip(act_in - 24.0, -55.0, 0.0)), float(np.clip(act_in + 4.0, -55.0, 0.0))
+    best_thr, best_err, best_micro, best_gr = 0.5 * (lo + hi), 1e9, in_micro, 0.0
+    for _ in range(5):
+        mid = 0.5 * (lo + hi)
+        set_vst3_param_strict(plug, "threshold", float(mid))
+        y_c = _run_plug(plug, cal_x, sr, mono_only=mono_only)
+        gr = float(v8_chain._static_gain_comp_gr(cal_x, y_c, neutral, mask_cal, sr))
+        mic = _measure_micro_dyn_db(y_c, sr)
+        err = abs(mic - target_micro) + max(0.0, gr - max_gr) * 3.0
+        if err < best_err:
+            best_thr, best_err, best_micro, best_gr = mid, err, mic, gr
+        # Lower threshold -> more compression -> smaller micro_dyn and larger GR
+        if gr > max_gr or mic < target_micro:
+            lo = mid
+        else:
+            hi = mid
+    set_vst3_param_strict(plug, "threshold", float(best_thr))
+    mk = float(np.clip(best_gr, 0.0, 10.0))
+    if "gain" in plug.parameters:
+        set_vst3_param_strict(plug, "gain", round(mk, 2))
+    elif "makeup" in plug.parameters:
+        set_vst3_param_strict(plug, "makeup", round(mk, 2))
+    y_full = _run_plug(plug, x_full, sr, mono_only=mono_only)
+    return y_full, {
+        "threshold": round(best_thr, 2),
+        "gr_db": round(best_gr, 2),
+        "in_micro_dyn_db": round(in_micro, 2),
+        "out_micro_dyn_db": round(best_micro, 2),
+        "target_micro_dyn_db": round(target_micro, 2),
+        "makeup_db": round(mk, 2),
+    }
+
+
+def _check_reverb_active(plug: Any, sr: int) -> bool:
+    """Detect silent-bypass quirks (e.g. Rev PLATE-140) on an impulse probe."""
+    probe = np.zeros((2, int(sr * 0.6)), dtype=np.float32)
+    probe[:, int(sr * 0.05) : int(sr * 0.08)] = 0.25
+    out = v8_chain.run_plugin(plug, probe, sr)
+    tail = out[:, int(sr * 0.15) :]
+    return float(np.sqrt(np.mean(tail.astype(np.float64) ** 2))) > 1e-4
+
+
+def _apply_sidechain_duck(wet: np.ndarray, key_mono: np.ndarray, sr: int, max_duck_db: float) -> np.ndarray:
+    """Smooth vocal-keyed ducking on reverb/delay return so tails bloom cleanly in phrase gaps."""
+    if max_duck_db <= 0.1:
+        return wet
+    n = min(wet.shape[1], key_mono.size)
+    env = np.abs(key_mono[:n].astype(np.float64))
+    # 12ms attack / 160ms release envelope follower (fast vectorized approximation via IIR)
+    b, a = signal.butter(1, 1.0 / (2.0 * np.pi * 0.055), btype="low", fs=sr)
+    sm = np.maximum(signal.lfilter(b, a, env), 1e-9)
+    env_db = 20.0 * np.log10(sm)
+    thr_db = float(np.percentile(env_db, 82)) - 12.0
+    over = np.maximum(env_db - thr_db, 0.0)
+    duck_db = np.minimum(over * 0.45, float(max_duck_db))
+    gain = (10.0 ** (-duck_db / 20.0)).astype(np.float32)
+    return (wet[:, :n] * gain[None, :]).astype(np.float32)
+
+
+def _slew_limit_curve(curve_db: np.ndarray, hop_s: float, max_slew_db_per_s: float, max_abs_db: float) -> np.ndarray:
+    """Enforce smooth distance-lock automation (bounded slew rate and +/-3 dB hard cap)."""
+    clipped = np.clip(curve_db.astype(np.float64), -max_abs_db, max_abs_db)
+    max_step = max(0.01, float(max_slew_db_per_s * hop_s))
+    out = np.empty_like(clipped)
+    if out.size == 0:
+        return out
+    out[0] = clipped[0]
+    for i in range(1, out.size):
+        delta = np.clip(clipped[i] - out[i - 1], -max_step, max_step)
+        out[i] = out[i - 1] + delta
+    return np.clip(out, -max_abs_db, max_abs_db)
+
+
+def _apply_light_backing_collision_duck(inst_2xn: np.ndarray, vocal_mono: np.ndarray, sr: int, max_db: float = 0.9) -> np.ndarray:
+    """Optional ultra-light (<= 1.0 dB) Mid-only 1-3.2kHz collision polish when explicitly enabled."""
+    n = min(inst_2xn.shape[1], vocal_mono.size)
+    st = inst_2xn[:, :n].astype(np.float64)
+    mid = 0.5 * (st[0] + st[1])
+    side = 0.5 * (st[0] - st[1])
+    sos = signal.butter(2, [1000.0, 3200.0], btype="bandpass", fs=sr, output="sos")
+    mid_band = signal.sosfiltfilt(sos, mid)
+    mid_rest = mid - mid_band
+    v_env = np.abs(signal.sosfiltfilt(sos, vocal_mono[:n].astype(np.float64)))
+    b, a = signal.butter(1, 1.0 / (2.0 * np.pi * 0.040), btype="low", fs=sr)
+    v_sm = signal.lfilter(b, a, v_env)
+    p85 = float(np.percentile(v_sm, 85)) + 1e-9
+    norm = np.clip((v_sm / p85 - 0.25) / 0.75, 0.0, 1.0)
+    gain = 10.0 ** (-(norm * max_db) / 20.0)
+    mid_out = mid_rest + mid_band * gain
+    return np.stack([mid_out + side, mid_out - side], axis=0).astype(np.float32)
+
+
+def execute_v11_chain(
+    vocal_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    diag: SongDiagnosis,
+    plan: ChainPlan,
+    *,
+    cue_weights: DistanceCueWeights | None = None,
+    pool: PluginPool | None = None,
+    collector: PresetCollector | None = None,
+) -> dict[str, Any]:
+    """Execute the dynamically planned VST3 chain and return rendered stems, telemetry, and presets."""
+    pp = pool or PluginPool(enabled=True)
+    stage_log: list[dict[str, Any]] = []
+
+    v_raw = _to_mono(vocal_mono)
+    inst_raw = _to_stereo_2xn(inst_stereo)
+    n = min(v_raw.size, inst_raw.shape[1])
+    v_raw = v_raw[:n].astype(np.float32)
+    inst_raw = inst_raw[:, :n].astype(np.float32)
+
+    # ------------------------------------------------------------------
+    # 0. Gain-stage backing to -18 LUFS & lead to -18 dBFS active work level
+    # ------------------------------------------------------------------
+    inst_cur_lufs = _measure_active_lufs_stereo(inst_raw, sr)
+    inst_gain_db = float(np.clip(INST_WORK_LUFS - inst_cur_lufs, -24.0, 24.0)) if np.isfinite(inst_cur_lufs) else 0.0
+    inst_work = (inst_raw.astype(np.float64) * (10.0 ** (inst_gain_db / 20.0))).astype(np.float32)
+
+    x, lead_in_gain_db = _level_mono_to_work(v_raw, sr, LEAD_WORK_LEVEL_DB)
+    stage_log.append({
+        "stage": "gain_staging",
+        "lead_in_gain_db": lead_in_gain_db,
+        "inst_in_gain_db": round(inst_gain_db, 2),
+    })
+
+    # ------------------------------------------------------------------
+    # 1. Execute Dynamically Planned Lead Stages (exact order & count from planner)
+    # ------------------------------------------------------------------
+    for st in plan.lead_stages:
+        actual_key = lead_mono_plugin_key(st.plugin_key)
+        mono_only = is_mono_only_plugin(actual_key)
+        plug, rec0 = pp.acquire(actual_key)
+        measured: dict[str, Any] = {}
+
+        if st.role == "pre_surgical_eq":
+            _configure_persistent_q_bands(
+                plug,
+                hpf_hz=st.params.get("hpf_hz"),
+                bands=list(st.params.get("bands", [])),
+            )
+            x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+            measured = {"hpf_hz": st.params.get("hpf_hz"), "n_bands": len(st.params.get("bands", []))}
+
+        elif st.role == "resonance_suppressor":
+            cal_x = _extract_calib_slice(x, sr, max_s=20.0)
+            mask_cal = v8_dsp.active_mask(cal_x, sr)
+            configure_soothe2_precision(
+                plug,
+                depth=1.4,
+                sharpness=5.2,
+                selectivity=4.8,
+                attack=0.9,
+                release=1.8,
+                low_cut_hz=float(st.params.get("focus_lo_hz", 1200.0)),
+                high_cut_hz=float(st.params.get("focus_hi_hz", 9000.0)),
+                bite_sens_db=1.8,
+                sibilance_sens_db=3.2,
+                hf_sizzle_sens_db=2.2,
+                mode="soft",
+                resolution="high",
+            )
+            tgt_att = float(np.clip(st.params.get("depth", 2.0) * 0.45, 0.5, 1.8))
+            cal = v8_dsp.calibrate(
+                lambda dv, _p=plug, _cx=cal_x: (set_vst3_param_strict(_p, "depth", float(dv)), _to_mono(_run_plug(_p, _cx, sr, mono_only=False)))[1],
+                lambda y_, _cx=cal_x, _mc=mask_cal: v8_chain.band_attenuation_db(_cx, y_, sr, _mc, (1200.0, 9000.0)),
+                tgt_att,
+                -14.0,
+                6.0,
+                iters=5,
+                tol=0.10,
+            )
+            set_vst3_param_strict(plug, "depth", float(cal.value))
+            x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+            measured = {"depth": round(cal.value, 2), "atten_db": round(cal.measured, 2), "target_atten_db": round(tgt_att, 2)}
+
+        elif st.role == "peak_catcher":
+            x, measured = _calibrate_peak_catcher(plug, st.plugin_key, x, sr, st.params, mono_only=mono_only)
+            x, _ = _level_mono_to_work(x, sr, LEAD_WORK_LEVEL_DB)
+
+        elif st.role == "output_dyn_leveler":
+            x, measured = _calibrate_output_dynamics_leveler(plug, st.plugin_key, x, sr, st.params, mono_only=mono_only)
+            x, _ = _level_mono_to_work(x, sr, LEAD_WORK_LEVEL_DB)
+
+        elif st.role == "harmonic_saturator":
+            if st.plugin_key == "saturation_knob":
+                amt = float(st.params.get("amount", 1.2))
+                configure_softube_saturation(plug, amount=amt, sat_type=str(st.params.get("sat_type", "NEUTRAL")))
+                # Band-limit saturation strictly to 220-3500 Hz so HF never gets gritty!
+                lo_hz = float(st.params.get("bandpass_lo_hz", 220.0))
+                hi_hz = float(st.params.get("bandpass_hi_hz", 3500.0))
+                sos_bp = signal.butter(2, [lo_hz, hi_hz], btype="bandpass", fs=sr, output="sos")
+                mid_x = signal.sosfiltfilt(sos_bp, x.astype(np.float64)).astype(np.float32)
+                rest_x = x - mid_x
+                mid_sat = _to_mono(_run_plug(plug, mid_x, sr, mono_only=False)).astype(np.float32)
+                # Level-match mid band so saturation only adds harmonic density, never gain jump
+                g_m = float(np.sqrt((np.mean(mid_x.astype(np.float64) ** 2) + 1e-12) / (np.mean(mid_sat.astype(np.float64) ** 2) + 1e-12)))
+                x = (rest_x + mid_sat * g_m).astype(np.float32)
+                measured = {"amount": amt, "bandpass_hz": [lo_hz, hi_hz]}
+            else:
+                drive = float(st.params.get("drive_db", 3.2))
+                configure_slick_eq(
+                    plug,
+                    out_stage=str(st.params.get("out_stage", "Silky")),
+                    drive_db=drive,
+                    eq_model=str(st.params.get("eq_model", "American")),
+                    high_gain_db=0.0,
+                )
+                if "auto_gain" in plug.parameters:
+                    set_vst3_param_strict(plug, "auto_gain", True)
+                x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+                measured = {"drive_db": drive}
+            x, _ = _level_mono_to_work(x, sr, LEAD_WORK_LEVEL_DB)
+
+        elif st.role == "post_tonal_eq":
+            bands = list(st.params.get("bands", []))
+            if st.plugin_key == "slick_eq":
+                low_g = next((b["gain_db"] for b in bands if b["band"] == "chest_prox"), 0.0)
+                mid_g = next((b["gain_db"] for b in bands if b["band"] == "presence"), 0.0)
+                hi_g = next((b["gain_db"] for b in bands if b["band"] == "air"), 0.0)
+                configure_slick_eq(plug, out_stage="Linear", drive_db=0.0, eq_model="American", high_gain_db=hi_g)
+                for k, v in (
+                    ("eq_sat", False),
+                    ("auto_gain", True),
+                    ("low_shape", "Bell"),
+                    ("low_freq_hz", 200.0),
+                    ("low_gain_db", float(np.clip(low_g, -4.0, 4.0))),
+                    ("mid_freq_hz", 2600.0),
+                    ("mid_gain_db", float(np.clip(mid_g, -4.0, 4.0))),
+                    ("high_freq_hz", 10000.0),
+                ):
+                    if k in plug.parameters:
+                        with contextlib.suppress(Exception):
+                            set_vst3_param_strict(plug, k, v)
+                x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+            else:
+                _configure_persistent_q_bands(plug, hpf_hz=None, bands=bands)
+                x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+            x, _ = _level_mono_to_work(x, sr, LEAD_WORK_LEVEL_DB)
+            measured = {"bands": bands}
+
+        elif st.role == "post_comp_deesser":
+            thr = float(np.clip(st.params.get("threshold_db", -12.0), -18.0, -2.0))
+            cutoff = float(st.params.get("cutoff_hz", 5400.0))
+            configure_rx10_spectral_deess(plug, threshold_db=thr, cutoff_hz=cutoff, spectral_shaping=42.0)
+            x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+            measured = {"threshold_db": thr, "cutoff_hz": cutoff}
+
+        stage_log.append({"slot_id": st.slot_id, "role": st.role, "plugin": actual_key, "measured": measured, **rec0})
+        if collector is not None:
+            collector.capture_plugin(CH_LEAD, st.role, actual_key, plug, meta=measured)
+
+    lead_dry = x.astype(np.float32)
+    lead_stereo = np.stack([lead_dry, lead_dry], axis=0)
+
+    # ------------------------------------------------------------------
+    # 2. Diffuse-Field-Matched Spatial Sends (Room, Plate, optional Delay)
+    # ------------------------------------------------------------------
+    sp = plan.space
+    fx_sum = np.zeros_like(lead_stereo, dtype=np.float64)
+    fx_meta: dict[str, Any] = {}
+
+    # Room (Early reflection cohesion)
+    if sp.room_plugin != "none":
+        plug_r, rec_r = pp.acquire(sp.room_plugin)
+        configure_early_room_phoenix(
+            plug_r,
+            size_m=8.0,
+            rvb_time=sp.room_decay_s,
+            predelay_ms=sp.room_predelay_ms,
+            damp_fc=sp.room_lpf_hz,
+        )
+        wet_r = v8_chain.run_plugin(plug_r, lead_stereo, sr)
+        wet_r = v8_dsp.butter_filter(v8_dsp.butter_filter(wet_r, sr, "highpass", sp.room_hpf_hz), sr, "lowpass", sp.room_lpf_hz)
+        # Level wet return strictly relative to active lead dry RMS
+        sm = _active_mask_samples(lead_dry.astype(np.float64), sr)
+        dry_rms = float(np.sqrt(np.mean(lead_dry[sm].astype(np.float64) ** 2) + 1e-12))
+        wet_rms = float(np.sqrt(np.mean(wet_r[:, sm].astype(np.float64) ** 2) + 1e-12))
+        fdr_r = float(np.clip(20.0 * np.log10(dry_rms / wet_rms) + sp.room_send_db, -36.0, 6.0))
+        wet_r_scaled = (wet_r.astype(np.float64) * (10.0 ** (fdr_r / 20.0)))
+        fx_sum += wet_r_scaled
+        fx_meta["room"] = {"plugin": sp.room_plugin, "fader_db": round(fdr_r, 2), "target_rel_db": sp.room_send_db}
+        stage_log.append({"stage": "fx_room", **fx_meta["room"], **rec_r})
+        if collector is not None:
+            collector.capture_plugin(CH_FX_ROOM, "room_reverb", sp.room_plugin, plug_r, meta=fx_meta["room"])
+            pq_r, _ = pp.acquire("persistent_q")
+            _configure_fx_post_eq_pq(pq_r, sp.room_hpf_hz, sp.room_lpf_hz)
+            collector.capture_plugin(CH_FX_ROOM, "room_post_eq", "persistent_q", pq_r)
+
+    # Plate (Ducked tail)
+    if sp.plate_plugin != "none":
+        eff_p = sp.plate_plugin
+        plug_p, rec_p = pp.acquire(eff_p)
+        if eff_p == "rev_plate_140":
+            set_vst3_param_strict(plug_p, "on_off", "Active")
+            set_vst3_param_strict(plug_p, "blend_dry_wet", 1.0)
+            set_vst3_param_strict(plug_p, "pre_delay_ms", float(sp.plate_predelay_ms))
+            set_vst3_param_strict(plug_p, "decay_time", float(sp.plate_decay_s))
+            set_vst3_param_strict(plug_p, "hp_filter_hz", float(sp.plate_hpf_hz))
+            set_vst3_param_strict(plug_p, "post_eq_on_off", False)
+            if not _check_reverb_active(plug_p, sr):
+                eff_p = "exponential_r2"
+                plug_p, rec_p = pp.acquire(eff_p)
+        if eff_p == "exponential_r2":
+            configure_clean_plate_r2(
+                plug_p,
+                rvb_time=float(np.clip(sp.plate_decay_s, 0.55, 1.8)),
+                predelay_ms=sp.plate_predelay_ms,
+                lpf_hz=sp.plate_lpf_hz,
+            )
+        wet_p = v8_chain.run_plugin(plug_p, lead_stereo, sr)
+        wet_p = v8_dsp.butter_filter(v8_dsp.butter_filter(wet_p, sr, "highpass", sp.plate_hpf_hz), sr, "lowpass", sp.plate_lpf_hz)
+        sm = _active_mask_samples(lead_dry.astype(np.float64), sr)
+        dry_rms = float(np.sqrt(np.mean(lead_dry[sm].astype(np.float64) ** 2) + 1e-12))
+        wet_rms = float(np.sqrt(np.mean(wet_p[:, sm].astype(np.float64) ** 2) + 1e-12))
+        fdr_p = float(np.clip(20.0 * np.log10(dry_rms / wet_rms) + sp.plate_send_db, -36.0, 6.0))
+        wet_p_ducked = _apply_sidechain_duck((wet_p * (10.0 ** (fdr_p / 20.0))).astype(np.float32), lead_dry, sr, sp.plate_duck_db)
+        fx_sum += wet_p_ducked.astype(np.float64)
+        fx_meta["plate"] = {"plugin": eff_p, "fader_db": round(fdr_p, 2), "target_rel_db": sp.plate_send_db, "duck_db": sp.plate_duck_db}
+        stage_log.append({"stage": "fx_plate", **fx_meta["plate"], **rec_p})
+        if collector is not None:
+            collector.capture_plugin(CH_FX_PLATE, "main_reverb", eff_p, plug_p, meta=fx_meta["plate"])
+            pq_p, _ = pp.acquire("persistent_q")
+            _configure_fx_post_eq_pq(pq_p, sp.plate_hpf_hz, sp.plate_lpf_hz)
+            collector.capture_plugin(CH_FX_PLATE, "plate_post_eq", "persistent_q", pq_p)
+
+    # Optional Delay
+    if sp.delay_plugin != "none":
+        plug_d, rec_d = pp.acquire(sp.delay_plugin)
+        delay_ms = float(np.clip((60000.0 / max(diag.tempo_bpm, 55.0)) * 0.5, 160.0, 520.0))  # 1/8 note
+        if sp.delay_plugin == "waves_h_delay":
+            for k, v in (
+                ("bypass", False),
+                ("mix", 100.0),
+                ("sync", "MS"),
+                ("delay_sec", delay_ms),
+                ("bpm", float(np.clip(diag.tempo_bpm, 40.0, 240.0))),
+                ("feedback", 16.0),
+                ("pingpong", True),
+                ("hipass", sp.delay_hpf_hz),
+                ("lopass", sp.delay_lpf_hz),
+                ("analog", "Off"),
+            ):
+                if k in plug_d.parameters:
+                    with contextlib.suppress(Exception):
+                        set_vst3_param_strict(plug_d, k, v)
+        else:
+            for k, v in (("bypass", False), ("mix", 100.0), ("delay_time", delay_ms / 1000.0), ("feedback", 18.0)):
+                if k in plug_d.parameters:
+                    with contextlib.suppress(Exception):
+                        set_vst3_param_strict(plug_d, k, v)
+        wet_d = v8_chain.run_plugin(plug_d, lead_stereo, sr)
+        wet_d = v8_dsp.butter_filter(v8_dsp.butter_filter(wet_d, sr, "highpass", sp.delay_hpf_hz), sr, "lowpass", sp.delay_lpf_hz)
+        sm = _active_mask_samples(lead_dry.astype(np.float64), sr)
+        dry_rms = float(np.sqrt(np.mean(lead_dry[sm].astype(np.float64) ** 2) + 1e-12))
+        wet_rms = float(np.sqrt(np.mean(wet_d[:, sm].astype(np.float64) ** 2) + 1e-12))
+        fdr_d = float(np.clip(20.0 * np.log10(dry_rms / wet_rms) + sp.delay_send_db, -38.0, 4.0))
+        wet_d_ducked = _apply_sidechain_duck((wet_d * (10.0 ** (fdr_d / 20.0))).astype(np.float32), lead_dry, sr, 4.0)
+        fx_sum += wet_d_ducked.astype(np.float64)
+        fx_meta["delay"] = {"plugin": sp.delay_plugin, "fader_db": round(fdr_d, 2), "delay_ms": round(delay_ms, 1)}
+        stage_log.append({"stage": "fx_delay", **fx_meta["delay"], **rec_d})
+        if collector is not None:
+            collector.capture_plugin(CH_FX_DELAY, "delay", sp.delay_plugin, plug_d, meta=fx_meta["delay"])
+
+    vocal_bus = (lead_stereo.astype(np.float64) + fx_sum).astype(np.float32)
+
+    # ------------------------------------------------------------------
+    # 3. Optional Vocal Bus Glue (ONLY if 3-stage comp plan selected it)
+    # ------------------------------------------------------------------
+    for st in plan.bus_stages:
+        if st.role == "bus_glue_comp":
+            plug_b, rec_b = pp.acquire(st.plugin_key)
+            cal_b = _extract_calib_slice(_to_mono(vocal_bus), sr, max_s=20.0)
+            cal_b_st = np.stack([cal_b, cal_b], axis=0)
+            mask_b = v8_dsp.active_mask(cal_b, sr)
+            vca_kw = {
+                "ratio": float(st.params.get("ratio", 2.5)),
+                "attack_norm": float(st.params.get("attack_norm", 0.9)),
+                "release_norm": float(st.params.get("release_norm", 0.65)),
+                "sc_hpf_hz": 120.0,
+                "output_db": 0.0,
+                "dry_wet": 100.0,
+                "output_drive": 0.1,
+            }
+            configure_softube_vca(plug_b, threshold_db=10.0, **vca_kw)
+            neutral_b = v8_chain.run_plugin(plug_b, cal_b_st, sr)
+            cal = v8_dsp.calibrate(
+                lambda thr, _pb=plug_b, _cb=cal_b_st: (set_vst3_param_strict(_pb, "compression_db", float(thr)), v8_chain.run_plugin(_pb, _cb, sr))[1],
+                lambda y_, _cb=cal_b_st, _nb=neutral_b, _mb=mask_b: v8_chain._static_gain_comp_gr(_cb, y_, _nb, _mb, sr),
+                float(st.params.get("target_gr_db", 1.8)),
+                -36.0,
+                -8.0,
+                iters=4,
+                tol=0.25,
+            )
+            set_vst3_param_strict(plug_b, "compression_db", float(cal.value))
+            mk_b = float(np.clip(cal.measured, 0.0, 8.0))
+            set_vst3_param_strict(plug_b, "output_db", round(mk_b, 2))
+            vocal_bus = v8_chain.run_plugin(plug_b, vocal_bus, sr)
+            mb = {"gr_db": round(cal.measured, 2), "makeup_db": round(mk_b, 2)}
+            stage_log.append({"slot_id": st.slot_id, "role": st.role, "plugin": st.plugin_key, "measured": mb, **rec_b})
+            if collector is not None:
+                collector.capture_plugin(CH_VOCAL_BUS, st.role, st.plugin_key, plug_b, meta=mb)
+
+    # ------------------------------------------------------------------
+    # 4. Multi-Cue Perceived Auditory Distance Placement & Smooth Automation
+    # ------------------------------------------------------------------
+    tel0, _fwd_curve = measure_perceived_distance(
+        vocal_bus,
+        lead_dry,
+        inst_work,
+        sr,
+        weights=cue_weights,
+        target_mid_margin_db=plan.target_mid_margin_db,
+        target_micro_dyn_db=plan.target_output_micro_dyn_db,
+        backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
+    )
+    # Place base bus gain so median active mid_margin lands at target_mid_margin_db
+    base_place_db = float(np.clip(plan.target_mid_margin_db - tel0.mid_margin_db, -10.0, 8.0))
+    vocal_placed = (vocal_bus.astype(np.float64) * (10.0 ** (base_place_db / 20.0))).astype(np.float32)
+
+    # Re-measure frame forwardness at placed level and compute smooth slew-limited distance-lock automation
+    _tel1, fwd_placed = measure_perceived_distance(
+        vocal_placed,
+        lead_dry * (10.0 ** (base_place_db / 20.0)),
+        inst_work,
+        sr,
+        weights=cue_weights,
+        target_mid_margin_db=plan.target_mid_margin_db,
+        target_micro_dyn_db=plan.target_output_micro_dyn_db,
+        backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
+    )
+    hop_s = 0.050
+    # Smooth raw forwardness with 0.8s moving window so automation reacts to musical phrases, not syllables
+    k_win = max(3, round(0.8 / hop_s))
+    fwd_smooth = np.convolve(fwd_placed, np.ones(k_win) / float(k_win), mode="same")
+    # Center around 0 so automation only stabilizes phrase-to-phrase distance without shifting overall level
+    fwd_centered = fwd_smooth - float(np.median(fwd_smooth))
+    raw_auto_db = -float(plan.macro_intent.distance_lock_strength) * 0.70 * fwd_centered
+    auto_frames_db = _slew_limit_curve(
+        raw_auto_db,
+        hop_s=hop_s,
+        max_slew_db_per_s=plan.max_slew_db_per_s,
+        max_abs_db=plan.max_automation_db,
+    )
+
+    # Upsample frame automation smoothly to sample rate and apply to vocal_placed
+    t_frames = np.arange(auto_frames_db.size, dtype=np.float64) * hop_s
+    t_samps = np.arange(n, dtype=np.float64) / float(sr)
+    auto_samp_db = np.interp(t_samps, t_frames, auto_frames_db) if auto_frames_db.size > 1 else np.zeros(n)
+    vocal_final = (vocal_placed.astype(np.float64) * (10.0 ** (auto_samp_db[None, :] / 20.0))).astype(np.float32)
+
+    # ------------------------------------------------------------------
+    # 5. Backing (Untouched by default — vocal-first discipline!) + Master Bus
+    # ------------------------------------------------------------------
+    if plan.backing_ducking_enabled:
+        inst_final = _apply_light_backing_collision_duck(inst_work, lead_dry, sr, max_db=0.9)
+    else:
+        inst_final = inst_work
+
+    mix_sum = (inst_final.astype(np.float64) + vocal_final.astype(np.float64)).astype(np.float32)
+
+    # Final distance telemetry on the real rendered mix
+    final_tel, _ = measure_perceived_distance(
+        vocal_final,
+        lead_dry * (10.0 ** (base_place_db / 20.0)),
+        inst_final,
+        sr,
+        weights=cue_weights,
+        target_mid_margin_db=plan.target_mid_margin_db,
+        target_micro_dyn_db=plan.target_output_micro_dyn_db,
+        backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
+        automation_curve_db=auto_frames_db,
+    )
+
+    # Transparent Master Glue & True Peak Limiter
+    master = mix_sum
+    for st in plan.master_stages:
+        plug_m, rec_m = pp.acquire(st.plugin_key)
+        if st.role == "master_bus_glue":
+            configure_softube_vca(
+                plug_m,
+                threshold_db=-16.0,
+                ratio=float(st.params.get("ratio", 2.0)),
+                attack_norm=float(st.params.get("attack_norm", 2.1)),
+                release_norm=float(st.params.get("release_norm", 0.7)),
+                sc_hpf_hz=float(st.params.get("sc_hpf_hz", 110.0)),
+                output_db=0.0,
+                dry_wet=50.0,
+                output_drive=0.1,
+            )
+            master = v8_chain.run_plugin(plug_m, master, sr)
+            stage_log.append({"slot_id": st.slot_id, "role": st.role, "plugin": st.plugin_key, **rec_m})
+            if collector is not None:
+                collector.capture_plugin(CH_MASTER, st.role, st.plugin_key, plug_m)
+        elif st.role == "master_true_peak_limiter":
+            # Push cleanly to commercial target LUFS (-9.8 LUFS) before Wave Breaker -0.8 dBTP safety
+            cur_m_lufs = _measure_active_lufs_stereo(master, sr)
+            push_db = float(np.clip(MASTER_TARGET_LUFS - cur_m_lufs, -6.0, 10.0)) if np.isfinite(cur_m_lufs) else 0.0
+            master_in = (master.astype(np.float64) * (10.0 ** (push_db / 20.0))).astype(np.float32)
+            thr = float(st.params.get("threshold_db", -0.8))
+            for k, v in (("bypass", False), ("threshold", thr)):
+                if k in plug_m.parameters:
+                    with contextlib.suppress(Exception):
+                        set_vst3_param_strict(plug_m, k, v)
+            master = v8_chain.run_plugin(plug_m, master_in, sr)
+            # Hard safety clip guard at -0.5 dBFS
+            pk = float(np.max(np.abs(master))) + 1e-12
+            if pk > 0.944:
+                master = (master * (0.944 / pk)).astype(np.float32)
+            stage_log.append({"slot_id": st.slot_id, "role": st.role, "plugin": st.plugin_key, "push_db": round(push_db, 2), **rec_m})
+            if collector is not None:
+                collector.capture_plugin(CH_MASTER, st.role, st.plugin_key, plug_m)
+
+    # Loudness-matched -14.0 LUFS listening copy (for zero-bias human A/B comparison!)
+    m_lufs = _measure_active_lufs_stereo(master, sr)
+    l14_gain_db = float(np.clip(-14.0 - m_lufs, -16.0, 12.0)) if np.isfinite(m_lufs) else 0.0
+    master_14 = (master.astype(np.float64) * (10.0 ** (l14_gain_db / 20.0))).astype(np.float32)
+    pk14 = float(np.max(np.abs(master_14))) + 1e-12
+    if pk14 > 0.96:
+        master_14 = (master_14 * (0.96 / pk14)).astype(np.float32)
+
+    return {
+        "master": master,
+        "master_14lufs": master_14,
+        "vocal_bus": vocal_final,
+        "lead_dry": lead_dry,
+        "inst_final": inst_final,
+        "base_place_db": round(base_place_db, 2),
+        "lead_in_gain_db": lead_in_gain_db,
+        "inst_in_gain_db": round(inst_gain_db, 2),
+        "auto_times_s": t_frames,
+        "auto_values_db": auto_frames_db,
+        "fx_meta": fx_meta,
+        "distance": final_tel,
+        "stage_log": stage_log,
+    }

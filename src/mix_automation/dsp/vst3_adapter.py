@@ -657,6 +657,7 @@ def configure_early_room_phoenix(
     size_m: float = 8.0,
     rvb_time: float = 0.44,
     predelay_ms: float = 10.0,
+    damp_fc: float = 5200.0,
 ) -> None:
     """Configure Exponential Audio PhoenixVerb as a tight studio Early-Reflection room glue."""
     set_vst3_param_strict(plug, "mix", 100.0)
@@ -665,7 +666,7 @@ def configure_early_room_phoenix(
     set_vst3_param_strict(plug, "rvb_time", float(np.clip(rvb_time, 0.28, 0.75)))
     set_vst3_param_strict(plug, "predelay", float(np.clip(predelay_ms, 3.0, 30.0)))
     set_vst3_param_strict(plug, "earlylvl", 0.0)
-    set_vst3_param_strict(plug, "damp_fc", 5200.0)
+    set_vst3_param_strict(plug, "damp_fc", float(np.clip(damp_fc, 2000.0, 12000.0)))
 
 
 def configure_mautopitch_hard_tune(

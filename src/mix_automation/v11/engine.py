@@ -1,0 +1,361 @@
+"""End-to-end v11 orchestrator: stem loading, slice extraction, VST3 render, and Studio One 5.5 export."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+
+from mix_automation.io.audio_loader import consolidate_vocal_stem_folder, load_audio
+from mix_automation.pipeline import discover_song_assets
+from mix_automation.v8 import s1_export as v8_s1
+from mix_automation.v9 import s1_automation as s1_auto
+from mix_automation.v9.plugin_slots import PresetCollector
+from mix_automation.v9.s1_export import (
+    BusChannelSpec,
+    LiveTrackSpec,
+    SendSpec,
+    check_song_v9,
+    write_live_song,
+)
+from mix_automation.v11.analyzer import _frame_rms_db, _to_mono, _to_stereo_2xn, diagnose_song
+from mix_automation.v11.dsp_core import (
+    CH_FX_DELAY,
+    CH_FX_PLATE,
+    CH_FX_ROOM,
+    CH_LEAD,
+    CH_MASTER,
+    CH_VOCAL_BUS,
+    PluginPool,
+    execute_v11_chain,
+)
+from mix_automation.v11.models import (
+    DistanceCueWeights,
+    SongDiagnosis,
+    V11MacroIntent,
+    V11RenderResult,
+)
+from mix_automation.v11.planner import build_chain_plan, format_plan_markdown
+
+DEFAULT_PREF_PATH = Path("profiles/v11_user_preferences.json")
+
+
+def load_song_audio_pair(song_dir: Path, target_sr: int = 44100) -> tuple[np.ndarray, np.ndarray, int, str]:
+    """Load main lead vocal (mono) and backing track (stereo 2xN) from a raw song directory."""
+    assets = discover_song_assets(song_dir)
+    inst_path = assets.get("inst")
+    stem_files = list(assets.get("stems") or [])
+    if not isinstance(inst_path, Path):
+        raise FileNotFoundError(f"Instrumental/off-vocal stem not found in {song_dir}")
+    if not stem_files:
+        raise FileNotFoundError(f"Main vocal stem not found in {song_dir}")
+
+    inst_audio, sr = load_audio(inst_path, target_sr=target_sr, mono=False)
+    inst_st = _to_stereo_2xn(inst_audio)
+    consolidated = consolidate_vocal_stem_folder(stem_files, target_sr=sr)
+    lead_mono = _to_mono(consolidated.lead_mono)
+    n = min(lead_mono.size, inst_st.shape[1])
+    return lead_mono[:n].astype(np.float32), inst_st[:, :n].astype(np.float32), int(sr), song_dir.name
+
+
+def select_representative_slice(
+    vocal_mono: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    *,
+    slice_dur_s: float = 36.0,
+) -> tuple[float, float]:
+    """Automatically pick a high-value 36s window containing both active singing and chorus transition."""
+    n = min(vocal_mono.size, inst_stereo.shape[1])
+    dur_s = n / float(sr)
+    if dur_s <= slice_dur_s + 2.0:
+        return 0.0, dur_s
+
+    v_rms = _frame_rms_db(vocal_mono.astype(np.float64), sr, win_ms=500.0, hop_ms=250.0)
+    b_rms = _frame_rms_db(_to_mono(inst_stereo), sr, win_ms=500.0, hop_ms=250.0)
+    m = min(v_rms.size, b_rms.size)
+    v_rms, b_rms = v_rms[:m], b_rms[:m]
+    v_act = (v_rms > float(np.percentile(v_rms, 90)) - 20.0).astype(np.float64)
+
+    win_f = max(4, round(slice_dur_s / 0.25))
+    best_score = -1e9
+    best_idx = 0
+    for i in range(0, max(1, m - win_f), 4):
+        va = v_act[i : i + win_f]
+        br = b_rms[i : i + win_f]
+        # Reward high vocal activity + dynamic contrast (e.g., B-melody -> Chorus transition!)
+        act_frac = float(np.mean(va))
+        contrast = float(np.percentile(br, 90) - np.percentile(br, 20))
+        chorus_energy = float(np.percentile(br, 85))
+        score = 3.0 * act_frac + 0.35 * min(contrast, 10.0) + 0.12 * chorus_energy
+        if score > best_score:
+            best_score = score
+            best_idx = i
+    start_s = round(best_idx * 0.25, 2)
+    return start_s, round(min(dur_s, start_s + slice_dur_s), 2)
+
+
+def load_user_preferences(pref_path: Path = DEFAULT_PREF_PATH) -> tuple[V11MacroIntent, DistanceCueWeights]:
+    """Load persisted user macro intent & distance-cue weights if present."""
+    if not pref_path.exists():
+        return V11MacroIntent(), DistanceCueWeights()
+    data = json.loads(pref_path.read_text(encoding="utf-8"))
+    intent = V11MacroIntent.from_dict(data.get("macro_intent", {}))
+    weights = DistanceCueWeights.from_dict(data.get("distance_cue_weights", {}))
+    return intent, weights
+
+
+def _export_v11_studio_one_song(
+    out_dir: Path,
+    song_name: str,
+    lead_raw_wav: Path,
+    inst_raw_wav: Path,
+    sr: int,
+    tempo_bpm: float,
+    render_out: dict[str, Any],
+    collector: PresetCollector,
+) -> tuple[Path, list[str]]:
+    """Export the exact dynamically selected v11 VST3 chain to a live PreSonus Studio One 5.5 `.song`."""
+    uid_vbus = v8_s1._uid()
+    uid_room = v8_s1._uid()
+    uid_plate = v8_s1._uid()
+    uid_delay = v8_s1._uid()
+
+    def _inserts_for(channel: str) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            (ins.s1_spec_key, ins.preset_rel_path)
+            for ins in collector.inserts
+            if ins.channel == channel
+        )
+
+    fx_meta = render_out["fx_meta"]
+    fx_channels: list[BusChannelSpec] = []
+    lead_sends: list[SendSpec] = []
+
+    if "room" in fx_meta:
+        fx_channels.append(
+            BusChannelSpec(
+                kind="AudioEffectChannel",
+                uid=uid_room,
+                label="FX Room",
+                color="FF66CCFF",
+                gain_db=float(fx_meta["room"]["fader_db"]),
+                dest_uid=uid_vbus,
+                dest_label="Vocal Bus",
+                solo_safe=True,
+                inserts=_inserts_for(CH_FX_ROOM),
+            )
+        )
+        lead_sends.append(SendSpec(dest_uid=uid_room, dest_label="FX Room", level_db=0.0))
+
+    if "plate" in fx_meta:
+        fx_channels.append(
+            BusChannelSpec(
+                kind="AudioEffectChannel",
+                uid=uid_plate,
+                label="FX Plate",
+                color="FFCC88FF",
+                gain_db=float(fx_meta["plate"]["fader_db"]),
+                dest_uid=uid_vbus,
+                dest_label="Vocal Bus",
+                solo_safe=True,
+                inserts=_inserts_for(CH_FX_PLATE),
+            )
+        )
+        lead_sends.append(SendSpec(dest_uid=uid_plate, dest_label="FX Plate", level_db=0.0))
+
+    if "delay" in fx_meta:
+        fx_channels.append(
+            BusChannelSpec(
+                kind="AudioEffectChannel",
+                uid=uid_delay,
+                label="FX Delay",
+                color="FFFFCC66",
+                gain_db=float(fx_meta["delay"]["fader_db"]),
+                dest_uid=uid_vbus,
+                dest_label="Vocal Bus",
+                solo_safe=True,
+                inserts=_inserts_for(CH_FX_DELAY),
+            )
+        )
+        lead_sends.append(SendSpec(dest_uid=uid_delay, dest_label="FX Delay", level_db=0.0))
+
+    # Encode multi-cue distance-lock automation into Studio One native `.envelopex` on Vocal Lead
+    auto_t = np.asarray(render_out["auto_times_s"], dtype=np.float64)
+    auto_db = np.asarray(render_out["auto_values_db"], dtype=np.float64)
+    base_db = float(render_out["base_place_db"])
+    pts_s = s1_auto.simplify_automation_points(auto_t, auto_db + base_db, tol_db=0.12)
+    pts_beats = [(t_s * tempo_bpm / 60.0, g_db) for t_s, g_db in pts_s]
+    env_bytes = s1_auto.encode_envelopex(pts_beats)
+
+    group_buses = [
+        BusChannelSpec(
+            kind="AudioGroupChannel",
+            uid=uid_vbus,
+            label="Vocal Bus",
+            color="FF4499FF",
+            gain_db=0.0,
+            dest_uid=v8_s1.MASTER_UID,
+            dest_label=v8_s1.MASTER_LABEL,
+            inserts=_inserts_for(CH_VOCAL_BUS),
+        )
+    ]
+
+    tracks = [
+        LiveTrackSpec(
+            name="Vocal Lead (v11)",
+            wav=lead_raw_wav,
+            color="FF33AAFF",
+            stereo=False,
+            gain_db=float(render_out["base_place_db"]),
+            dest_uid=uid_vbus,
+            dest_label="Vocal Bus",
+            inserts=_inserts_for(CH_LEAD),
+            sends=tuple(lead_sends),
+            automation_read=True,
+            volume_envelopex=env_bytes,
+            show_automation=True,
+        ),
+        LiveTrackSpec(
+            name="Inst (Off-Vocal)",
+            wav=inst_raw_wav,
+            color="FFFF8833",
+            stereo=True,
+            gain_db=float(render_out["inst_in_gain_db"]),
+            dest_uid=v8_s1.MASTER_UID,
+            dest_label=v8_s1.MASTER_LABEL,
+        ),
+    ]
+
+    song_path = out_dir / f"{song_name}_v11_live.song"
+    if song_path.exists():
+        idx = 2
+        while (out_dir / f"{song_name}_v11_live_{idx:02d}.song").exists():
+            idx += 1
+        song_path = out_dir / f"{song_name}_v11_live_{idx:02d}.song"
+    write_live_song(
+        song_path=song_path,
+        tracks=tracks,
+        group_buses=group_buses,
+        fx_channels=fx_channels,
+        presets=collector.presets,
+        sr=sr,
+        tempo_bpm=tempo_bpm,
+        title=f"{song_name} (v11 Dynamic Clean Core)",
+        master_inserts=list(_inserts_for(CH_MASTER)),
+    )
+    issues = check_song_v9(song_path)
+    return song_path, issues
+
+
+def run_v11_song(
+    song_dir: Path,
+    out_dir: Path,
+    *,
+    intent: V11MacroIntent | None = None,
+    cue_weights: DistanceCueWeights | None = None,
+    enable_backing_ducking: bool = False,
+    slice_mode: bool = False,
+    slice_start_s: float | None = None,
+    slice_dur_s: float = 36.0,
+    export_s1: bool = True,
+    pool: PluginPool | None = None,
+    precomputed_diag: SongDiagnosis | None = None,
+) -> V11RenderResult:
+    """Run the full v11 pipeline (or fast representative slice) for a song directory."""
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lead_full, inst_full, sr, song_name = load_song_audio_pair(song_dir)
+
+    # Always diagnose on the full song so dynamic plugin selection reflects the whole track
+    diag = precomputed_diag or diagnose_song(lead_full, inst_full, sr, song_name=song_name)
+
+    if intent is None or cue_weights is None:
+        saved_i, saved_w = load_user_preferences()
+        intent = intent or saved_i
+        cue_weights = cue_weights or saved_w
+
+    plan = build_chain_plan(diag, intent, enable_backing_ducking=enable_backing_ducking)
+
+    if slice_mode:
+        if slice_start_s is None:
+            s0, s1 = select_representative_slice(lead_full, inst_full, sr, slice_dur_s=slice_dur_s)
+        else:
+            s0 = max(0.0, float(slice_start_s))
+            s1 = min(lead_full.size / float(sr), s0 + float(slice_dur_s))
+        i0, i1 = round(s0 * sr), round(s1 * sr)
+        lead_in = lead_full[i0:i1]
+        inst_in = inst_full[:, i0:i1]
+    else:
+        lead_in = lead_full
+        inst_in = inst_full
+
+    collector = PresetCollector() if export_s1 else None
+    render_out = execute_v11_chain(
+        lead_in,
+        inst_in,
+        sr,
+        diag,
+        plan,
+        cue_weights=cue_weights,
+        pool=pool,
+        collector=collector,
+    )
+
+    mix_wav = out_dir / f"{song_name}_v11_mix.wav"
+    mix14_wav = out_dir / f"{song_name}_v11_listen_-14LUFS.wav"
+    vbus_wav = out_dir / f"{song_name}_v11_vocal_bus.wav"
+    sf.write(mix_wav, render_out["master"].T, sr, subtype="PCM_24")
+    sf.write(mix14_wav, render_out["master_14lufs"].T, sr, subtype="PCM_24")
+    sf.write(vbus_wav, render_out["vocal_bus"].T, sr, subtype="PCM_24")
+
+    # Save readable Japanese diagnosis & chain selection rationale
+    plan_md_path = out_dir / "diagnosis_and_chain.md"
+    plan_md_path.write_text(format_plan_markdown(diag, plan), encoding="utf-8")
+
+    song_path_str: str | None = None
+    s1_issues: list[str] = []
+    if export_s1 and collector is not None:
+        stems_dir = out_dir / "s1_stems"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        lead_raw_wav = stems_dir / "Vocal_Lead_Staged.wav"
+        inst_raw_wav = stems_dir / "Inst_Raw.wav"
+        # Export gain-staged lead matching the exact plugin input level so Studio One reproduces 1:1
+        g_lin = 10.0 ** (float(render_out["lead_in_gain_db"]) / 20.0)
+        sf.write(lead_raw_wav, (lead_in.astype(np.float64) * g_lin).astype(np.float32), sr, subtype="PCM_24")
+        sf.write(inst_raw_wav, inst_in.T.astype(np.float32), sr, subtype="PCM_24")
+        song_path, s1_issues = _export_v11_studio_one_song(
+            out_dir,
+            song_name,
+            lead_raw_wav,
+            inst_raw_wav,
+            sr,
+            diag.tempo_bpm,
+            render_out,
+            collector,
+        )
+        song_path_str = str(song_path)
+
+    elapsed = time.perf_counter() - t0
+    res = V11RenderResult(
+        song_name=song_name,
+        out_dir=str(out_dir),
+        mix_wav=str(mix_wav),
+        vocal_bus_wav=str(vbus_wav),
+        song_path=song_path_str,
+        diagnosis=diag,
+        plan=plan,
+        distance=render_out["distance"],
+        stage_log=render_out["stage_log"],
+        s1_issues=s1_issues,
+        elapsed_s=elapsed,
+    )
+    (out_dir / "v11_report.json").write_text(
+        json.dumps(res.to_dict(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return res

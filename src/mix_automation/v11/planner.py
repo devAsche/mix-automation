@@ -1,0 +1,544 @@
+"""Transparent Dynamic Chain & Plugin Selector for MIX Automation v11.
+
+Decides plugin count, order, and character from objective vocal + backing acoustic diagnosis
+plus the user's 8-dimensional macro intent — never forcing a rigid fixed chain or song-specific
+hardcoded EQ/space bans.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from mix_automation.v11.models import (
+    ChainPlan,
+    PluginStageSpec,
+    SongDiagnosis,
+    SpacePlan,
+    V11MacroIntent,
+)
+
+CH_LEAD = "Vocal_Lead"
+CH_VOCAL_BUS = "Vocal_Bus"
+CH_MASTER = "Master"
+
+
+def _plan_space(diag: SongDiagnosis, intent: V11MacroIntent) -> SpacePlan:
+    """Derive Room / Plate / Delay plan from backing diffuse-field analysis + lyric density.
+
+    Zero hardcoded 'always dark/short' rule:
+    - High space_confidence -> trusts measured backing diffuse LPF, width, and blind RT60.
+    - Low space_confidence (dense wall-of-sound) -> smoothly blends toward backing spectral tilt
+      (color match) and vocal syllable-rate headroom (decay/ducking).
+    """
+    b = diag.backing
+    v = diag.vocal
+    conf = float(np.clip(b.space_confidence, 0.1, 0.95))
+
+    # 1. Color / LPF target: blend measured diffuse 80% rolloff with backing tilt expectation
+    # Warm backing tilt (~ -6.2) -> ~3600 Hz; bright pop tilt (~ -3.8) -> ~7200 Hz
+    bk_bright_idx = float(np.clip((b.spectral_tilt_db_per_oct - (-5.1)) / 1.5, -1.0, 1.0))
+    fallback_lpf_hz = float(np.clip(5000.0 + 1800.0 * bk_bright_idx, 2800.0, 8200.0))
+    measured_lpf_hz = float(np.clip(b.diffuse_lpf_80pct_hz * 1.05, 2600.0, 9000.0))
+    base_lpf_hz = conf * measured_lpf_hz + (1.0 - conf) * fallback_lpf_hz
+    # User macro brightness shift (+/- 35%)
+    bright_mult = float(2.0 ** (0.45 * intent.space_brightness))
+    plate_lpf_hz = round(float(np.clip(base_lpf_hz * bright_mult, 2400.0, 9500.0)), 0)
+    # Early room is naturally slightly warmer than plate tail to keep vocal seated without fizz
+    room_lpf_hz = round(float(np.clip(plate_lpf_hz * 0.80, 2200.0, 7800.0)), 0)
+
+    # 2. Decay time: blend blind_rt60 with lyric speed / backing packing headroom
+    # Fast dense lyrics (syllable_rate > 4.5/s) need tighter decay to stay intelligible;
+    # slow ballads (< 2.5/s) welcome lush decay.
+    lyric_headroom = float(np.clip((4.8 - v.syllable_rate_hz) / 2.6, 0.0, 1.0))
+    fallback_rt60 = float(np.clip(0.95 + 1.15 * lyric_headroom - 0.35 * b.packing_density, 0.70, 2.40))
+    measured_rt60 = float(np.clip(b.blind_rt60_s, 0.55, 2.80))
+    eff_rt60 = conf * measured_rt60 + (1.0 - conf) * fallback_rt60
+    # Tempo-aware plate decay (1 to 3 beats bounded by eff_rt60)
+    beat_s = 60.0 / max(diag.tempo_bpm, 55.0)
+    plate_decay_s = round(float(np.clip(0.65 * eff_rt60 + 0.35 * (2.0 * beat_s), 0.75, 2.50)), 2)
+    room_decay_s = round(float(np.clip(0.32 + 0.18 * (eff_rt60 - 0.8), 0.30, 0.65)), 2)
+
+    # 3. Predelay: sync gently to tempo / lyric rate so consonants stay crisp before tail enters
+    room_predelay_ms = round(float(np.clip(8.0 + 4.0 * (1.0 - b.packing_density), 6.0, 16.0)), 1)
+    plate_predelay_ms = round(float(np.clip(beat_s * 1000.0 / 16.0, 18.0, 48.0)), 1)
+
+    # 4. Wet send levels (relative to dry vocal): driven by backing diffuse ratio + user macro
+    # Higher backing diffuse ratio -> vocal needs slightly more ambient glue to inhabit the same space
+    diff_bias_db = float(np.clip((b.diffuse_energy_ratio - 0.25) * 12.0, -3.0, 3.0))
+    amt_shift_db = float(3.5 * intent.space_amount)
+    room_send_db = round(float(np.clip(-15.5 + 0.7 * diff_bias_db + 0.8 * amt_shift_db, -22.0, -9.5)), 2)
+    plate_send_db = round(
+        float(np.clip(-17.0 + diff_bias_db + 1.5 * lyric_headroom - 1.5 * b.packing_density + amt_shift_db, -24.0, -10.0)),
+        2,
+    )
+
+    # Plate ducking scales with lyric speed & packing density so tails bloom in gaps, never smearing words
+    plate_duck_db = round(float(np.clip(2.0 + 2.2 * b.packing_density + 1.2 * (1.0 - lyric_headroom), 1.5, 5.5)), 2)
+
+    # 5. Choose Reverb & Delay plugins dynamically by musical character
+    room_plugin = "phoenix_verb"
+    # Warm/vintage/organic tracks favor Rev PLATE-140 (with runtime silent-bypass safety fallback to R2);
+    # bright/modern/electronic tracks favor clean Exponential Audio R2
+    plate_plugin = "exponential_r2" if (bk_bright_idx >= 0.05 or b.backing_archetype == "bright_pop_electronic") else "rev_plate_140"
+
+    # Delay: skip on ultra-sparse acoustic ballads unless user asks for more space;
+    # choose warm analog H-Delay on warm/rock tracks, clean kHs Dual Delay on crisp modern tracks
+    if b.backing_archetype == "sparse_acoustic" and intent.space_amount < 0.15:
+        delay_plugin = "none"
+        delay_send_db = -60.0
+    else:
+        delay_plugin = "khs_dual_delay" if bk_bright_idx >= 0.15 else "waves_h_delay"
+        delay_send_db = round(float(np.clip(-21.5 + 0.7 * amt_shift_db, -28.0, -14.0)), 2)
+
+    room_hpf_hz = 260.0
+    plate_hpf_hz = round(float(np.clip(320.0 + 120.0 * b.mid_occupancy, 280.0, 480.0)), 0)
+    delay_hpf_hz = 380.0
+    delay_lpf_hz = round(float(np.clip(plate_lpf_hz * 0.72, 2000.0, 5200.0)), 0)
+
+    rationale = (
+        f"オケ拡散音場分析 (conf={conf:.2f}, diffuse={b.diffuse_energy_ratio:.2f}, "
+        f"diff_lpf80={b.diffuse_lpf_80pct_hz:.0f}Hz, blind_RT60={b.blind_rt60_s:.2f}s) ＋ "
+        f"歌詞速度 ({v.syllable_rate_hz:.1f}/s) から決定: "
+        f"Room={room_plugin} (LPF {room_lpf_hz:.0f}Hz, {room_decay_s}s, {room_send_db:+.1f}dB), "
+        f"Plate={plate_plugin} (LPF {plate_lpf_hz:.0f}Hz, {plate_decay_s}s, {plate_send_db:+.1f}dB, duck {plate_duck_db}dB), "
+        f"Delay={delay_plugin}"
+    )
+    return SpacePlan(
+        room_plugin=room_plugin,
+        room_send_db=room_send_db,
+        room_decay_s=room_decay_s,
+        room_predelay_ms=room_predelay_ms,
+        room_hpf_hz=room_hpf_hz,
+        room_lpf_hz=room_lpf_hz,
+        plate_plugin=plate_plugin,
+        plate_send_db=plate_send_db,
+        plate_decay_s=plate_decay_s,
+        plate_predelay_ms=plate_predelay_ms,
+        plate_hpf_hz=plate_hpf_hz,
+        plate_lpf_hz=plate_lpf_hz,
+        plate_duck_db=plate_duck_db,
+        delay_plugin=delay_plugin,
+        delay_send_db=delay_send_db,
+        delay_lpf_hz=delay_lpf_hz,
+        delay_hpf_hz=delay_hpf_hz,
+        confidence_used=round(conf, 3),
+        rationale=rationale,
+    )
+
+
+def build_chain_plan(
+    diag: SongDiagnosis,
+    intent: V11MacroIntent | None = None,
+    *,
+    enable_backing_ducking: bool = False,
+) -> ChainPlan:
+    """Dynamically select plugins, stage count, order, and acoustic targets from SongDiagnosis."""
+    mi = intent or V11MacroIntent()
+    v = diag.vocal
+    b = diag.backing
+
+    lead_stages: list[PluginStageSpec] = []
+    bus_stages: list[PluginStageSpec] = []
+    master_stages: list[PluginStageSpec] = []
+    summary: list[str] = []
+
+    # ------------------------------------------------------------------
+    # 1. Pre-Comp Surgical Cleanup (ONLY if resonance/rumble/boxiness warrants it)
+    # ------------------------------------------------------------------
+    pre_cuts: list[dict[str, float]] = []
+    # HPF always needed if sub_rumble exists or low-end mic prox is heavy
+    hpf_hz = 85.0 if v.ltass_dev_db.get("chest_prox", 0.0) < 1.5 else 100.0
+    needs_box_cut = v.ltass_dev_db.get("box_lowmid", 0.0) >= 1.6
+    needs_prox_cut = v.ltass_dev_db.get("chest_prox", 0.0) >= 1.8
+    needs_res_cuts = v.resonance_severity_db >= 2.8 and len(v.resonance_peaks_hz) > 0
+
+    if needs_prox_cut:
+        cut_db = round(float(np.clip(-0.55 * v.ltass_dev_db["chest_prox"], -3.5, -1.0)), 2)
+        pre_cuts.append({"freq_hz": 185.0, "gain_db": cut_db, "q": 1.3})
+    if needs_box_cut:
+        cut_db = round(float(np.clip(-0.55 * v.ltass_dev_db["box_lowmid"], -3.5, -1.0)), 2)
+        pre_cuts.append({"freq_hz": 440.0, "gain_db": cut_db, "q": 1.6})
+    if needs_res_cuts:
+        for f_hz, prom_db in v.resonance_peaks_hz[:3]:
+            cut_db = round(float(np.clip(-0.55 * prom_db, -4.5, -1.2)), 2)
+            pre_cuts.append({"freq_hz": f_hz, "gain_db": cut_db, "q": 4.8})
+
+    pre_surgical_enabled = bool(pre_cuts) or v.ltass_dev_db.get("sub_rumble", -26.0) > -18.0
+    if pre_surgical_enabled:
+        reason = (
+            f"コンプ前整理が必要 (res={v.resonance_severity_db:.1f}dB, "
+            f"prox_dev={v.ltass_dev_db.get('chest_prox', 0):+.1f}dB, "
+            f"box_dev={v.ltass_dev_db.get('box_lowmid', 0):+.1f}dB) → HPF {hpf_hz:.0f}Hz + 減算 {len(pre_cuts)} バンド"
+        )
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="pre_eq",
+                role="pre_surgical_eq",
+                plugin_key="persistent_q",
+                channel=CH_LEAD,
+                reason=reason,
+                params={"hpf_hz": hpf_hz, "bands": pre_cuts},
+            )
+        )
+        summary.append(f"[Pre-EQ] Persistent Q 採用: {reason}")
+    else:
+        summary.append("[Pre-EQ] 省略: 生ボーカルの低域・共振が十分クリーンなため不要")
+
+    # Conditional Soothe2: ONLY when harsh/boxy resonance severity actually demands dynamic taming
+    soothe_enabled = (
+        v.resonance_severity_db >= 4.0
+        or v.mic_character in ("bright_harsh", "boxy_roomy")
+        or v.ltass_dev_db.get("sibilance_harsh", 0.0) >= 2.2
+    )
+    if soothe_enabled:
+        soothe_depth = round(
+            float(np.clip(1.6 + 0.25 * max(0.0, v.resonance_severity_db - 3.0) + 0.3 * max(0.0, v.ltass_dev_db.get("sibilance_harsh", 0.0)), 1.5, 3.8)),
+            2,
+        )
+        soothe_focus_lo = 1800.0 if v.mic_character == "bright_harsh" else 450.0
+        reason = (
+            f"動的共振抑制が必要 (mic={v.mic_character}, res={v.resonance_severity_db:.1f}dB, "
+            f"harsh_dev={v.ltass_dev_db.get('sibilance_harsh', 0):+.1f}dB) → Soothe2 depth={soothe_depth}"
+        )
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="pre_soothe",
+                role="resonance_suppressor",
+                plugin_key="soothe2",
+                channel=CH_LEAD,
+                reason=reason,
+                params={"depth": soothe_depth, "focus_lo_hz": soothe_focus_lo, "focus_hi_hz": 8500.0},
+            )
+        )
+        summary.append(f"[Resonance] Soothe2 採用: {reason}")
+    else:
+        summary.append("[Resonance] Soothe2 省略: 動的共振抑制が必要なレベルの刺さり・箱鳴りなし")
+
+    # ------------------------------------------------------------------
+    # 2. Dynamic Compressor Topology (1, 2, or 3 stages — calibrated to OUTPUT micro-dynamics!)
+    # ------------------------------------------------------------------
+    # Compute target output 100ms P90-P10 (smaller = tighter internal pressure, locked distance)
+    # Dense rock wall needs tighter vocal (~4.5 dB); sparse acoustic allows natural breath (~6.8 dB)
+    base_target_micro = float(np.clip(7.0 - 2.4 * b.packing_density, 4.4, 7.2))
+    target_micro_dyn = round(float(np.clip(base_target_micro - 1.2 * mi.compression_tightness, 3.6, 8.2)), 2)
+
+    dyn_demand = (
+        max(0.0, v.micro_dyn_p90_p10_db - target_micro_dyn) * 0.55
+        + max(0.0, v.macro_swing_p95_p15_db - 10.0) * 0.35
+        + max(0.0, v.crest_db - 12.5) * 0.30
+        + b.packing_density * 2.5
+    )
+
+    if dyn_demand < 3.6 and b.packing_density < 0.45 and mi.compression_tightness < 0.35:
+        comp_stages = 1
+    elif dyn_demand >= 7.2 or (b.packing_density >= 0.62 and v.macro_swing_p95_p15_db >= 12.5):
+        comp_stages = 3
+    else:
+        comp_stages = 2
+
+    if comp_stages == 1:
+        # 1-stage gentle cohesive leveling
+        plug_k = "uad_la2a" if b.spectral_tilt_db_per_oct <= -4.9 else "waves_c1"
+        reason = (
+            f"1 段コンプ選定 ({plug_k}): ボーカルの元ダイナミクスが安定 "
+            f"(micro={v.micro_dyn_p90_p10_db:.1f}dB, macro={v.macro_swing_p95_p15_db:.1f}dB) かつ疎なオケ "
+            f"(density={b.packing_density:.2f}) → 出力 micro={target_micro_dyn:.1f}dB 目標"
+        )
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="comp_1",
+                role="output_dyn_leveler",
+                plugin_key=plug_k,
+                channel=CH_LEAD,
+                reason=reason,
+                params={"target_micro_dyn_db": target_micro_dyn, "max_gr_db": 5.5, "attack_ms": 8.0, "release_ms": 110.0, "ratio": 2.5},
+            )
+        )
+        summary.append(f"[Comp: 1段] {reason}")
+
+    elif comp_stages == 2:
+        # 2-stage: Fast peak catcher + Output-dynamics-calibrated optical body leveler
+        fast_atk = round(float(np.clip(5.0 - 0.35 * max(0.0, v.crest_db - 11.0), 1.0, 5.0)), 1)
+        stage1_plug = "waves_c1" if b.backing_archetype == "bright_pop_electronic" else "waves_rcomp"
+        stage2_plug = "waves_cla3a" if (b.backing_archetype == "dense_rock_wall" and b.spectral_tilt_db_per_oct > -5.2) else "uad_la2a"
+        peak_gr = round(float(np.clip(2.4 + 0.25 * max(0.0, v.crest_db - 12.0) + 0.6 * mi.compression_tightness, 1.8, 4.8)), 2)
+
+        r1 = f"2 段コンプ [1/2] ピーク制御 ({stage1_plug}, atk={fast_atk}ms, ratio=3.2, peak_gr={peak_gr}dB): 語頭の飛び出しのみ抑制"
+        r2 = f"2 段コンプ [2/2] 内圧・母音維持 ({stage2_plug}): 出力 micro_dyn={target_micro_dyn:.1f}dB 目標で実測較正"
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="comp_1",
+                role="peak_catcher",
+                plugin_key=stage1_plug,
+                channel=CH_LEAD,
+                reason=r1,
+                params={"target_gr_db": peak_gr, "attack_ms": fast_atk, "release_ms": 65.0, "ratio": 3.2},
+            )
+        )
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="comp_2",
+                role="output_dyn_leveler",
+                plugin_key=stage2_plug,
+                channel=CH_LEAD,
+                reason=r2,
+                params={"target_micro_dyn_db": target_micro_dyn, "max_gr_db": 7.5},
+            )
+        )
+        summary.append(f"[Comp: 2段] {stage1_plug} (ピーク) → {stage2_plug} (出力 micro={target_micro_dyn:.1f}dB 目標)")
+
+    else:
+        # 3-stage: Fast FET/RComp transient control -> Deep Opto body -> Vocal Bus VCA glue
+        use_76 = v.crest_db >= 14.5 or b.backing_archetype == "dense_rock_wall"
+        stage1_plug = "waves_cla76" if use_76 else "waves_rcomp"
+        stage2_plug = "uad_la2a"
+        peak_gr = round(float(np.clip(3.2 + 0.25 * max(0.0, v.crest_db - 12.5) + 0.7 * mi.compression_tightness, 2.5, 5.5)), 2)
+        bus_glue_gr = round(float(np.clip(1.6 + 0.5 * mi.compression_tightness, 1.0, 2.8)), 2)
+
+        r1 = f"3 段コンプ [1/3] 高速ピーク制御 ({stage1_plug}, peak_gr={peak_gr}dB): 高クレスト/高密度オケ対応"
+        r2 = f"3 段コンプ [2/3] 内圧・母音レベリング ({stage2_plug}): 出力 micro_dyn={target_micro_dyn:.1f}dB 目標で実測較正"
+        r3 = f"3 段コンプ [3/3] バス接着 ({'vca_compressor'}, glue_gr={bus_glue_gr}dB): 距離感の最終ロック"
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="comp_1",
+                role="peak_catcher",
+                plugin_key=stage1_plug,
+                channel=CH_LEAD,
+                reason=r1,
+                params={"target_gr_db": peak_gr, "attack_ms": 1.2, "release_ms": 55.0, "ratio": 4.0},
+            )
+        )
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="comp_2",
+                role="output_dyn_leveler",
+                plugin_key=stage2_plug,
+                channel=CH_LEAD,
+                reason=r2,
+                params={"target_micro_dyn_db": target_micro_dyn, "max_gr_db": 8.0},
+            )
+        )
+        bus_stages.append(
+            PluginStageSpec(
+                slot_id="bus_glue",
+                role="bus_glue_comp",
+                plugin_key="vca_compressor",
+                channel=CH_VOCAL_BUS,
+                reason=r3,
+                params={"target_gr_db": bus_glue_gr, "ratio": 2.5, "attack_norm": 0.9, "release_norm": 0.65},
+            )
+        )
+        summary.append(
+            f"[Comp: 3段] {stage1_plug} → {stage2_plug} (出力 micro={target_micro_dyn:.1f}dB) → Bus VCA Glue ({bus_glue_gr}dB)"
+        )
+
+    # ------------------------------------------------------------------
+    # 3. Conditional Saturation (OFF when clean/acoustic/already gritty; ON only when backing calls for it)
+    # ------------------------------------------------------------------
+    sat_score = (b.harmonic_grit - 0.42) + 0.35 * (0.50 - v.harmonic_density) + 0.55 * mi.saturation_drive
+    if mi.saturation_drive <= -0.45 or (b.backing_archetype == "sparse_acoustic" and mi.saturation_drive < 0.25):
+        saturation_enabled = False
+    else:
+        saturation_enabled = sat_score > 0.08
+
+    if saturation_enabled:
+        if b.backing_archetype == "dense_rock_wall" or mi.saturation_drive > 0.45:
+            sat_plug = "saturation_knob"
+            sat_amt = round(float(np.clip(0.9 + 0.9 * sat_score, 0.7, 2.2)), 2)
+            sat_params = {"amount": sat_amt, "sat_type": "NEUTRAL", "bandpass_lo_hz": 220.0, "bandpass_hi_hz": 3500.0}
+            reason = f"高密度オケ (grit={b.harmonic_grit:.2f}) に対し中域限定サチュレーション採用 (Saturation Knob amt={sat_amt}, 220-3500Hz)"
+        else:
+            sat_plug = "slick_eq"
+            sat_drive = round(float(np.clip(2.5 + 2.5 * sat_score, 2.0, 5.5)), 2)
+            sat_params = {"drive_db": sat_drive, "out_stage": "Silky", "eq_model": "American"}
+            reason = f"自然な倍音補強を採用 (TDR VOS SlickEQ Silky drive={sat_drive}dB)"
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="saturation",
+                role="harmonic_saturator",
+                plugin_key=sat_plug,
+                channel=CH_LEAD,
+                reason=reason,
+                params=sat_params,
+            )
+        )
+        summary.append(f"[Saturation] {sat_plug} 採用: {reason}")
+    else:
+        summary.append(
+            f"[Saturation] 省略 (未インサート): オケ構成 ({b.backing_archetype}, grit={b.harmonic_grit:.2f}) と声の倍音量に対し不要"
+        )
+
+    # ------------------------------------------------------------------
+    # 4. Bidirectional Post-Comp Tonal Shaping EQ (allows BOTH boosts for dark mics AND cuts for harsh mics)
+    # ------------------------------------------------------------------
+    base_deltas = dict(diag.tonal_target_delta_db)
+    # Apply user macro intent (tonal_warmth & presence_clarity) symmetrically
+    post_bands_map = {
+        "chest_prox": round(float(np.clip(base_deltas.get("chest_prox", 0.0) + 0.9 * mi.tonal_warmth, -3.5, 2.8)), 2),
+        "box_lowmid": round(float(np.clip(base_deltas.get("box_lowmid", 0.0) + 0.4 * mi.tonal_warmth, -3.5, 1.8)), 2),
+        "presence": round(
+            float(np.clip(base_deltas.get("presence", 0.0) + 1.4 * mi.presence_clarity - 0.7 * mi.tonal_warmth, -3.5, 3.8)),
+            2,
+        ),
+        "sibilance_harsh": round(
+            float(np.clip(base_deltas.get("sibilance_harsh", 0.0) - 1.3 * mi.tonal_warmth, -4.0, 2.2)),
+            2,
+        ),
+        "air": round(float(np.clip(base_deltas.get("air", 0.0) - 1.2 * mi.tonal_warmth, -3.5, 2.5)), 2),
+    }
+    # Subtract any pre-EQ chest/box cuts already applied so we never double-cut
+    if needs_prox_cut and post_bands_map["chest_prox"] < 0.0:
+        post_bands_map["chest_prox"] = round(post_bands_map["chest_prox"] * 0.35, 2)
+    if needs_box_cut and post_bands_map["box_lowmid"] < 0.0:
+        post_bands_map["box_lowmid"] = round(post_bands_map["box_lowmid"] * 0.35, 2)
+
+    active_post_bands: list[dict[str, float]] = []
+    band_centers = {
+        "chest_prox": (190.0, 1.1),
+        "box_lowmid": (460.0, 1.3),
+        "presence": (2600.0, 1.0),
+        "sibilance_harsh": (6200.0, 1.4),
+        "air": (10500.0, 0.8),
+    }
+    for bname, g_db in post_bands_map.items():
+        if abs(g_db) >= 0.55:
+            fc, q = band_centers[bname]
+            active_post_bands.append({"band": bname, "freq_hz": fc, "gain_db": g_db, "q": q})
+
+    if active_post_bands:
+        # Use musical broad SlickEQ if simple <=2-band tilt (and SlickEQ isn't already used as saturator),
+        # otherwise precise multi-band Persistent Q
+        has_slick = any(s.plugin_key == "slick_eq" for s in lead_stages)
+        if len(active_post_bands) <= 2 and not has_slick and all(b_["band"] in ("chest_prox", "presence", "air") for b_ in active_post_bands):
+            eq_plug = "slick_eq"
+        else:
+            eq_plug = "persistent_q"
+        desc = ", ".join(f"{b_['band']}({b_['freq_hz']:.0f}Hz)={b_['gain_db']:+.1f}dB" for b_ in active_post_bands)
+        reason = f"双方向トーン整合 (mic={v.mic_character}, オケ傾斜={b.spectral_tilt_db_per_oct:+.1f}dB/oct): {desc}"
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="post_eq",
+                role="post_tonal_eq",
+                plugin_key=eq_plug,
+                channel=CH_LEAD,
+                reason=reason,
+                params={"bands": active_post_bands},
+            )
+        )
+        summary.append(f"[Post-EQ] {eq_plug} 採用: {desc}")
+    else:
+        summary.append("[Post-EQ] 省略: オケ傾斜と声の帯域バランスが既に整合範囲内")
+
+    # ------------------------------------------------------------------
+    # 5. Post-Comp De-Esser (catches sibilance raised by compression without lisping)
+    # ------------------------------------------------------------------
+    deesser_enabled = v.sibilance_excess_db > -0.5 or comp_stages >= 2
+    if deesser_enabled:
+        deess_thr = round(float(np.clip(-20.0 - 0.8 * max(0.0, v.sibilance_excess_db), -28.0, -16.0)), 1)
+        reason = f"コンプ後ディエッサー採用 (sib_ex={v.sibilance_excess_db:+.1f}dB, comp={comp_stages}段): 歯擦音ピークのみ自然制御"
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="post_deess",
+                role="post_comp_deesser",
+                plugin_key="rx10_deess",
+                channel=CH_LEAD,
+                reason=reason,
+                params={"threshold_db": deess_thr, "cutoff_hz": 5400.0},
+            )
+        )
+        summary.append(f"[De-Esser] RX 10 De-ess 採用: {reason}")
+    else:
+        summary.append("[De-Esser] 省略: 歯擦音過多が認められないため不要")
+
+    # ------------------------------------------------------------------
+    # 6. Space Plan (Backing Diffuse-Field + Confidence + Lyric Speed)
+    # ------------------------------------------------------------------
+    space = _plan_space(diag, mi)
+    summary.append(f"[Space] {space.rationale}")
+
+    # ------------------------------------------------------------------
+    # 7. Master Safety Chain (minimal, transparent)
+    # ------------------------------------------------------------------
+    master_stages.append(
+        PluginStageSpec(
+            slot_id="master_glue",
+            role="master_bus_glue",
+            plugin_key="vca_compressor",
+            channel=CH_MASTER,
+            reason="2mix 全体の軽い接着 (parallel/light glue <= 1.2dB)",
+            params={"target_gr_db": 0.9, "ratio": 2.0, "attack_norm": 2.1, "release_norm": 0.7, "sc_hpf_hz": 110.0},
+        )
+    )
+    master_stages.append(
+        PluginStageSpec(
+            slot_id="master_limiter",
+            role="master_true_peak_limiter",
+            plugin_key="wave_breaker",
+            channel=CH_MASTER,
+            reason="トゥルーピーク保護 (-0.8 dBTP)",
+            params={"threshold_db": -0.8},
+        )
+    )
+
+    # Target mid-band (300-3500 Hz) masking margin:
+    # Because bass/drums/highs live outside 300-3500 Hz, a seated vocal (k_vi_lu ~ -1.5..-0.3 LU)
+    # sits roughly +2.8..+3.6 dB above the backing inside the vocal mid-band itself.
+    target_mid_margin = round(float(np.clip(2.8 + 0.6 * b.packing_density + mi.depth_offset_db, 0.2, 6.0)), 2)
+
+    if enable_backing_ducking:
+        summary.append("[Backing Ducking] 有効 (最終仕上げモード: 衝突帯域のみ <= 1.0 dB)")
+    else:
+        summary.append("[Backing Ducking] OFF (ボーカル単体処理でオケへ収める原則を徹底)")
+
+    return ChainPlan(
+        song_name=diag.song_name,
+        comp_stage_count=comp_stages,
+        saturation_enabled=saturation_enabled,
+        pre_surgical_enabled=pre_surgical_enabled,
+        soothe_enabled=soothe_enabled,
+        deesser_enabled=deesser_enabled,
+        backing_ducking_enabled=enable_backing_ducking,
+        target_output_micro_dyn_db=target_micro_dyn,
+        target_mid_margin_db=target_mid_margin,
+        max_automation_db=3.0,
+        max_slew_db_per_s=1.2,
+        lead_stages=tuple(lead_stages),
+        bus_stages=tuple(bus_stages),
+        master_stages=tuple(master_stages),
+        space=space,
+        macro_intent=mi,
+        summary_lines=tuple(summary),
+    )
+
+
+def format_plan_markdown(diag: SongDiagnosis, plan: ChainPlan) -> str:
+    """Format a readable Japanese report explaining the diagnosis and dynamic plugin choices."""
+    lines = [
+        f"# MIX Automation v11 音響診断 & 動的プラグイン選定レポート: {diag.song_name}",
+        "",
+        f"- BPM: `{diag.tempo_bpm:.2f}` / 長さ: `{diag.duration_s:.1f}s` / SR: `{diag.sr} Hz`",
+        f"- 選定コンプ段数: **`{plan.comp_stage_count} 段`** / 出力 micro-dynamics 目標: **`{plan.target_output_micro_dyn_db:.2f} dB`**",
+        f"- サチュレーション: **`{'ON' if plan.saturation_enabled else 'OFF (未インサート)'}`** / オケダッキング: **`{'ON (軽微)' if plan.backing_ducking_enabled else 'OFF (ボーカル単体主義)'}`**",
+        "",
+        "## 1. 音響診断サマリー",
+    ]
+    for note in diag.notes:
+        lines.append(f"- {note}")
+
+    lines.extend(["", "## 2. 動的選定チェーン（Lead → Vocal Bus → Master）", ""])
+    lines.append("| チャンネル | スロット | 選定プラグイン | 選定理由 |")
+    lines.append("| :--- | :--- | :--- | :--- |")
+    for st in (*plan.lead_stages, *plan.bus_stages, *plan.master_stages):
+        lines.append(f"| `{st.channel}` | `{st.slot_id}` | `{st.plugin_key}` | {st.reason} |")
+
+    lines.extend([
+        "",
+        "## 3. 拡散音場ベースの空間設計",
+        f"- {plan.space.rationale}",
+        "",
+        "## 4. 選定サマリー",
+    ])
+    for s in plan.summary_lines:
+        lines.append(f"- {s}")
+    lines.append("")
+    return "\n".join(lines)

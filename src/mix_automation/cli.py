@@ -619,5 +619,97 @@ def list_v9_plugins() -> None:
     console.print(rtbl)
 
 
+@app.command("v11-diagnose")
+def v11_diagnose(
+    song_dir: Path = typer.Argument(..., help="Song directory containing main vocal and off-vocal stems."),
+    out_md: Path | None = typer.Option(None, "--out-md", help="Optional path to save diagnosis & chain plan Markdown."),
+) -> None:
+    """Run v11 acoustic + diffuse-field diagnosis and display dynamic plugin selection plan (no VST load)."""
+    from mix_automation.v11.analyzer import diagnose_song
+    from mix_automation.v11.engine import load_song_audio_pair, load_user_preferences
+    from mix_automation.v11.planner import build_chain_plan, format_plan_markdown
+
+    lead, inst, sr, name = load_song_audio_pair(song_dir)
+    diag = diagnose_song(lead, inst, sr, song_name=name)
+    intent, _w = load_user_preferences()
+    plan = build_chain_plan(diag, intent)
+    md = format_plan_markdown(diag, plan)
+    console.print(md)
+    if out_md is not None:
+        out_md.parent.mkdir(parents=True, exist_ok=True)
+        out_md.write_text(md, encoding="utf-8")
+        console.print(f"[green]Saved diagnosis report -> {out_md}[/green]")
+
+
+@app.command("v11-mix")
+def v11_mix(
+    song_dir: Path = typer.Argument(..., help="Song directory containing vocal and off-vocal stems."),
+    out_dir: Path = typer.Option(Path("data/outputs_v11"), "--out-dir", help="Output root directory."),
+    slice_mode: bool = typer.Option(False, "--slice", help="Render fast representative 36s slice instead of full song."),
+    slice_start: float | None = typer.Option(None, "--slice-start", help="Optional start time in seconds for slice mode."),
+    slice_dur: float = typer.Option(36.0, "--slice-dur", help="Slice duration in seconds."),
+    backing_ducking: bool = typer.Option(False, "--backing-ducking", help="Enable light (<=1dB) collision backing polish (OFF by default)."),
+    no_s1: bool = typer.Option(False, "--no-s1", help="Skip Studio One 5.5 .song export."),
+) -> None:
+    """Run MIX Automation v11 Dynamic Clean Core render + Studio One 5.5 live export."""
+    from mix_automation.v11.engine import run_v11_song
+
+    target_out = out_dir / (f"{song_dir.name}_slice" if slice_mode else song_dir.name)
+    res = run_v11_song(
+        song_dir,
+        target_out,
+        enable_backing_ducking=backing_ducking,
+        slice_mode=slice_mode,
+        slice_start_s=slice_start,
+        slice_dur_s=slice_dur,
+        export_s1=not no_s1,
+    )
+    console.print(f"[bold green]v11 complete in {res.elapsed_s:.1f}s -> {res.out_dir}[/bold green]")
+    console.print(f"  Comp stages: {res.plan.comp_stage_count} | Saturation: {res.plan.saturation_enabled} | S1 issues: {len(res.s1_issues)}")
+    console.print(f"  Distance telemetry: {res.distance.to_dict()}")
+    if res.song_path:
+        console.print(f"  Studio One .song -> {res.song_path}")
+
+
+@app.command("v11-ab-start")
+def v11_ab_start(
+    song_dir: Path = typer.Argument(..., help="Song directory to run blind A/B preference optimization on."),
+    session_dir: Path = typer.Option(Path("data/v11_ab_sessions"), "--session-dir", help="Session root directory."),
+    slice_dur: float = typer.Option(36.0, "--slice-dur", help="Representative slice duration (seconds)."),
+    slice_start: float | None = typer.Option(None, "--slice-start", help="Optional slice start time (seconds)."),
+) -> None:
+    """Generate the next blind X/Y (-14 LUFS) listening pair and synchronized HTML console."""
+    from mix_automation.v11.preference_bo import start_or_advance_ab_round
+
+    sdir = session_dir / song_dir.name
+    info = start_or_advance_ab_round(song_dir, sdir, slice_dur_s=slice_dur, slice_start_s=slice_start)
+    console.print(f"[bold cyan]v11 Blind A/B Round {info['round_idx']} ready ({info['elapsed_s']:.1f}s)[/bold cyan]")
+    console.print(f"  Open console -> {info['html_path']}")
+
+
+@app.command("v11-ab-record")
+def v11_ab_record(
+    session_dir: Path = typer.Argument(..., help="Session directory created by v11-ab-start."),
+    winner: str = typer.Option(..., "--winner", help="Blind winner: X, Y, or tie."),
+    reasons: str = typer.Option("", "--reasons", help="Comma-separated reason tags."),
+    memo: str = typer.Option("", "--memo", help="Optional free-form ear memo."),
+    next_round: bool = typer.Option(False, "--next", help="Immediately generate the next blind A/B round."),
+) -> None:
+    """Record a blind A/B judgment, update Pairwise GP & distance weights, and optionally render next pair."""
+    import json as _json
+
+    from mix_automation.v11.preference_bo import record_ab_judgment, start_or_advance_ab_round
+
+    r_list = [x.strip() for x in reasons.split(",") if x.strip()]
+    out = record_ab_judgment(session_dir, winner, reasons=r_list, memo=memo)
+    console.print(f"[bold green]Recorded Round {out['rounds_completed']} -> updated {out['pref_path']}[/bold green]")
+    console.print(f"  Best macro intent: {out['best_intent']}")
+    console.print(f"  Distance cue weights: {out['distance_cue_weights']}")
+    if next_round:
+        st = _json.loads((session_dir / "session_state.json").read_text(encoding="utf-8"))
+        nxt = start_or_advance_ab_round(Path(st["song_dir"]), session_dir)
+        console.print(f"[bold cyan]Next Round {nxt['round_idx']} ready ({nxt['elapsed_s']:.1f}s) -> {nxt['html_path']}[/bold cyan]")
+
+
 if __name__ == "__main__":
     app()
