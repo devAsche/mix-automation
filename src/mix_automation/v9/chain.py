@@ -1579,6 +1579,7 @@ def v9_lead_sculpt_and_comp(
     from mix_automation.v9.lead_stems import (
         build_role_inputs_from_clips,
         extract_unbroken_phrase_clips,
+        match_same_role_section_tonal_balance,
         match_same_role_stem_tonal_balance,
     )
 
@@ -1616,15 +1617,24 @@ def v9_lead_sculpt_and_comp(
     role_inputs: dict[str, np.ndarray] = {}
     matched_pre_audios: list[np.ndarray] | None = None
     stem_tonal_match_info: dict[str, Any] = {"enabled": False, "adjusted": []}
+    section_tonal_match_info: dict[str, Any] = {"enabled": False, "adjusted": []}
+    use_cl_tonal = float(getattr(profile, "perceptual_closed_loop", 0.0)) >= 0.5
     if multi_stem_lead and individual_main_stems and individual_pre_audios:
         lead_stem_clips = extract_unbroken_phrase_clips(
             individual_main_stems, individual_pre_audios, role_rows, sr
         )
         matched_pre_audios = list(individual_pre_audios)
-        if (
-            float(getattr(profile, "perceptual_closed_loop", 0.0)) >= 0.5
-            and float(getattr(profile, "stem_tonal_match_strength", 0.0)) > 0.02
-        ):
+        if use_cl_tonal and float(getattr(profile, "section_tonal_match_strength", 0.0)) > 0.02:
+            matched_pre_audios, section_tonal_match_info = match_same_role_section_tonal_balance(
+                matched_pre_audios,
+                role_rows,
+                sr,
+                strength=float(profile.section_tonal_match_strength),
+            )
+            log.add(
+                {"stage": "lead_section_tonal_match", "plugin": None, **section_tonal_match_info}
+            )
+        elif use_cl_tonal and float(getattr(profile, "stem_tonal_match_strength", 0.0)) > 0.02:
             matched_pre_audios, stem_tonal_match_info = match_same_role_stem_tonal_balance(
                 matched_pre_audios,
                 lead_stem_clips,
@@ -1635,6 +1645,15 @@ def v9_lead_sculpt_and_comp(
         role_inputs = build_role_inputs_from_clips(
             matched_pre_audios, lead_stem_clips, active_roles, n, sr
         )
+    elif use_cl_tonal and float(getattr(profile, "section_tonal_match_strength", 0.0)) > 0.02:
+        matched_single, section_tonal_match_info = match_same_role_section_tonal_balance(
+            [lead_staged],
+            role_rows,
+            sr,
+            strength=float(profile.section_tonal_match_strength),
+        )
+        lead_staged = matched_single[0]
+        log.add({"stage": "lead_section_tonal_match", "plugin": None, **section_tonal_match_info})
         active_with_clips = [r for r in active_roles if any(c.role == r for c in lead_stem_clips)]
         if active_with_clips:
             active_roles = active_with_clips
@@ -1925,6 +1944,7 @@ def v9_lead_sculpt_and_comp(
         "lead_stem_clips": lead_stem_clips,
         "matched_pre_audios": matched_pre_audios,
         "stem_tonal_match": stem_tonal_match_info,
+        "section_tonal_match": section_tonal_match_info,
     }
     return lead_with_par, primary_eq_cfg, role_rows, sec_bal_rows, section_bundle
 

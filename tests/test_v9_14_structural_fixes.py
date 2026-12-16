@@ -209,3 +209,50 @@ def test_v9_14_2_adaptive_dyn_high_guard_tracks_signal_level_and_is_reversible()
     assert d_adapt["adaptive_dyn_guard"] is True
     assert -30.0 <= d_adapt["dyn_high_belt_thr_dbfs"] <= -15.0
     assert d_adapt["dyn_high_belt_thr_dbfs"] != -22.5
+
+
+def test_v9_14_3_same_role_section_tonal_match_tames_bright_last_chorus_without_touching_clean():
+    from mix_automation.v9.lead_stems import (
+        _measure_stem_upper_rel_db,
+        match_same_role_section_tonal_balance,
+    )
+
+    dur_s = 12.0
+    n = round(dur_s * SR)
+    t = np.arange(n) / SR
+    body = 0.14 * np.sin(2.0 * np.pi * 420.0 * t) + 0.10 * np.sin(2.0 * np.pi * 900.0 * t)
+    # 3 choruses: 0-4s normal, 4-8s normal, 8-12s +6 dB bright outlier
+    sig = (body + 0.025 * np.sin(2.0 * np.pi * 2600.0 * t) + 0.012 * np.sin(2.0 * np.pi * 6000.0 * t)).astype(np.float64)
+    sig[8 * SR :] = (
+        body[8 * SR :]
+        + 0.050 * np.sin(2.0 * np.pi * 2600.0 * t[8 * SR :])
+        + 0.024 * np.sin(2.0 * np.pi * 6000.0 * t[8 * SR :])
+    )
+    rows = [
+        {"label": "01_Chorus", "mix_role": "chorus", "orig_type": "chorus", "t0": 0.0, "t1": 4.0},
+        {"label": "02_Chorus", "mix_role": "chorus", "orig_type": "chorus", "t0": 4.0, "t1": 8.0},
+        {"label": "03_Chorus", "mix_role": "chorus", "orig_type": "chorus", "t0": 8.0, "t1": 12.0},
+    ]
+
+    # Clean signal: 0 sections adjusted
+    clean = (body + 0.025 * np.sin(2.0 * np.pi * 2600.0 * t) + 0.012 * np.sin(2.0 * np.pi * 6000.0 * t)).astype(np.float32)
+    out_c, info_c = match_same_role_section_tonal_balance([clean], rows, SR)
+    assert info_c["adjusted"] == []
+    assert np.allclose(out_c[0], clean)
+
+    # Outlier last chorus: ONLY 03_Chorus is adjusted, residual gap collapses to <= 2.0 dB
+    out_s, info_s = match_same_role_section_tonal_balance([sig.astype(np.float32)], rows, SR)
+    assert len(info_s["adjusted"]) == 1
+    assert info_s["adjusted"][0]["label"] == "03_Chorus"
+    m_early = _measure_stem_upper_rel_db(out_s[0][round(0.7 * SR) : round(3.3 * SR)], SR)
+    m_late = _measure_stem_upper_rel_db(out_s[0][round(8.7 * SR) : round(11.3 * SR)], SR)
+    assert m_early is not None and m_late is not None
+    assert abs(m_late[0] - m_early[0]) <= 1.8
+    assert abs(m_late[1] - m_early[1]) <= 1.8
+
+    # Strictly reversible when strength=0.0
+    out_off, info_off = match_same_role_section_tonal_balance(
+        [sig.astype(np.float32)], rows, SR, strength=0.0
+    )
+    assert info_off["enabled"] is False
+    assert np.allclose(out_off[0], sig.astype(np.float32))

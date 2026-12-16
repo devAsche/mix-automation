@@ -567,6 +567,171 @@ def match_same_role_stem_tonal_balance(
     }
 
 
+def match_same_role_section_tonal_balance(
+    tracks: list[np.ndarray],
+    role_rows: list[dict[str, Any]],
+    sr: int,
+    *,
+    strength: float = 0.88,
+    chorus_deadband_db: float = 2.2,
+    non_chorus_joint_deadband_db: float = 3.5,
+    target_residual_db: float = 0.8,
+    max_cut_db: float = 6.0,
+    crossfade_s: float = 0.6,
+) -> tuple[list[np.ndarray], dict[str, Any]]:
+    """Tame harsh/bright outlier sections within the SAME (mix_role, orig_type) group.
+
+    Works identically on both multi-stem leads (preserving Studio One 5.5 1:1 `lead_stem_XX_pre.wav`
+    parity) and single-stem leads:
+      - Bright-outlier CUT-ONLY (never boosts noise floors in dark/quiet sections).
+      - Leaves cleanly recorded uniform choruses (<= +2.2 dB above role median, e.g. Eva/Kokoronashi)
+        and soft breathy verses/prechoruses (requiring BOTH um & hi > +3.5 dB) 100% untouched.
+      - Uses sequential 2-stage residual measurement (2.6 kHz bell -> re-measure 4-12 kHz -> 4.6 kHz
+        high shelf) so filter-skirt overlap never under- or over-corrects.
+    """
+    st = float(np.clip(strength, 0.0, 1.0))
+    if st <= 0.02 or not tracks or not role_rows:
+        return [np.asarray(a, dtype=np.float32) for a in tracks], {"enabled": False, "adjusted": []}
+
+    n = len(tracks[0])
+    ref_mono = np.sum([np.asarray(a, dtype=np.float64)[:n] for a in tracks], axis=0)
+
+    by_group: dict[tuple[str, str], list[tuple[int, dict[str, Any], float, float]]] = {}
+    for idx_r, row in enumerate(role_rows):
+        rn = row.get("mix_role")
+        if not rn:
+            continue
+        ot = str(row.get("orig_type") or rn)
+        s0 = max(0, min(n, round(float(row["t0"]) * sr)))
+        s1 = max(s0, min(n, round(float(row["t1"]) * sr)))
+        if s1 - s0 < round(1.5 * sr):
+            continue
+        m = _measure_stem_upper_rel_db(ref_mono[s0:s1], sr)
+        if m is None:
+            continue
+        by_group.setdefault((str(rn), ot), []).append((idx_r, row, m[0], m[1]))
+
+    section_fixes: list[tuple[int, int, float, float, dict[str, Any]]] = []
+    for (rn, ot), items in sorted(by_group.items()):
+        if len(items) < 2:
+            continue
+        med_um = float(np.median([it[2] for it in items]))
+        med_hi = float(np.median([it[3] for it in items]))
+        for _idx_r, row, cur_um, cur_hi in items:
+            ex_um = cur_um - med_um
+            ex_hi = cur_hi - med_hi
+            if rn == "chorus":
+                triggered = (ex_um > chorus_deadband_db) or (ex_hi > chorus_deadband_db)
+                db_thr = chorus_deadband_db
+            else:
+                triggered = (ex_um > non_chorus_joint_deadband_db) and (
+                    ex_hi > non_chorus_joint_deadband_db
+                )
+                db_thr = non_chorus_joint_deadband_db
+            if not triggered:
+                continue
+
+            s0 = max(0, min(n, round(float(row["t0"]) * sr)))
+            s1 = max(s0, min(n, round(float(row["t1"]) * sr)))
+            k_um = float(np.clip((ex_um - db_thr) / 1.2, 0.0, 1.0))
+            k_hi = float(np.clip((ex_hi - db_thr) / 1.2, 0.0, 1.0))
+            g_um = 0.0
+            g_hi = 0.0
+            seg_raw = ref_mono[s0:s1]
+            ex_hi_res = ex_hi
+            for _it in range(2):
+                seg_cur = seg_raw
+                if abs(g_um) >= 0.25:
+                    seg_cur = signal.sosfilt(_rbj_peaking_sos(2550.0, g_um, 0.70, sr), seg_cur)
+                if abs(g_hi) >= 0.25:
+                    seg_cur = signal.sosfilt(_rbj_high_shelf_sos(4400.0, g_hi, 0.707, sr), seg_cur)
+                m_cur = _measure_stem_upper_rel_db(seg_cur, sr)
+                if m_cur is None:
+                    break
+                res_um = m_cur[0] - med_um
+                if ex_um > db_thr and res_um > target_residual_db:
+                    d_um = -st * max(k_um, 0.5) * (res_um - target_residual_db)
+                    g_um = float(np.clip(g_um + d_um, -max_cut_db, 0.0))
+                seg_after_um = (
+                    signal.sosfilt(_rbj_peaking_sos(2550.0, g_um, 0.70, sr), seg_raw)
+                    if abs(g_um) >= 0.25
+                    else seg_raw
+                )
+                if abs(g_hi) >= 0.25:
+                    seg_after_um = signal.sosfilt(
+                        _rbj_high_shelf_sos(4400.0, g_hi, 0.707, sr), seg_after_um
+                    )
+                m_hi = _measure_stem_upper_rel_db(seg_after_um, sr)
+                ex_hi_res = (m_hi[1] - med_hi) if m_hi is not None else ex_hi
+                if ex_hi_res > target_residual_db and (ex_hi > db_thr or ex_hi_res > db_thr):
+                    d_hi = -st * max(k_hi, 0.5) * (ex_hi_res - target_residual_db)
+                    g_hi = float(np.clip(g_hi + d_hi, -max_cut_db, 0.0))
+
+            if abs(g_um) < 0.30 and abs(g_hi) < 0.30:
+                continue
+            section_fixes.append(
+                (
+                    s0,
+                    s1,
+                    g_um,
+                    g_hi,
+                    {
+                        "label": str(row.get("label", "")),
+                        "role": rn,
+                        "orig_type": ot,
+                        "t0": round(float(row["t0"]), 2),
+                        "t1": round(float(row["t1"]), 2),
+                        "um_excess_db": round(ex_um, 2),
+                        "hi_excess_db": round(ex_hi, 2),
+                        "hi_residual_after_db": round(ex_hi_res, 2),
+                        "applied_um_2k55_db": round(g_um, 2),
+                        "applied_hi_shelf_4k4_db": round(g_hi, 2),
+                    },
+                )
+            )
+
+    if not section_fixes:
+        return [np.asarray(a, dtype=np.float32) for a in tracks], {
+            "enabled": True,
+            "strength": round(st, 2),
+            "adjusted": [],
+        }
+
+    xf_n = max(16, round(float(crossfade_s) * sr))
+    pad_n = max(xf_n, round(0.5 * sr))
+    out_tracks: list[np.ndarray] = []
+    for arr in tracks:
+        y = np.asarray(arr, dtype=np.float64)[:n].copy()
+        for s0, s1, g_um, g_hi, _meta in section_fixes:
+            if float(np.max(np.abs(y[s0:s1]))) < 1e-5:
+                continue
+            p0 = max(0, s0 - pad_n)
+            p1 = min(n, s1 + pad_n)
+            seg_f = y[p0:p1].copy()
+            if abs(g_um) >= 0.30:
+                seg_f = signal.sosfilt(_rbj_peaking_sos(2550.0, g_um, 0.70, sr), seg_f)
+            if abs(g_hi) >= 0.30:
+                seg_f = signal.sosfilt(_rbj_high_shelf_sos(4400.0, g_hi, 0.707, sr), seg_f)
+            seg_core = seg_f[s0 - p0 : s1 - p0]
+            seg_len = s1 - s0
+            w = np.ones(seg_len, dtype=np.float64)
+            fn = min(xf_n, seg_len // 3)
+            if fn > 1:
+                ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fn)))
+                w[:fn] = ramp
+                w[-fn:] = ramp[::-1]
+            y[s0:s1] = (1.0 - w) * y[s0:s1] + w * seg_core
+        out_tracks.append(y.astype(np.float32))
+
+    return out_tracks, {
+        "enabled": True,
+        "strength": round(st, 2),
+        "chorus_deadband_db": round(float(chorus_deadband_db), 2),
+        "non_chorus_joint_deadband_db": round(float(non_chorus_joint_deadband_db), 2),
+        "adjusted": [meta for *_rest, meta in section_fixes],
+    }
+
+
 def build_role_inputs_from_clips(
     pre_audios: list[np.ndarray],
     clips: list[StemPhraseClip],
