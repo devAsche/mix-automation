@@ -681,7 +681,9 @@ def backing_guided_eq_profile(
     dens_push_scale = 0.82 + 0.18 * t_dens
     # When post-chain closed-loop EQ is active, keep pre-chain static presence/clarity modest
     # so open-loop EQ + SlickEQ + closed-loop EQ never triple-stack upper highs!
-    cl_push_scale = 0.48 if float(getattr(prof, "perceptual_closed_loop", 0.0)) >= 0.5 else 1.0
+    use_cl_eq = float(getattr(prof, "perceptual_closed_loop", 0.0)) >= 0.5
+    use_clean_sub = float(getattr(prof, "clean_subtractive_eq", 0.0)) >= 0.5
+    cl_push_scale = (0.0 if use_clean_sub else 0.48) if use_cl_eq else 1.0
     sec_push_scale = (
         (0.78 if section_tag == "verse" else (0.92 if section_tag == "prechorus" else 1.0))
         * dens_push_scale

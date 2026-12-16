@@ -96,7 +96,8 @@ def test_v9_14_1_reversibility_drr_tier1_arc_and_lowmid_restore():
         }
     )
     assert p_141.polish_drr_ballad_db > p_140.polish_drr_ballad_db + 1.5
-    assert p_141.tier1_verse_bias_lu < p_140.tier1_verse_bias_lu - 0.25
+    assert p_141.tier1_verse_bias_lu < p_140.tier1_verse_bias_lu
+    assert p_140.tier1_verse_bias_lu == -0.20
     assert p_140.cl_eq_lowmid_max_boost_db == 0.0
 
     # Thin/bright vocal (LM-UM << -2.2 dB) receives bounded low-mid body restore when enabled

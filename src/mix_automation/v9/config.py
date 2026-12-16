@@ -19,8 +19,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.14.3"
-V9_VERSION_TAG = "v9_14_3"
+V9_VERSION = "v9.15.0"
+V9_VERSION_TAG = "v9_15_0"
 
 
 class V9Stage(str, Enum):
@@ -148,6 +148,9 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "stem_tonal_match_strength": (0.0, 1.0),
     "section_tonal_match_strength": (0.0, 1.0),
     "dyn_high_guard_adaptive": (0.0, 1.0),
+    # v9.15.0 reversible +-3 dB automation discipline & subtractive 1-role EQ simplification
+    "max_total_auto_swing_db": (0.5, 9.0),
+    "clean_subtractive_eq": (0.0, 1.0),
     # Master bus & integrated vocal balance target (active K-LUFS vocal - inst)
     "vocal_target_offset_lu": (-2.0, 3.0),
     "master_sat_amount": (0.0, 1.2),
@@ -195,16 +198,16 @@ class V9Profile:
     vocal_bus_glue_gr_db: float = 1.4
     vocal_bus_clip_gr_db: float = 0.0
     vocal_bus_clip_knee_db: float = 6.0
-    verse_fader_floor_db: float = -5.5
+    verse_fader_floor_db: float = -1.5
 
     # 3. Section compressor drive & backing-coupled section balance
     section_drive_scale: float = 0.65
     section_drive_max_db: float = 2.5
     section_restore_max_db: float = 1.0
     section_balance_follow: float = 0.85
-    section_chorus_lift_lu: float = 0.75
+    section_chorus_lift_lu: float = 0.45
     section_quiet_tuck_lu: float = -0.60
-    section_balance_max_db: float = 4.5
+    section_balance_max_db: float = 1.5
 
     # 4. Articulation-preserving lead dynamics (open attack -> crisp 粒立ち, gentler LA-2A -> less push)
     rcomp1_gr_db: float = 2.8
@@ -217,10 +220,10 @@ class V9Profile:
     rcomp_release_ms: float = 60.0
     fast_vca_gr_db: float = 3.0
     cla76_target_gr_db: float = 8.5
-    cla76_mix_other: float = 0.10
+    cla76_mix_other: float = 0.13
     cla76_mix_chorus: float = 0.24
-    la2a_gr_other_db: float = 1.8
-    la2a_gr_chorus_db: float = 3.0
+    la2a_gr_other_db: float = 1.6
+    la2a_gr_chorus_db: float = 3.2
 
     # 5. Upper-band harshness guard + clean high-cutoff de-ess + light peak limiter
     soothe_target_db: float = 0.55
@@ -245,13 +248,15 @@ class V9Profile:
     perceptual_closed_loop: float = 1.0
     polish_drr_ballad_db: float = 14.6
     polish_drr_rock_db: float = 16.8
-    tier1_quiet_bias_lu: float = -0.85
-    tier1_verse_bias_lu: float = -0.55
-    tier1_prechorus_bias_lu: float = -0.25
+    tier1_quiet_bias_lu: float = -0.55
+    tier1_verse_bias_lu: float = -0.35
+    tier1_prechorus_bias_lu: float = -0.15
     cl_eq_lowmid_max_boost_db: float = 1.6
     stem_tonal_match_strength: float = 0.0
     section_tonal_match_strength: float = 0.88
     dyn_high_guard_adaptive: float = 1.0
+    max_total_auto_swing_db: float = 3.0
+    clean_subtractive_eq: float = 1.0
 
     # 8. Deeper vocal placement + cohesive 2mix bus glue
     vocal_target_offset_lu: float = 0.85

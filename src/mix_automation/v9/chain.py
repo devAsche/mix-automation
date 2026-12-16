@@ -1329,6 +1329,15 @@ def _run_role_lead_chain(
         if (rack.level_comp2 == "none" and rack.level_comp1 == "vca_compressor")
         else c1_gr
     )
+    use_clean_sub = (
+        float(getattr(profile, "perceptual_closed_loop", 0.0)) >= 0.5
+        and float(getattr(profile, "clean_subtractive_eq", 0.0)) >= 0.5
+    )
+    role_atk1_ms = float(profile.rcomp1_attack_ms) + (
+        (3.5 if rname == "verse" else (1.5 if rname == "prechorus" else 0.0))
+        if use_clean_sub
+        else 0.0
+    )
     _apply_live_stage(
         lambda s: _run_level_comp_slot(
             rack.level_comp1,
@@ -1338,7 +1347,7 @@ def _run_role_lead_chain(
             sr,
             profile.rcomp1_ratio,
             comp1_gr,
-            profile.rcomp1_attack_ms,
+            role_atk1_ms,
             profile.rcomp1_release_ms,
             log,
             collector,
@@ -1390,7 +1399,11 @@ def _run_role_lead_chain(
     eq_src = eq_cfg.get("source") or {}
     body_rel = float(eq_src.get("body_180_700_rel_db", 0.0))
     air_rel = float(eq_src.get("air_8k_14k_rel_db", -15.0))
-    cl_air_scale = 0.48 if float(getattr(profile, "perceptual_closed_loop", 0.0)) >= 0.5 else 1.0
+    cl_air_scale = (
+        (0.30 if use_clean_sub else 0.48)
+        if float(getattr(profile, "perceptual_closed_loop", 0.0)) >= 0.5
+        else 1.0
+    )
     sec_air_scale = (
         (0.72 if rname == "verse" else (0.90 if rname == "prechorus" else 1.0))
         * dens_air_scale

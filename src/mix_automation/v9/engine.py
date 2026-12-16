@@ -482,6 +482,7 @@ def run_v9_automix_for_song(
                     quiet_bias_lu=float(profile.tier1_quiet_bias_lu),
                     verse_bias_lu=float(profile.tier1_verse_bias_lu),
                     prechorus_bias_lu=float(profile.tier1_prechorus_bias_lu),
+                    max_total_swing_db=float(profile.max_total_auto_swing_db),
                 )
                 cl_report["distance_stabilizer"] = stab_info
                 log.add({"stage": "v9_12_closed_loop_distance", "plugin": None, **stab_info})
@@ -518,6 +519,7 @@ def run_v9_automix_for_song(
                     target_k_vi_lu=v9_mp_tgt,
                     max_lowmid_boost_db=float(profile.cl_eq_lowmid_max_boost_db),
                     adaptive_dyn_guard=(float(profile.dyn_high_guard_adaptive) >= 0.5),
+                    clean_subtractive=(float(profile.clean_subtractive_eq) >= 0.5),
                     voice=voice,
                 )
                 cl_report["tonal_glimpse_eq"] = eq_cl_info

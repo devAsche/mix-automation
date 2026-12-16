@@ -123,6 +123,7 @@ def solve_closed_loop_tonal_glimpse_eq(
     max_glimpse_boost_db: float = 1.8,
     max_glimpse_cut_db: float = 1.2,
     adaptive_dyn_guard: bool = True,
+    clean_subtractive: bool = False,
     n_iters: int = 3,
     voice: str = ceq.DEFAULT_VOICE,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, Any]]:
@@ -133,6 +134,10 @@ def solve_closed_loop_tonal_glimpse_eq(
       - `glimpse_ratio_3db_hi` (`GlmpHi`) toward `[0.42, 0.49]` without excessive p90 spikes
     Returns `(preview_audio, persistent_q_cfg, diagnostics)`.
     """
+    if clean_subtractive:
+        max_lowmid_cut_db = min(float(max_lowmid_cut_db), 2.4)
+        max_glimpse_boost_db = min(float(max_glimpse_boost_db), 1.5)
+
     n = min(len(lead_post_chain), inst_stereo.shape[1])
     x0 = np.asarray(lead_post_chain[:n], dtype=np.float32)
     inst_m = np.mean(inst_stereo[:, :n], axis=0, dtype=np.float32)
@@ -504,6 +509,7 @@ def calm_two_tier_distance_control(
     verse_bias_lu: float = -0.55,
     prechorus_bias_lu: float = -0.25,
     chorus_bias_lu: float = 0.35,
+    max_total_swing_db: float | None = None,
 ) -> tuple[np.ndarray, dict[str, list[tuple[float, float]]], dict[str, Any]]:
     """Stabilize song distance smoothly without fader chattering or pause-reset pumping.
 
@@ -576,6 +582,17 @@ def calm_two_tier_distance_control(
     if not anchor_pairs:
         return x0.astype(np.float32), empty_pts, {"enabled": False}
 
+    eff_sec_cut = float(max_section_cut_db)
+    eff_sec_boost = float(max_section_boost_db)
+    eff_phr_cut = float(max_phrase_cut_db)
+    eff_phr_boost = float(max_phrase_boost_db)
+    if max_total_swing_db is not None:
+        sw = max(0.5, float(max_total_swing_db))
+        eff_sec_cut = min(eff_sec_cut, 0.70 * sw)
+        eff_sec_boost = min(eff_sec_boost, 0.70 * sw)
+        eff_phr_cut = min(eff_phr_cut, 0.50 * sw)
+        eff_phr_boost = min(eff_phr_boost, 0.50 * sw)
+
     ref_vi = sum(v * w for v, w in anchor_pairs) / max(sum(w for _, w in anchor_pairs), 1e-6)
     sec_offsets: list[float] = []
     sec_summary: list[dict[str, Any]] = []
@@ -598,8 +615,8 @@ def calm_two_tier_distance_control(
             off = float(
                 np.clip(
                     section_follow * ((ref_vi + bias) - vi),
-                    -max_section_cut_db,
-                    max_section_boost_db,
+                    -eff_sec_cut,
+                    eff_sec_boost,
                 )
             )
         sec_offsets.append(off)
@@ -639,7 +656,7 @@ def calm_two_tier_distance_control(
 
     err = med_slow - vi_slow
     err_dead = np.where(np.abs(err) <= deadband_db, 0.0, err - np.sign(err) * deadband_db)
-    raw_t2 = np.clip(phrase_strength * err_dead, -max_phrase_cut_db, max_phrase_boost_db)
+    raw_t2 = np.clip(phrase_strength * err_dead, -eff_phr_cut, eff_phr_boost)
 
     # Hold/interpolate smoothly across ALL pauses & breaths (NEVER snaps back to 0 dB!)
     act_idx = np.flatnonzero(sm20)
@@ -648,9 +665,12 @@ def calm_two_tier_distance_control(
     )
     t2_sm = ndimage.uniform_filter1d(t2_held, size=max(5, round(0.9 / dt)), mode="nearest")
     t2_slew = _slew_limit_1d(t2_sm, dt_s=dt, max_rate_db_per_s=max_slew_db_per_s)
-    t2_slew = np.clip(t2_slew, -max_phrase_cut_db, max_phrase_boost_db)
+    t2_slew = np.clip(t2_slew, -eff_phr_cut, eff_phr_boost)
 
     total_fr_db = tier1_fr_db + t2_slew
+    if max_total_swing_db is not None:
+        sw = max(0.5, float(max_total_swing_db))
+        total_fr_db = np.clip(total_fr_db, -sw, sw)
 
     # Build sparse, graceful Studio One .envelopex breakpoints per role & apply exact 1:1 curve!
     dur_s = n / float(sr)
@@ -680,13 +700,20 @@ def calm_two_tier_distance_control(
         d_role = np.interp(
             np.arange(nf20, dtype=np.float64), r_idx.astype(np.float64), total_fr_db[r_idx]
         )
+        # Enforce strict combined (base_fader + automation) ceiling so Python & Studio One stay 1:1
+        if max_total_swing_db is not None:
+            sw = max(0.5, float(max_total_swing_db))
+            abs_clamped = np.clip(float(base_fdr) + d_role, -sw, sw)
+            d_role = abs_clamped - float(base_fdr)
         t_aug = np.concatenate(([0.0], frame_t, [dur_s]))
         d_aug = np.concatenate(([d_role[0]], d_role, [d_role[-1]]))
         pts_d = sa.simplify_automation_points(
             t_aug, d_aug, tol_db=0.20, min_dt_s=0.35, max_points=220
         )
+        lo_bp = -max(0.5, float(max_total_swing_db)) if max_total_swing_db is not None else -24.0
+        hi_bp = max(0.5, float(max_total_swing_db)) if max_total_swing_db is not None else 9.5
         role_pts[rn] = [
-            (t_p, round(float(np.clip(float(base_fdr) + d_p, -24.0, 9.5)), 3))
+            (t_p, round(float(np.clip(float(base_fdr) + d_p, lo_bp, hi_bp)), 3))
             for t_p, d_p in pts_d
         ]
         total_pts += len(role_pts[rn])
@@ -713,6 +740,7 @@ def calm_two_tier_distance_control(
         "tier2_max_cut_db": round(float(-np.min(t2_slew)), 2),
         "tier2_max_boost_db": round(float(np.max(t2_slew)), 2),
         "tier2_max_slew_db_s": round(max_slew_meas, 2),
+        "max_total_swing_db": round(float(max_total_swing_db), 2) if max_total_swing_db is not None else None,
         "total_breakpoints": total_pts,
     }
 

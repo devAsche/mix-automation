@@ -54,3 +54,20 @@
 ### 修正内容
 - `v9.14.2` のステム単位整合では、同一ステム内に「張り上げラスサビ」と「静かなアウトロ」が混在するケース（例: `渇愛論Ⅱ` `サビ(5).wav` 内の `09/10_Chorus` と `11_Chorus`）で平均が薄まり、高域差が `1 dB` 弱しか縮まらない課題がありました。
 - [lead_stems.py](file:///c:/MIX_automation/src/mix_automation/v9/lead_stems.py) に `match_same_role_section_tonal_balance` を追加し、同一 `(mix_role, orig_type)` 内で高域が突出する外れ値セクションのみを**カット専用・ソフトニー**（`chorus`: `um` または `hi` が `+2.2 dB` 超、`verse/prechorus`: `um` と `hi` の両方が `+3.5 dB` 超）で役割中央値付近（残差 `+0.8 dB` 目標）へ `0.6 s` クロスフェードで整合します。`2.6 kHz` ベル適用後の残差を実測してから `4.6 kHz` ハイシェルフを決める逐次設計のため、フィルタ裾の重なり誤差がなく、`エバ`・`心做し` の全セクションは `0.0 dB` 無処理のまま保たれます。
+
+## v9.15.0 設計刷新（`±3.0 dB` 音量オートメーション規律＋三重 EQ の引き算簡素化＋`-14 LUFS` A/B 聴き比べ基盤）
+### 可逆性（`v9.14.3` / `v9.14.0` / `v9.11.0` への完全復元）
+- `V9Profile` の以下を上書きするだけで旧挙動へ即座に戻せます:
+  - `max_total_auto_swing_db = 9.0`, `verse_fader_floor_db = -5.5`, `section_balance_max_db = 4.5`, `section_chorus_lift_lu = 0.75`（`v9.14.3` 音量規律）
+  - `clean_subtractive_eq = 0.0`（`v9.14.3` 多段 EQ 挙動）
+  - `section_tonal_match_strength = 0.0`（`v9.14.1`）、`perceptual_closed_loop = 0.0`（`v9.11.0` 開ループ）
+
+### 修正内容
+1. **パート・区間ごとの極端な音量変動を禁止（`±3.0 dB` 厳守）**:
+   - 従来の静的ロールフェーダー（`verse -3.7 dB` 〜 `chorus +1.7 dB`）＋ Tier 1（最大 `-7.5 dB`）＋ Tier 2（最大 `-2.0 dB`）の合算により、落ちサビ（例: `渇愛論Ⅱ` `08_Quiet_Bridge_Verse`「夢のなか〜」）が `-7.3 dB`（サビ比 `9.6 dB` 差）まで沈んでいた構造を改めました。
+   - 静的ロールフェーダーを `[-1.5, +1.5] dB` に引き締めつつ、`calm_two_tier_distance_control` で**「ベースフェーダー＋Tier 1＋Tier 2」の合算値そのものを `[-3.0, +3.0] dB` に厳格クランプ**（Python 音声と Studio One `.envelopex` が完全 1:1 一致）。
+   - 代わりに、A/B メロとサビの距離感・主張差はコンプ設定（Verse は `RComp1` アタック `+3.5 ms` 開放＋`LA-2A 1.6 dB`、Chorus は `LA-2A 3.2 dB`）と並列 `CLA-76` センド（`cla76_mix_other = 0.13`）の密度差で自然につくる方針へ転換しました。
+2. **三重 EQ スタッキングの引き算簡素化（`clean_subtractive_eq = 1.0`）**:
+   - 閉ループ有効時は前段 `Persistent Q #1` を純粋な減算掃除専用（`forward_push = 0`・`clarity_restore = 0`）とし、`SlickEQ` は微細な空気感（`0.30x`、`<= 0.72 dB`）のみに抑え、後段 `Persistent Q #2`（カット上限 `-2.4 dB`・ブースト上限 `+1.5 dB`＋適応動的ハイガード）へトーン調整を一元化しました。
+3. **耳優先 `-14 LUFS` A/B ベンチマーク試聴ハーネス（`scripts/analysis/v9_benchmark_ab.py`）**:
+   - 同一曲のベースラインと候補出力から `-14.0 LUFS` 統一のサビ 15 秒＋A/B メロ（落ちサビ）15 秒 A/B クリップを自動書き出しし、最大フェーダー振れ幅・`kVI`・`DRR`・`Soothe2` 収束・Studio One チェック結果を一括監査できるようにしました。
