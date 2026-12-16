@@ -511,10 +511,13 @@ def compute_bidirectional_tonal_targets(
     }
 
     # Partial correction (45%-65% strength) so natural singer timbre is preserved while mic bias is neutralized
+    # NOTE on vocal register physics: high-key vocals naturally have less 110-750Hz energy than low-key
+    # vocals, so box_lowmid (280-750Hz = mud/boxiness zone) must NEVER be blindly boosted on deficit,
+    # and chest_prox boost is capped very conservatively.
     gains: dict[str, float] = {}
     limits = {
-        "chest_prox": (-4.0, 1.5),        # Gentle cap on chest boost so high-pitched voices aren't muddied
-        "box_lowmid": (-4.5, 1.2),
+        "chest_prox": (-4.0, 0.6),        # Never artificially bloat high-register voices at 190Hz
+        "box_lowmid": (-4.5, 0.0),        # Cut mud/boxiness when excessive; NEVER inject 460Hz mud!
         "presence": (-3.0, 3.2),          # Bidirectional! Allows legitimate boost for genuinely dark/muffled mics
         "sibilance_harsh": (-4.0, 1.8),   # Bidirectional! Cuts harsh mics; gentle lift only on ultra-dull mics
         "air": (-3.0, 2.0),

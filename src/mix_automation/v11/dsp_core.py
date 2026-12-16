@@ -360,8 +360,8 @@ def _calibrate_output_dynamics_leveler(
     if plugin_key == "uad_la2a":
         configure_uad_la2a(plug, peak_reduct=0.0, gain=35.0, mode="Comp")
         neutral = _to_mono(_run_plug(plug, cal_x, sr, mono_only=False))
-        # Binary search peak_reduct in [12, 82] to reach target_micro while keeping GR <= max_gr
-        lo, hi = 12.0, 82.0
+        # Binary search peak_reduct in [12, 92] to reach target_micro while keeping GR <= max_gr
+        lo, hi = 12.0, 92.0
         best_pr, best_err, best_micro, best_gr = 40.0, 1e9, in_micro, 0.0
         for _ in range(5):
             mid = 0.5 * (lo + hi)

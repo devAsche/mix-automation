@@ -292,8 +292,9 @@ def build_chain_plan(
         use_76 = v.crest_db >= 14.5 or b.backing_archetype == "dense_rock_wall"
         stage1_plug = "waves_cla76" if use_76 else "waves_rcomp"
         stage2_plug = "uad_la2a"
-        peak_gr = round(float(np.clip(3.2 + 0.25 * max(0.0, v.crest_db - 12.5) + 0.7 * mi.compression_tightness, 2.5, 5.5)), 2)
-        bus_glue_gr = round(float(np.clip(1.6 + 0.5 * mi.compression_tightness, 1.0, 2.8)), 2)
+        peak_gr = round(float(np.clip(3.2 + 0.25 * max(0.0, v.crest_db - 12.5) + 1.4 * mi.compression_tightness, 2.5, 6.2)), 2)
+        bus_glue_gr = round(float(np.clip(1.6 + 1.1 * mi.compression_tightness, 1.0, 3.2)), 2)
+        opto_max_gr = round(float(np.clip(7.5 + 2.0 * max(0.0, mi.compression_tightness), 6.5, 9.5)), 2)
 
         r1 = f"3 段コンプ [1/3] 高速ピーク制御 ({stage1_plug}, peak_gr={peak_gr}dB): 高クレスト/高密度オケ対応"
         r2 = f"3 段コンプ [2/3] 内圧・母音レベリング ({stage2_plug}): 出力 micro_dyn={target_micro_dyn:.1f}dB 目標で実測較正"
@@ -315,7 +316,7 @@ def build_chain_plan(
                 plugin_key=stage2_plug,
                 channel=CH_LEAD,
                 reason=r2,
-                params={"target_micro_dyn_db": target_micro_dyn, "max_gr_db": 8.0},
+                params={"target_micro_dyn_db": target_micro_dyn, "max_gr_db": opto_max_gr},
             )
         )
         bus_stages.append(
@@ -372,16 +373,18 @@ def build_chain_plan(
     # 4. Bidirectional Post-Comp Tonal Shaping EQ (allows BOTH boosts for dark mics AND cuts for harsh mics)
     # ------------------------------------------------------------------
     base_deltas = dict(diag.tonal_target_delta_db)
-    # Apply user macro intent (tonal_warmth & presence_clarity) symmetrically
+    # Apply user macro intent (tonal_warmth & presence_clarity) cleanly:
+    # Warmth smooths upper-mid/HF harshness (and adds at most a gentle low-end cushion),
+    # NEVER pumping 460Hz box_lowmid mud!
     post_bands_map = {
-        "chest_prox": round(float(np.clip(base_deltas.get("chest_prox", 0.0) + 0.9 * mi.tonal_warmth, -3.5, 2.8)), 2),
-        "box_lowmid": round(float(np.clip(base_deltas.get("box_lowmid", 0.0) + 0.4 * mi.tonal_warmth, -3.5, 1.8)), 2),
+        "chest_prox": round(float(np.clip(base_deltas.get("chest_prox", 0.0) + 0.35 * mi.tonal_warmth, -3.5, 1.0)), 2),
+        "box_lowmid": round(float(np.clip(base_deltas.get("box_lowmid", 0.0) - 0.5 * max(0.0, mi.presence_clarity), -3.5, 0.0)), 2),
         "presence": round(
-            float(np.clip(base_deltas.get("presence", 0.0) + 1.4 * mi.presence_clarity - 0.7 * mi.tonal_warmth, -3.5, 3.8)),
+            float(np.clip(base_deltas.get("presence", 0.0) + 1.5 * mi.presence_clarity - 0.4 * mi.tonal_warmth, -3.5, 3.8)),
             2,
         ),
         "sibilance_harsh": round(
-            float(np.clip(base_deltas.get("sibilance_harsh", 0.0) - 1.3 * mi.tonal_warmth, -4.0, 2.2)),
+            float(np.clip(base_deltas.get("sibilance_harsh", 0.0) - 1.4 * mi.tonal_warmth, -4.0, 2.2)),
             2,
         ),
         "air": round(float(np.clip(base_deltas.get("air", 0.0) - 1.2 * mi.tonal_warmth, -3.5, 2.5)), 2),
