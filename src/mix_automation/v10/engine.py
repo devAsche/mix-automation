@@ -95,7 +95,7 @@ def _process_harmony_bus_light(stems: Any, n: int, sr: int, lead_rms_ref: float)
         a = v8_chain.fit_len(a, n)
         if float(np.max(np.abs(a))) < 1e-5:
             continue
-        a = v8_dsp.butter_filter(v8_dsp.butter_filter(a, sr, "highpass", 200.0), sr, "lowpass", 8500.0)
+        a = v8_dsp.butter_filter(v8_dsp.butter_filter(a, sr, "highpass", 220.0), sr, "lowpass", 5800.0)
         # Subtle 3 kHz presence carve on harmonies so lead vocal stays clearly in front
         from scipy import signal as _sp_sig
         _w0 = 2.0 * np.pi * 3000.0 / float(sr)
@@ -215,7 +215,16 @@ def run_v10_automix_for_song(
             refinement_history: list[dict[str, Any]] = []
             for attempt in range(2):
                 collector = PresetCollector()
-                lead_dry, lead_stats = run_v10_lead_chain(lead_l0_mono, eq_plan, SR, c_cfg, log, collector)
+                lead_dry, lead_stats = run_v10_lead_chain(
+                    lead_l0_mono,
+                    eq_plan,
+                    SR,
+                    c_cfg,
+                    log,
+                    collector,
+                    inst_pocket_cf=inst_pocket,
+                    f0_median_hz=f0_med,
+                )
                 vb_placed, sends, bus_stats = run_v10_space_and_vocal_bus(
                     lead_dry, inst_pocket, space_plan, SR, c_cfg, log, collector, harmony_bus_cf=harmony_bus,
                 )

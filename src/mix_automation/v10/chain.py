@@ -64,10 +64,16 @@ from mix_automation.v9.plugin_slots import (
     is_mono_only_plugin,
     lead_mono_plugin_key,
 )
-from mix_automation.v10.tone_space import ContinuousSpacePlan, OrthogonalEQPlan
+from mix_automation.v10.preprocess import _windowed_band_db
+from mix_automation.v10.tone_space import (
+    ContinuousSpacePlan,
+    OrthogonalEQPlan,
+    solve_post_comp_match_eq,
+)
 from mix_automation.v10.veto_gate import (
     EPS,
     _band_iacc,
+    _band_power_db,
     _to_mono,
     _to_stereo,
     compute_inst_mid_high_brightness,
@@ -81,18 +87,47 @@ from mix_automation.v10.veto_gate import (
 class V10ChainConfig:
     fast_comp: bool = False
     calib_excerpt_s: float = 35.0
-    target_canonical_vi_lu: float = -1.75
+    target_canonical_vi_lu: float = -1.95
+    max_mid_band_vi_db: float = 1.25
     max_comp_band_vi_db: float = 4.40
-    lead_comp1_gr_db: float = 3.5
-    lead_comp2_gr_db: float = 2.6
-    deess_cutoff_hz: float = 6000.0
-    deess_target_db: float = 2.4
-    lead_limiter_gr_db: float = 1.2
-    vocal_bus_glue_gr_db: float = 1.2
+    lead_comp1_gr_db: float = 7.0
+    lead_comp2_gr_db: float = 5.5
+    deess_cutoff_hz: float = 4600.0
+    deess_target_db: float = 2.6
+    deess_target_sib95_db: float = -9.8
+    lead_limiter_gr_db: float = 5.0
+    vocal_bus_glue_gr_db: float = 2.6
     macro_sync_max_db: float = 2.6
+    macro_sync_max_cut_db: float = 5.8
     master_glue_gr_db: float = 1.2
     master_glue_wet_pct: float = 35.0
     master_target_lufs: float = -14.0
+
+
+def _measure_sib_50ms(x: np.ndarray, sr: int) -> tuple[float, float]:
+    """Measure 50ms sibilance-to-body ratio (4.5-12 kHz minus 250-1.8 kHz) p50 & p95 on active frames."""
+    from scipy import signal as _sp_sig
+
+    m = _to_mono(x).astype(np.float64)
+    nyq = sr / 2.0
+    sos_hi = _sp_sig.butter(4, [4500.0 / nyq, min(12000.0, sr * 0.45) / nyq], btype="bandpass", output="sos")
+    sos_bo = _sp_sig.butter(4, [250.0 / nyq, 1800.0 / nyq], btype="bandpass", output="sos")
+    hi = _sp_sig.sosfiltfilt(sos_hi, m)
+    bo = _sp_sig.sosfiltfilt(sos_bo, m)
+    win = max(1, round(0.05 * sr))
+    hop = max(1, round(0.025 * sr))
+    nf = (len(m) - win) // hop
+    if nf < 5:
+        return -18.0, -9.0
+    rms_all = np.array([math.sqrt(float(np.mean(m[i * hop : i * hop + win] ** 2)) + EPS) for i in range(nf)])
+    thr = max(float(np.percentile(rms_all, 75)) * 0.25, 1e-4)
+    act = rms_all > thr
+    if np.count_nonzero(act) < 5:
+        return -18.0, -9.0
+    s_rms = np.array([math.sqrt(float(np.mean(hi[i * hop : i * hop + win] ** 2)) + EPS) for i in range(nf)])[act]
+    b_rms = np.array([math.sqrt(float(np.mean(bo[i * hop : i * hop + win] ** 2)) + EPS) for i in range(nf)])[act]
+    sib = 20.0 * np.log10(s_rms / b_rms)
+    return float(np.median(sib)), float(np.percentile(sib, 95))
 
 
 def _active_k_lufs_mono(x: np.ndarray, sr: int) -> float:
@@ -289,6 +324,9 @@ def run_v10_lead_chain(
     cfg: V10ChainConfig,
     log: v8_chain.StageLog,
     collector: PresetCollector | None = None,
+    *,
+    inst_pocket_cf: np.ndarray | None = None,
+    f0_median_hz: float = 220.0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Stage 2: Sparse orthogonal VST3 Lead chain (strict K-LUFS unity per stage)."""
     pmap = get_plugin_map()
@@ -340,7 +378,7 @@ def run_v10_lead_chain(
     if comp1_key == "vca_compressor":
         before = v8_chain._snapshot(c1_plug)
         configure_softube_vca(
-            c1_plug, threshold_db=10.0, ratio=3.5, attack_norm=0.20, release_norm=0.35,
+            c1_plug, threshold_db=10.0, ratio=4.5, attack_norm=0.25, release_norm=0.35,
             sc_hpf_hz=90.0, output_db=0.0, dry_wet=100.0, output_drive=0.0,
         )
         neutral_ex1 = _run_plug(c1_plug, x_ex1, sr)
@@ -349,28 +387,32 @@ def run_v10_lead_chain(
             set_vst3_param_strict(c1_plug, "compression_db", float(thr))
             return _run_plug(c1_plug, x_ex1, sr)
 
-        cal1 = v8_dsp.calibrate(_vca1, lambda y_: v8_dsp.gr_db(neutral_ex1, y_, mask_ex1, sr), cfg.lead_comp1_gr_db, 10.0, -35.0, iters=6)
+        cal1 = v8_dsp.calibrate(_vca1, lambda y_: v8_dsp.gr_db(neutral_ex1, y_, mask_ex1, sr), cfg.lead_comp1_gr_db, 10.0, -40.0, iters=6)
         set_vst3_param_strict(c1_plug, "compression_db", float(cal1.value))
-        _, mk1 = _unity_match_k_lufs(x_ex1, cal1.audio, sr, max_db=9.0)
+        _, mk1 = _unity_match_k_lufs(x_ex1, cal1.audio, sr, max_db=12.0)
         set_vst3_param_strict(c1_plug, "output_db", float(np.clip(mk1, -12.0, 12.0)))
         y1 = _run_plug(c1_plug, x, sr)
         c1_rec["params"] = v8_chain._changed(before, c1_plug)
         c1_rec["measured"] = {"gr_db": round(cal1.measured, 3), "unity_makeup_db": mk1, "calib_excerpt_s": round(len(x_ex1) / sr, 1)}
     else:
+        # Fast Electro peak pinning (0.5 ms attack, 45 ms Electro release, 6.5:1) locks syllable
+        # transients cleanly onto a steady plane without Opto's sluggish release drag.
         for key, val in (
             ("bypass", False),
             ("mix", 100.0),
-            ("ratio", 3.2),
-            ("attack", 6.0),
-            ("release", 75.0),
+            ("ratio", 6.5),
+            ("attack", 0.5),
+            ("release", 45.0),
+            ("electro_opto", "Electro "),
+            ("warm_smooth", "Warm "),
             ("gain", 0.0),
             ("threshold", v8_chain.RCOMP_NEUTRAL_THR_DB),
         ):
             set_vst3_param_strict(c1_plug, key, val)
         neutral_ex1 = _run_plug(c1_plug, x_ex1, sr, mono_only=c1_mono_only)
         act_in, _ = v8_dsp.p56_threshold_db(x_ex1, sr)
-        lo1 = float(np.clip(act_in - 22.0, *v8_chain.RCOMP_THR_RANGE_DB))
-        hi1 = float(np.clip(act_in + 8.0, *v8_chain.RCOMP_THR_RANGE_DB))
+        lo1 = float(np.clip(act_in - 26.0, *v8_chain.RCOMP_THR_RANGE_DB))
+        hi1 = float(np.clip(act_in + 6.0, *v8_chain.RCOMP_THR_RANGE_DB))
 
         def _rcomp1(thr: float) -> np.ndarray:
             set_vst3_param_strict(c1_plug, "threshold", float(thr))
@@ -382,12 +424,12 @@ def run_v10_lead_chain(
             float(cfg.lead_comp1_gr_db),
             lo1,
             hi1,
-            iters=4,
+            iters=5,
             tol=0.2,
         )
         set_vst3_param_strict(c1_plug, "threshold", float(cal1.value))
-        _, mk1_raw = _unity_match_k_lufs(x_ex1, cal1.audio, sr, max_db=12.0)
-        makeup_db = round(float(np.clip(mk1_raw, 0.0, 12.0)), 2) if cal1.measured > 0.05 else 0.0
+        _, mk1_raw = _unity_match_k_lufs(x_ex1, cal1.audio, sr, max_db=14.0)
+        makeup_db = round(float(np.clip(mk1_raw, 0.0, 14.0)), 2) if cal1.measured > 0.05 else 0.0
         set_vst3_param_strict(c1_plug, "gain", makeup_db)
         y1 = _run_plug(c1_plug, x, sr, mono_only=c1_mono_only)
         c1_rec["params"] = {
@@ -415,7 +457,7 @@ def run_v10_lead_chain(
     x_ex2 = _extract_active_calib_excerpt(x, sr, target_s=cfg.calib_excerpt_s)
     mask_ex2 = v8_dsp.active_mask(x_ex2, sr)
     if comp2_key == "uad_la2a":
-        configure_uad_la2a(c2_plug, peak_reduct=0.0, gain=35.0, mode="Comp")
+        configure_uad_la2a(c2_plug, peak_reduct=0.0, gain=35.0, mode="Limit")
         neutral2_ex = _run_plug(c2_plug, x_ex2, sr)
 
         def _la2a(pr: float) -> np.ndarray:
@@ -466,46 +508,8 @@ def run_v10_lead_chain(
     x = y2
     stats["comp2"] = {"plugin": comp2_key, **c2_rec["measured"]}
 
-    # 4. Sibilance-Only Spectral De-Esser (calibrate on ~35s active excerpt -> 1x full-track render)
-    if "rx10_deess" in pmap and cfg.deess_target_db > 0.1:
-        de_plug, de_rec = v8_chain.load_stage_plugin(pmap["rx10_deess"])
-        before_de = v8_chain._snapshot(de_plug)
-        set_vst3_param_strict(de_plug, "global_bypass", False)
-        set_vst3_param_strict(de_plug, "output_ess_only", False)
-        set_vst3_param_strict(de_plug, "algorithm", "Spectral De-ess")
-        set_vst3_param_strict(de_plug, "absolute_mode", False)
-        set_vst3_param_strict(de_plug, "cutoff_freq", float(cfg.deess_cutoff_hz))
-        set_vst3_param_strict(de_plug, "spectral_shaping", 40.0)
-        set_vst3_param_strict(de_plug, "speed", "Fast")
-        x_ex_de = _extract_active_calib_excerpt(x, sr, target_s=cfg.calib_excerpt_s)
-        mask_ex_de = v8_dsp.active_mask(x_ex_de, sr)
-        sib_ex = v8_chain.sibilant_mask(x_ex_de, sr, mask_ex_de)
-        de_band = (float(cfg.deess_cutoff_hz), min(13500.0, float(cfg.deess_cutoff_hz) + 5500.0))
-
-        def _de(thr: float) -> np.ndarray:
-            set_vst3_param_strict(de_plug, "threshold", float(thr))
-            return v8_chain.run_plugin(de_plug, x_ex_de, sr)
-
-        cal_de = v8_dsp.calibrate(
-            _de, lambda y_: v8_chain.band_attenuation_db(x_ex_de, y_, sr, sib_ex, de_band),
-            cfg.deess_target_db, -26.0, -2.0, iters=5,
-        )
-        set_vst3_param_strict(de_plug, "threshold", float(cal_de.value))
-        y_de = cal_de.audio if len(x_ex_de) == len(x) else v8_chain.run_plugin(de_plug, x, sr)
-        de_rec["params"] = v8_chain._changed(before_de, de_plug)
-        de_rec["measured"] = {
-            "sibilant_atten_db": round(cal_de.measured, 3),
-            "cutoff_hz": cfg.deess_cutoff_hz,
-            "calib_excerpt_s": round(len(x_ex_de) / sr, 1),
-        }
-        log.add({"stage": "v10_lead_deess", **de_rec})
-        if collector is not None:
-            collector.capture_plugin(CH_LEAD, "deesser", "rx10_deess", de_plug, meta=de_rec["measured"])
-        x = y_de
-        stats["deesser"] = de_rec["measured"]
-
-    # 5. Optional Gentle Upper-Harmonic Saturation (ONLY if air/brilliance is genuinely scarce)
-    #    1:1 Studio One parity: no unexported numpy makeup gain; downstream limiter + Vocal Bus fader align level.
+    # 4. Optional Gentle Upper-Harmonic Saturation (ONLY if air/brilliance is genuinely scarce)
+    #    Runs before Limiter & De-esser so downstream dynamics catch any harmonic peaks/sibilants.
     if eq_plan.need_harmonic_air_sat and eq_plan.harmonic_sat_amount > 0.1 and "saturation_knob" in pmap:
         sat_plug, sat_rec = v8_chain.load_stage_plugin(pmap["saturation_knob"])
         before_s = v8_chain._snapshot(sat_plug)
@@ -520,37 +524,201 @@ def run_v10_lead_chain(
         x = y_sat
         stats["harmonic_air_sat"] = sat_rec["measured"]
 
-    # 6. Gentle Safety Lead Peak Limiter (khs_limiter; calibrate on ~35s peak-preserving excerpt -> 1x full render)
+    # 5. Lead Peak Pinning Limiter (Waves L1 Mono AutoRel for true pro vocal crest 8.6-9.2 dB;
+    #    unity K-LUFS aligned via native VST3 `ceiling` for 100% 1:1 Studio One parity!)
     if cfg.lead_limiter_gr_db > 0.1:
-        lim_spec = pmap.get("khs_limiter", v8_chain.KHS_LIMITER)
-        lim_plug, lim_rec = v8_chain.load_stage_plugin(lim_spec)
-        before_l = v8_chain._snapshot(lim_plug)
-        set_vst3_param_strict(lim_plug, "bypass", False)
+        l1_key = lead_mono_plugin_key("waves_l1")
+        use_l1 = (not cfg.fast_comp) and (l1_key in pmap)
         x_ex_l = _extract_active_calib_excerpt(x, sr, target_s=cfg.calib_excerpt_s)
-        peak_db = float(20.0 * np.log10(np.max(np.abs(x_ex_l)) + 1e-12))
-        lo = float(np.clip(peak_db - 7.5, -20.0, 6.0))
-        hi = float(np.clip(peak_db - 0.5, -20.0, 6.0))
-        holder: dict[str, float] = {}
+        if use_l1:
+            l1_mono_only = is_mono_only_plugin(l1_key)
+            lim_plug, lim_rec = v8_chain.load_stage_plugin(pmap[l1_key])
+            before_l = v8_chain._snapshot(lim_plug)
+            set_vst3_param_strict(lim_plug, "bypass", False)
+            set_vst3_param_strict(lim_plug, "auto_release", "On ")
+            abs_ex = np.abs(x_ex_l)
+            p_max_db = float(20.0 * np.log10(np.max(abs_ex) + 1e-12))
+            p999_db = float(20.0 * np.log10(np.percentile(abs_ex, 99.95) + 1e-12))
+            ref_pk_db = min(p_max_db, p999_db + 1.2)
+            thr_db = round(float(np.clip(ref_pk_db - cfg.lead_limiter_gr_db, -28.0, -0.5)), 1)
+            ceil_init = round(float(np.clip(ref_pk_db, -28.0, -0.5)), 1)
+            set_vst3_param_strict(lim_plug, "threshold", thr_db)
+            set_vst3_param_strict(lim_plug, "ceiling", ceil_init)
+            y_ex_l = _run_plug(lim_plug, x_ex_l, sr, mono_only=l1_mono_only)
+            delta_lufs = _active_k_lufs_mono(y_ex_l, sr) - _active_k_lufs_mono(x_ex_l, sr)
+            ceil_final = round(float(np.clip(ceil_init - delta_lufs, -28.0, -0.5)), 1)
+            set_vst3_param_strict(lim_plug, "ceiling", ceil_final)
+            y_l = _run_plug(lim_plug, x, sr, mono_only=l1_mono_only)
+            lim_rec["params"] = v8_chain._changed(before_l, lim_plug)
+            lim_rec["measured"] = {
+                "plugin": l1_key,
+                "target_peak_gr_db": round(float(cfg.lead_limiter_gr_db), 2),
+                "ref_peak_db": round(ref_pk_db, 2),
+                "threshold_db": thr_db,
+                "ceiling_db": ceil_final,
+                "calib_excerpt_s": round(len(x_ex_l) / sr, 1),
+            }
+            log.add({"stage": "v10_lead_limiter", **lim_rec})
+            if collector is not None:
+                collector.capture_plugin(CH_LEAD, "lead_limiter", l1_key, lim_plug, meta=lim_rec["measured"])
+        else:
+            lim_spec = pmap.get("khs_limiter", v8_chain.KHS_LIMITER)
+            lim_plug, lim_rec = v8_chain.load_stage_plugin(lim_spec)
+            before_l = v8_chain._snapshot(lim_plug)
+            set_vst3_param_strict(lim_plug, "bypass", False)
+            set_vst3_param_strict(lim_plug, "release", 25.0)
+            peak_db = float(20.0 * np.log10(np.max(np.abs(x_ex_l)) + 1e-12))
+            lo = float(np.clip(peak_db - 11.0, -20.0, 6.0))
+            hi = float(np.clip(peak_db - 0.5, -20.0, 6.0))
+            holder: dict[str, float] = {}
 
-        def _lim(thr: float) -> np.ndarray:
-            holder["thr"] = thr
-            v8_chain.set_khs_db(lim_plug, "threshold", float(thr), -20.0, 6.0)
-            return v8_chain.run_plugin(lim_plug, x_ex_l, sr)
+            def _lim(thr: float) -> np.ndarray:
+                holder["thr"] = thr
+                v8_chain.set_khs_db(lim_plug, "threshold", float(thr), -20.0, 6.0)
+                return v8_chain.run_plugin(lim_plug, x_ex_l, sr)
 
-        cal_l = v8_dsp.calibrate(_lim, lambda y_: v8_chain.limiter_peak_gr_db(x_ex_l, y_, sr, holder["thr"]), cfg.lead_limiter_gr_db, hi, lo, iters=5)
-        v8_chain.set_khs_db(lim_plug, "threshold", float(cal_l.value), -20.0, 6.0)
-        y_l = cal_l.audio if len(x_ex_l) == len(x) else v8_chain.run_plugin(lim_plug, x, sr)
-        lim_rec["params"] = v8_chain._changed(before_l, lim_plug)
-        lim_rec["measured"] = {
-            "peak_gr_db": round(cal_l.measured, 3),
-            "threshold_db": round(cal_l.value, 2),
-            "calib_excerpt_s": round(len(x_ex_l) / sr, 1),
-        }
-        log.add({"stage": "v10_lead_limiter", **lim_rec})
-        if collector is not None:
-            collector.capture_plugin(CH_LEAD, "lead_limiter", "khs_limiter", lim_plug, meta=lim_rec["measured"])
+            cal_l = v8_dsp.calibrate(_lim, lambda y_: v8_chain.limiter_peak_gr_db(x_ex_l, y_, sr, holder["thr"]), min(cfg.lead_limiter_gr_db, 4.0), hi, lo, iters=6)
+            v8_chain.set_khs_db(lim_plug, "threshold", float(cal_l.value), -20.0, 6.0)
+            y_l = cal_l.audio if len(x_ex_l) == len(x) else v8_chain.run_plugin(lim_plug, x, sr)
+            lim_rec["params"] = v8_chain._changed(before_l, lim_plug)
+            lim_rec["measured"] = {
+                "plugin": "khs_limiter",
+                "peak_gr_db": round(cal_l.measured, 3),
+                "threshold_db": round(cal_l.value, 2),
+                "calib_excerpt_s": round(len(x_ex_l) / sr, 1),
+            }
+            log.add({"stage": "v10_lead_limiter", **lim_rec})
+            if collector is not None:
+                collector.capture_plugin(CH_LEAD, "lead_limiter", "khs_limiter", lim_plug, meta=lim_rec["measured"])
         x = y_l
         stats["lead_limiter"] = lim_rec["measured"]
+
+    # 6. Post-Limiter Closed-Loop Spectral De-Esser (runs AFTER L1 so compression never re-spikes
+    #    sibilants; calibrates directly to 50ms `sib95` target with strict vowel-clarity guard!)
+    if "rx10_deess" in pmap and cfg.deess_target_db > 0.1:
+        de_plug, de_rec = v8_chain.load_stage_plugin(pmap["rx10_deess"])
+        before_de = v8_chain._snapshot(de_plug)
+        set_vst3_param_strict(de_plug, "global_bypass", False)
+        set_vst3_param_strict(de_plug, "output_ess_only", False)
+        set_vst3_param_strict(de_plug, "algorithm", "Spectral De-ess")
+        set_vst3_param_strict(de_plug, "absolute_mode", False)
+        set_vst3_param_strict(de_plug, "cutoff_freq", float(cfg.deess_cutoff_hz))
+        set_vst3_param_strict(de_plug, "spectral_shaping", 65.0)
+        set_vst3_param_strict(de_plug, "speed", "Fast")
+
+        x_ex_de = _extract_active_calib_excerpt(x, sr, target_s=cfg.calib_excerpt_s)
+        mask_ex_de = v8_dsp.active_mask(x_ex_de, sr)
+        sib_ex = v8_chain.sibilant_mask(x_ex_de, sr, mask_ex_de)
+        de_band = (float(cfg.deess_cutoff_hz), min(13000.0, float(cfg.deess_cutoff_hz) + 6500.0))
+
+        # Measure both full-excerpt and loudest-half (chorus/strong phrase) 50ms sib95 so soft
+        # verses never hide harsh chorus sibilance.
+        def _loud_sib95(arr: np.ndarray) -> tuple[float, float]:
+            s50, s95_all = _measure_sib_50ms(arr, sr)
+            m = _to_mono(arr)
+            win_s = max(1, round(2.0 * sr))
+            nc = len(m) // win_s
+            if nc >= 4:
+                c_rms = np.array([float(np.mean(m[i * win_s : (i + 1) * win_s] ** 2)) for i in range(nc)])
+                top_idx = np.argsort(c_rms)[nc // 2 :]
+                loud_cat = np.concatenate([m[i * win_s : (i + 1) * win_s] for i in sorted(top_idx)])
+                _, s95_loud = _measure_sib_50ms(loud_cat, sr)
+                return s50, max(s95_all, s95_loud)
+            return s50, s95_all
+
+        sib50_pre, sib95_pre = _loud_sib95(x_ex_de)
+        if sib95_pre <= cfg.deess_target_sib95_db:
+            # Already smooth/dark: light safety pass only (preserves crisp vocal sheen)
+            def _de_light(thr: float) -> np.ndarray:
+                set_vst3_param_strict(de_plug, "threshold", float(thr))
+                return v8_chain.run_plugin(de_plug, x_ex_de, sr)
+
+            cal_de = v8_dsp.calibrate(
+                _de_light, lambda y_: v8_chain.band_attenuation_db(x_ex_de, y_, sr, sib_ex, de_band),
+                1.2, -16.0, -2.0, iters=5,
+            )
+            chosen_thr = float(cal_de.value)
+            y_ex_de = cal_de.audio
+        else:
+            # Closed-loop calibration directly on post-de-ess 50ms sib95 with vowel-clarity guard
+            def _de_sib(thr: float) -> np.ndarray:
+                set_vst3_param_strict(de_plug, "threshold", float(thr))
+                return v8_chain.run_plugin(de_plug, x_ex_de, sr)
+
+            cal_de = v8_dsp.calibrate(
+                _de_sib, lambda y_: -_loud_sib95(y_)[1],
+                -float(cfg.deess_target_sib95_db), -28.0, -4.0, iters=6, tol=0.35,
+            )
+            chosen_thr = float(np.clip(cal_de.value, -28.0, -4.0))
+            y_ex_de = cal_de.audio
+            # Guard against vowel dulling/lisping: never drop median vowel sib50 by > 2.2 dB
+            s50_post, _ = _loud_sib95(y_ex_de)
+            if (sib50_pre - s50_post) > 2.2:
+                chosen_thr = min(-4.0, chosen_thr + 4.0)
+                set_vst3_param_strict(de_plug, "threshold", chosen_thr)
+                y_ex_de = v8_chain.run_plugin(de_plug, x_ex_de, sr)
+
+        set_vst3_param_strict(de_plug, "threshold", chosen_thr)
+        y_de = y_ex_de if len(x_ex_de) == len(x) else v8_chain.run_plugin(de_plug, x, sr)
+        sib50_post, sib95_post = _loud_sib95(y_ex_de)
+        sib_atten_meas = v8_chain.band_attenuation_db(x_ex_de, y_ex_de, sr, sib_ex, de_band)
+        de_rec["params"] = v8_chain._changed(before_de, de_plug)
+        de_rec["measured"] = {
+            "sibilant_atten_db": round(float(sib_atten_meas), 3),
+            "pre_sib95_db": round(sib95_pre, 2),
+            "post_sib95_db": round(sib95_post, 2),
+            "target_sib95_db": round(float(cfg.deess_target_sib95_db), 2),
+            "vowel_sib50_delta_db": round(sib50_post - sib50_pre, 2),
+            "threshold_db": round(chosen_thr, 2),
+            "cutoff_hz": cfg.deess_cutoff_hz,
+            "calib_excerpt_s": round(len(x_ex_de) / sr, 1),
+        }
+        log.add({"stage": "v10_lead_deess", **de_rec})
+        if collector is not None:
+            collector.capture_plugin(CH_LEAD, "deesser", "rx10_deess", de_plug, meta=de_rec["measured"])
+        x = y_de
+        stats["deesser"] = de_rec["measured"]
+
+    # 7. Post-Compression Backing-Match Tone EQ (Persistent Q #2, 100% 1:1 S1 parity):
+    #    Eliminates post-compression <350Hz mud swell and 2-12kHz brilliance overshoot so every
+    #    song sits in ONE unified, backing-matched tonal balance regardless of raw vocal brightness.
+    if inst_pocket_cf is not None and "persistent_q" in pmap:
+        match_plan = solve_post_comp_match_eq(x, inst_pocket_cf, sr, f0_median_hz=f0_median_hz)
+        match_bands = match_plan.to_persistent_q_bands()
+        if len(match_bands) >= 2:
+            pq2_cfg = ceq.validate(
+                {
+                    "format": ceq.FORMAT,
+                    "voice": "v10_post_comp_match",
+                    "plugin": ceq.PLUGIN,
+                    "source": {"kind": "v10_post_comp_match"},
+                    "global": {"output_gain": 0.0},
+                    "bands": match_bands,
+                }
+            )
+            pq2_plug, pq2_rec = v8_chain.load_stage_plugin(pmap["persistent_q"])
+            ceq.write_to_plugin(pq2_plug, pq2_cfg)
+            y_m = v8_chain.run_plugin(pq2_plug, x, sr)
+            _, m_makeup = _unity_match_k_lufs(x, y_m, sr, max_db=6.0)
+            if abs(m_makeup) >= 0.1:
+                pq2_cfg_mk = ceq.validate(
+                    {
+                        "format": ceq.FORMAT,
+                        "voice": "v10_post_comp_match",
+                        "plugin": ceq.PLUGIN,
+                        "source": {"kind": "v10_post_comp_match"},
+                        "global": {"output_gain": float(m_makeup)},
+                        "bands": match_bands,
+                    }
+                )
+                ceq.write_to_plugin(pq2_plug, pq2_cfg_mk)
+                y_m = v8_chain.run_plugin(pq2_plug, x, sr)
+            pq2_rec["measured"] = {"eq_makeup_db": m_makeup, "bands": match_bands}
+            log.add({"stage": "v10_lead_post_comp_match_eq", **pq2_rec})
+            if collector is not None:
+                collector.capture_plugin(CH_LEAD, "tone_match_eq", "persistent_q", pq2_plug, meta=pq2_rec["measured"])
+            x = y_m
+            stats["post_comp_match_eq"] = match_plan.to_dict()
 
     return v8_chain.fit_len(x, n).astype(np.float32), stats
 
@@ -573,24 +741,36 @@ def run_v10_space_and_vocal_bus(
     inst_st = inst_pocket_cf[:, :n]
     harm_in = harmony_bus_cf[:, :n].astype(np.float32) if harmony_bus_cf is not None else None
 
-    # 0. Pre-Send / Post-Insert Dual-Timescale Macro Rider & Break Guard (EXACT 1:1 with Studio One
-    #    Vocal Lead & Harmony Bus volume automation; post-fader FX sends naturally ride with Lead!)
+    # 0. Pre-Send / Post-Insert Dual-Timescale Vocal-Band-Aware Macro Rider & Break Guard
+    #    (EXACT 1:1 with Studio One Vocal Lead & Harmony Bus volume automation; post-fader FX sends ride!)
+    #    Combines wideband K-LUFS with 250-8000 Hz vocal-band backing loudness so heavy <150 Hz
+    #    sub-bass in low-passed verses never tricks the rider into keeping verse vocals at chorus volume.
     kv_r = k_weight_filter(np.stack([lead, lead], axis=0), sr)
     ki_r = k_weight_filter(inst_st, sr)
+    inst_mono_r = _to_mono(inst_st)
     lv5 = windowed_k_lufs(kv_r, sr, 0.50, 0.20)
-    li5 = windowed_k_lufs(ki_r, sr, 0.50, 0.20)
-    m5 = min(len(lv5), len(li5))
+    li5_wide = windowed_k_lufs(ki_r, sr, 0.50, 0.20)
+    li5_mid = _windowed_band_db(inst_mono_r, sr, 250.0, 8000.0, 0.50, 0.20)
+    m5 = min(len(lv5), len(li5_wide), len(li5_mid))
     v5_above = lv5[:m5] > -42.0
     v5_floor = max(-38.0, float(np.percentile(lv5[:m5][v5_above], 75)) - 14.0) if np.any(v5_above) else -38.0
-    act5 = (lv5[:m5] > v5_floor) & (li5[:m5] > -56.0)
+    act5 = (lv5[:m5] > v5_floor) & (li5_wide[:m5] > -56.0)
     rider_pts: list[list[float]] = []
     if np.count_nonzero(act5) >= 6:
-        med_diff = float(np.median(lv5[:m5][act5] - li5[:m5][act5]))
+        # Align 250-8kHz backing loudness to wideband on the dense upper half (chorus/full band)
+        hi5 = float(np.percentile(li5_mid[:m5][act5], 55))
+        dense5 = act5 & (li5_mid[:m5] >= hi5)
+        ref5 = dense5 if np.count_nonzero(dense5) >= 4 else act5
+        off5 = float(np.median(li5_wide[:m5][ref5] - li5_mid[:m5][ref5]))
+        li5_eff = 0.30 * li5_wide[:m5] + 0.70 * np.minimum(li5_wide[:m5], li5_mid[:m5] + off5)
+
+        med_diff = float(np.median(lv5[:m5][ref5] - li5_eff[ref5]))
+        med_diff_wide = float(np.median(lv5[:m5][ref5] - li5_wide[:m5][ref5]))
         desired_sync = np.zeros(m5, dtype=np.float64)
         for i in range(m5):
             if act5[i]:
-                err = med_diff - float(lv5[i] - li5[i])
-                desired_sync[i] = float(np.clip(0.55 * err, -cfg.macro_sync_max_db, cfg.macro_sync_max_db))
+                err = med_diff - float(lv5[i] - li5_eff[i])
+                desired_sync[i] = float(np.clip(0.72 * err, -cfg.macro_sync_max_cut_db, cfg.macro_sync_max_db))
             elif i > 0:
                 desired_sync[i] = desired_sync[i - 1] * 0.85
         ks = min(m5, 7)
@@ -601,28 +781,50 @@ def run_v10_space_and_vocal_bus(
         t_5 = np.arange(m5, dtype=np.float64) * 0.20 + 0.25
 
         lv_b = windowed_k_lufs(kv_r, sr, 0.35, 0.10)
-        li_b = windowed_k_lufs(ki_r, sr, 0.35, 0.10)
-        mb = min(len(lv_b), len(li_b))
+        li_b_wide = windowed_k_lufs(ki_r, sr, 0.35, 0.10)
+        li_b_mid = _windowed_band_db(inst_mono_r, sr, 250.0, 8000.0, 0.35, 0.10)
+        mb = min(len(lv_b), len(li_b_wide), len(li_b_mid))
         t_b = np.arange(mb, dtype=np.float64) * 0.10 + 0.175
         macro_on_b = np.interp(t_b, t_5, desired_sync)
-        act_ib = li_b[:mb] > -50.0
-        inst_med_b = float(np.median(li_b[:mb][act_ib])) if np.any(act_ib) else -20.0
+        act_ib = li_b_wide[:mb] > -50.0
+        if np.any(act_ib):
+            hi_b = float(np.percentile(li_b_mid[:mb][act_ib], 55))
+            dense_b = act_ib & (li_b_mid[:mb] >= hi_b)
+            ref_b = dense_b if np.count_nonzero(dense_b) >= 6 else act_ib
+            off_b = float(np.median(li_b_wide[:mb][ref_b] - li_b_mid[:mb][ref_b]))
+            li_b_eff = 0.30 * li_b_wide[:mb] + 0.70 * np.minimum(li_b_wide[:mb], li_b_mid[:mb] + off_b)
+            inst_med_b = float(np.median(li_b_eff[ref_b]))
+            inst_med_wide = float(np.median(li_b_wide[:mb][ref_b]))
+        else:
+            li_b_eff = li_b_wide[:mb]
+            inst_med_b = -20.0
+            inst_med_wide = -20.0
         break_cut = np.zeros(mb, dtype=np.float64)
         for i in range(mb):
-            if lv_b[i] > v5_floor and li_b[i] > -58.0 and li_b[i] < (inst_med_b - 4.5):
-                post_vi = float(lv_b[i] + macro_on_b[i] - li_b[i])
-                excess = post_vi - (med_diff + 3.5)
+            if li_b_wide[i] <= -58.0:
+                continue
+            in_break = (li_b_eff[i] < (inst_med_b - 3.5)) or (li_b_wide[i] < (inst_med_wide - 4.5))
+            if not in_break:
+                continue
+            if lv_b[i] > v5_floor:
+                excess_eff = float(lv_b[i] + macro_on_b[i] - li_b_eff[i]) - (med_diff + 2.2)
+                excess_wide = float(lv_b[i] + macro_on_b[i] - li_b_wide[i]) - (med_diff_wide + 2.2)
+                excess = max(excess_eff, excess_wide)
                 if excess > 0.0:
-                    break_cut[i] = -min(6.5, 0.72 * excess)
-        kb = min(mb, 5)
+                    break_cut[i] = -min(9.0, 0.85 * excess)
+            else:
+                # Pre-position fader during silent gaps inside a backing break so the first syllable never spikes.
+                drop_db = max(inst_med_b - 3.5 - float(li_b_eff[i]), inst_med_wide - 4.5 - float(li_b_wide[i]))
+                break_cut[i] = -min(8.5, 0.70 * max(0.0, drop_db))
+        kb = min(mb, 3)
         if kb >= 3:
             kern_b = np.hanning(kb + 2)[1:-1]
             kern_b /= np.sum(kern_b)
             break_cut = np.convolve(break_cut, kern_b, mode="same")
 
-        total_rider_b = np.clip(macro_on_b + break_cut, -8.5, cfg.macro_sync_max_db)
+        total_rider_b = np.clip(macro_on_b + break_cut, -10.5, cfg.macro_sync_max_db)
         # Simplify BEFORE applying so Python and Studio One play the EXACT same piecewise-linear curve!
-        simp = v9_auto.simplify_automation_points(t_b, total_rider_b, tol_db=0.25, min_dt_s=0.35, max_points=240)
+        simp = v9_auto.simplify_automation_points(t_b, total_rider_b, tol_db=0.22, min_dt_s=0.25, max_points=260)
         t_simp = np.array([p[0] for p in simp], dtype=np.float64)
         db_simp = np.array([p[1] for p in simp], dtype=np.float64)
         rider_gain = (10.0 ** (np.interp(np.arange(n, dtype=np.float64) / float(sr), t_simp, db_simp) / 20.0)).astype(np.float32)
@@ -677,8 +879,9 @@ def run_v10_space_and_vocal_bus(
         set_vst3_param_strict(d_plug, "amount", 100.0)
         set_vst3_param_strict(d_plug, "separation", 100.0)
         d_raw = v8_chain.run_plugin(d_plug, lead_st, sr)
+        d_lpf_hz = min(4200.0, space_plan.er_lpf_hz)
         d_pq_cfg = _build_fx_filter_eq_cfg(
-            hpf_hz=280.0, lpf_hz=min(6200.0, space_plan.er_lpf_hz), mid_cut_db=-18.0,
+            hpf_hz=280.0, lpf_hz=d_lpf_hz, mid_cut_db=-18.0,
             note="v10 Ultra-Wide Zero-Mid ER Doubler EQ",
         )
         d_pq_plug, _ = v8_chain.load_stage_plugin(pmap["persistent_q"])
@@ -861,52 +1064,127 @@ def run_v10_space_and_vocal_bus(
             collector.capture_plugin(CH_FX_DOUBLER, "doubler", "vocal_doubler", d_plug, meta=d_rec["post"])
             collector.capture_plugin(
                 CH_FX_DOUBLER, "doubler_post_eq", "persistent_q", d_pq_plug,
-                meta={"hpf_hz": 280.0, "lpf_hz": min(6200.0, space_plan.er_lpf_hz), "mid_cut_db": -18.0},
+                meta={"hpf_hz": 280.0, "lpf_hz": min(4200.0, space_plan.er_lpf_hz), "mid_cut_db": -18.0},
             )
         send_meta["doubler"] = d_rec["post"]
 
     vb_cf = vb_raw.astype(np.float32)
 
-    # 6. Vocal Bus Light Glue (calibrate on ~35s active excerpt -> 1x full-track render)
-    vg_plug, vg_rec = v8_chain.load_stage_plugin(pmap["vca_compressor"])
+    # 6. Vocal Bus Glue (Waves RComp stereo 1.5ms Electro/Warm 3:1 pins Lead+FX+Harmonies
+    #    onto one rock-solid, dense front plane; vca fallback in fast_comp)
+    vg_key = "vca_compressor" if cfg.fast_comp else ("waves_rcomp" if "waves_rcomp" in pmap else "vca_compressor")
+    vg_plug, vg_rec = v8_chain.load_stage_plugin(pmap[vg_key])
     before_vg = v8_chain._snapshot(vg_plug)
-    configure_softube_vca(
-        vg_plug, threshold_db=10.0, ratio=2.0, attack_norm=0.40, release_norm=0.55,
-        sc_hpf_hz=75.0, output_db=0.0, dry_wet=100.0, output_drive=0.0,
-    )
     vb_ex = _extract_active_calib_excerpt(vb_cf, sr, target_s=cfg.calib_excerpt_s)
     vb_mask_ex = v8_dsp.active_mask(vb_ex, sr)
-    neutral_vg_ex = v8_chain.run_plugin(vg_plug, vb_ex, sr)
+    if vg_key == "waves_rcomp":
+        for key, val in (
+            ("bypass", False),
+            ("mix", 100.0),
+            ("ratio", 3.0),
+            ("attack", 1.5),
+            ("release", 55.0),
+            ("electro_opto", "Electro "),
+            ("warm_smooth", "Warm "),
+            ("gain", 0.0),
+            ("threshold", v8_chain.RCOMP_NEUTRAL_THR_DB),
+        ):
+            set_vst3_param_strict(vg_plug, key, val)
+        neutral_vg_ex = v8_chain.run_plugin(vg_plug, vb_ex, sr)
+        act_vg, _ = v8_dsp.p56_threshold_db(vb_ex, sr)
+        lo_vg = float(np.clip(act_vg - 20.0, *v8_chain.RCOMP_THR_RANGE_DB))
+        hi_vg = float(v8_chain.RCOMP_THR_RANGE_DB[1])
 
-    def _vg(thr: float) -> np.ndarray:
-        set_vst3_param_strict(vg_plug, "compression_db", float(thr))
-        return v8_chain.run_plugin(vg_plug, vb_ex, sr)
+        def _vg_rc(thr: float) -> np.ndarray:
+            set_vst3_param_strict(vg_plug, "threshold", float(thr))
+            return v8_chain.run_plugin(vg_plug, vb_ex, sr)
 
-    cal_vg = v8_dsp.calibrate(_vg, lambda y_: v8_dsp.gr_db(neutral_vg_ex, y_, vb_mask_ex, sr), cfg.vocal_bus_glue_gr_db, 10.0, -35.0, iters=6)
-    set_vst3_param_strict(vg_plug, "compression_db", float(cal_vg.value))
-    _, vg_mk = _unity_match_k_lufs(vb_ex, cal_vg.audio, sr, max_db=6.0)
-    set_vst3_param_strict(vg_plug, "output_db", float(np.clip(vg_mk, -12.0, 12.0)))
-    vb_glued = v8_chain.run_plugin(vg_plug, vb_cf, sr)
-    vg_rec["params"] = v8_chain._changed(before_vg, vg_plug)
-    vg_rec["measured"] = {"gr_db": round(cal_vg.measured, 3), "unity_makeup_db": vg_mk, "calib_excerpt_s": round(vb_ex.shape[-1] / sr, 1)}
+        cal_vg = v8_dsp.calibrate(
+            _vg_rc,
+            lambda y_: v8_chain._static_gain_comp_gr(vb_ex, y_, neutral_vg_ex, vb_mask_ex, sr),
+            float(cfg.vocal_bus_glue_gr_db),
+            lo_vg,
+            hi_vg,
+            iters=5,
+            tol=0.15,
+        )
+        set_vst3_param_strict(vg_plug, "threshold", float(cal_vg.value))
+        _, vg_mk_raw = _unity_match_k_lufs(vb_ex, cal_vg.audio, sr, max_db=8.0)
+        vg_mk = round(float(np.clip(vg_mk_raw, 0.0, 8.0)), 2) if cal_vg.measured > 0.05 else 0.0
+        set_vst3_param_strict(vg_plug, "gain", vg_mk)
+        vb_glued = v8_chain.run_plugin(vg_plug, vb_cf, sr)
+        vg_rec["params"] = {
+            key: str(getattr(vg_plug, key))
+            for key in ("threshold", "ratio", "attack", "release", "gain", "mix")
+        }
+    else:
+        configure_softube_vca(
+            vg_plug, threshold_db=10.0, ratio=2.5, attack_norm=0.25, release_norm=0.45,
+            sc_hpf_hz=90.0, output_db=0.0, dry_wet=100.0, output_drive=0.0,
+        )
+        neutral_vg_ex = v8_chain.run_plugin(vg_plug, vb_ex, sr)
+
+        def _vg(thr: float) -> np.ndarray:
+            set_vst3_param_strict(vg_plug, "compression_db", float(thr))
+            return v8_chain.run_plugin(vg_plug, vb_ex, sr)
+
+        cal_vg = v8_dsp.calibrate(_vg, lambda y_: v8_dsp.gr_db(neutral_vg_ex, y_, vb_mask_ex, sr), cfg.vocal_bus_glue_gr_db, 10.0, -40.0, iters=6)
+        set_vst3_param_strict(vg_plug, "compression_db", float(cal_vg.value))
+        _, vg_mk = _unity_match_k_lufs(vb_ex, cal_vg.audio, sr, max_db=8.0)
+        set_vst3_param_strict(vg_plug, "output_db", float(np.clip(vg_mk, -12.0, 12.0)))
+        vb_glued = v8_chain.run_plugin(vg_plug, vb_cf, sr)
+        vg_rec["params"] = v8_chain._changed(before_vg, vg_plug)
+    vg_rec["measured"] = {"plugin": vg_key, "gr_db": round(cal_vg.measured, 3), "unity_makeup_db": vg_mk, "calib_excerpt_s": round(vb_ex.shape[-1] / sr, 1)}
     log.add({"stage": "v10_vocal_bus_glue", **vg_rec})
     if collector is not None:
-        collector.capture_plugin(CH_VOCAL_BUS, "vocal_bus_glue", "vca_compressor", vg_plug, meta=vg_rec["measured"])
+        collector.capture_plugin(CH_VOCAL_BUS, "vocal_bus_glue", vg_key, vg_plug, meta=vg_rec["measured"])
 
     vb_synced = vb_glued
 
-    # 7. Canonical K-LUFS V-I Placement (EXACT same definition as Veto Gate -> zero drift!)
-    #    Sub-aware competing-band guard prevents over-pulling modern sub-heavy tracks while
-    #    keeping mid-dense rock/piano vocals seated cleanly inside the backing pocket.
+    # 7. Canonical K-LUFS V-I Placement + Unified Vocal-Band (250-8kHz) Cross-Song Seating
+    #    Places vocal at canonical anchor, then checks vocal-competing 250-8kHz V-I and upper-band
+    #    protrusion so sub-heavy tracks (where <150Hz inflates wideband backing LUFS) seat at the
+    #    EXACT same perceived depth as mid-dense band/rock tracks.
     cur_vi = _canonical_vi_lu(vb_synced, inst_st, sr)
     bal_gain_db = float(np.clip(cfg.target_canonical_vi_lu - cur_vi, -16.0, 16.0))
     vb_placed = (vb_synced * (10.0 ** (bal_gain_db / 20.0))).astype(np.float32)
+
+    from scipy import signal as _sp_sig_p
+
+    _sos_mb_p = _sp_sig_p.butter(3, [250.0, min(8000.0, sr * 0.45)], btype="bandpass", fs=sr, output="sos")
+    _v_mb_p = _sp_sig_p.sosfilt(_sos_mb_p, _to_mono(vb_placed).astype(np.float64))
+    _i_mb_p = _sp_sig_p.sosfilt(_sos_mb_p, _to_mono(inst_st).astype(np.float64))
+    if np.count_nonzero(a_smask) >= 1024:
+        mid_band_vi_db = 10.0 * math.log10((float(np.mean(_v_mb_p[a_smask] ** 2)) + EPS) / (float(np.mean(_i_mb_p[a_smask] ** 2)) + EPS))
+    else:
+        mid_band_vi_db = 0.0
+    mid_band_pull = 0.0
+    if mid_band_vi_db > cfg.max_mid_band_vi_db:
+        max_m_pull = max(0.0, (cur_vi + bal_gain_db) - (-3.35))
+        mid_band_pull = min(1.4, 0.75 * (mid_band_vi_db - cfg.max_mid_band_vi_db), max_m_pull)
+        if mid_band_pull > 0.08:
+            bal_gain_db -= mid_band_pull
+            vb_placed = (vb_synced * (10.0 ** (bal_gain_db / 20.0))).astype(np.float32)
+            mid_band_vi_db -= mid_band_pull
+
+    vb_abs, _ = _band_power_db(_to_mono(vb_placed), sr, a_smask)
+    in_abs, _ = _band_power_db(_to_mono(inst_st), sr, a_smask)
+    post_pres_snr = float(vb_abs["presence"] - in_abs["presence"])
+    post_bril_snr = float(vb_abs["brilliance"] - in_abs["brilliance"])
+    upper_protrusion_pull = 0.0
+    if (post_pres_snr > 1.8 and post_bril_snr > -4.8) or (post_pres_snr > 2.6):
+        excess_u = max(post_pres_snr - 1.8, post_bril_snr - (-4.8))
+        max_u_pull = max(0.0, (cur_vi + bal_gain_db) - (-3.35))
+        upper_protrusion_pull = min(1.2, 0.45 * excess_u, max_u_pull)
+        if upper_protrusion_pull > 0.08:
+            bal_gain_db -= upper_protrusion_pull
+            vb_placed = (vb_synced * (10.0 ** (bal_gain_db / 20.0))).astype(np.float32)
 
     inst_sub_share = float(compute_inst_mid_high_brightness(inst_st, sr)["sub_share_db"])
     eff_max_cb = cfg.max_comp_band_vi_db + float(np.clip((inst_sub_share - (-8.0)) * 0.45, 0.0, 2.8))
     cb_vi = _competing_band_vi_db(vb_placed, inst_st, sr, a_smask)
     if cb_vi > eff_max_cb:
-        max_safe_pull = max(0.0, (cur_vi + bal_gain_db) - (-2.75))
+        max_safe_pull = max(0.0, (cur_vi + bal_gain_db) - (-3.35))
         pullback = min(cb_vi - eff_max_cb, 1.2, max_safe_pull)
         if pullback > 0.05:
             bal_gain_db -= pullback
@@ -919,8 +1197,11 @@ def run_v10_space_and_vocal_bus(
         "vocal_bus_glue": vg_rec["measured"],
         "balance_gain_db": round(bal_gain_db, 3),
         "control_reported_vi_lu": round(final_vi, 3),
+        "mid_band_vi_db": round(mid_band_vi_db, 2),
+        "mid_band_pull_db": round(mid_band_pull, 2),
         "comp_band_vi_db": round(cb_vi, 2),
         "eff_max_comp_band_vi_db": round(eff_max_cb, 2),
+        "upper_protrusion_pull_db": round(upper_protrusion_pull, 2),
         "macro_rider_points": rider_pts,
     }
     log.add({"stage": "v10_vocal_bus_balance", "plugin": None, **{k: v for k, v in bus_stats.items() if k != "macro_rider_points"}})
