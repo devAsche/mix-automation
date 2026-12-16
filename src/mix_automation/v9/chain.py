@@ -292,6 +292,8 @@ def v9_lead_micro_level(
     sr: int,
     profile: V9Profile,
     log: v8_chain.StageLog,
+    *,
+    inst_stereo: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Section-local consonant-safe syllable micro-levelling + pre-EQ active-level trim."""
     spans = None if smap is None else [(float(s["t0"]), float(s["t1"])) for s in smap.sections]
@@ -302,6 +304,7 @@ def v9_lead_micro_level(
         max_cut_db=profile.micro_level_max_cut_db,
         max_boost_db=profile.micro_level_max_boost_db,
         section_spans=spans,
+        inst_stereo=inst_stereo,
     )
     log.add(
         {
@@ -2800,12 +2803,20 @@ def solve_vocal_balance_gain_db(
     target_lu: float,
     active_frame_mask: np.ndarray,
     max_adjust_db: float = 12.0,
-) -> tuple[float, dict[str, float]]:
-    """Align active-region K-LUFS vocal-minus-backing directly to `target_lu`."""
-    bal = v9_dsp.compute_competing_balance_db(vocal_bus, inst, sr, active_frame_mask)
+    *,
+    climax_anchored: bool = False,
+) -> tuple[float, dict[str, Any]]:
+    """Align active-region (or main-arrangement) K-LUFS vocal-minus-backing directly to `target_lu`."""
+    anchor_mask = (
+        v9_dsp.main_arrangement_frame_mask(active_frame_mask, inst, sr)
+        if climax_anchored
+        else active_frame_mask
+    )
+    bal = v9_dsp.compute_competing_balance_db(vocal_bus, inst, sr, anchor_mask)
     gain_db = float(np.clip(target_lu - bal["k_vi_lu"], -max_adjust_db, max_adjust_db))
     return gain_db, {
         **bal,
+        "anchor_mode": "main_arrangement" if climax_anchored else "all_active",
         "target_k_vi_lu": round(float(target_lu), 3),
         "applied_gain_db": round(gain_db, 3),
     }

@@ -226,15 +226,22 @@ def _render_stage_mix(
         )
         vb0 = vb0_glued.astype(np.float64)
 
+    use_acoustic_d = float(getattr(profile, "acoustic_density_mode", 0.0)) >= 0.5
+    use_climax_anc = float(getattr(profile, "climax_anchored_balance", 0.0)) >= 0.5
     if float(profile.perceptual_closed_loop) >= 0.5:
         from mix_automation.v9.macro_polish import clean_post_chain_target_kvi_lu
 
-        base_tgt_lu = clean_post_chain_target_kvi_lu(plan.density_01)
+        base_tgt_lu = clean_post_chain_target_kvi_lu(plan.density_01, acoustic_mode=use_acoustic_d)
     else:
         base_tgt_lu = float(plan.vocal_target_offset_lu)
     target_lu = base_tgt_lu + float(vocal_offset_delta_lu)
     gain_db, bal_info = v9_chain.solve_vocal_balance_gain_db(
-        vb0, inst_used, sr, target_lu=target_lu, active_frame_mask=eval_mask
+        vb0,
+        inst_used,
+        sr,
+        target_lu=target_lu,
+        active_frame_mask=eval_mask,
+        climax_anchored=use_climax_anc,
     )
     lin = 10.0 ** (gain_db / 20.0)
     lead_placed = (lead_base * lin).astype(np.float32)
@@ -381,8 +388,14 @@ def run_v9_automix_for_song(
             from mix_automation.v9 import perceptual_controller as _v9_pc_init
 
             inst_work = v8_chain.prepare_inst(inst_raw, SR, log)
-            space_probe = v9_dsp.analyze_backing_space(inst_work, SR, tempo_bpm, profile=base_profile)
             backing_dyn = _v9_pc_init.measure_backing_dynamic_tightness(inst_work, SR)
+            space_probe = v9_dsp.analyze_backing_space(
+                inst_work,
+                SR,
+                tempo_bpm,
+                profile=base_profile,
+                backing_tightness_01=backing_dyn["tightness_01"],
+            )
             use_dyn_tight = float(base_profile.perceptual_closed_loop) >= 0.5
             profile = adapt_profile_for_backing_density(
                 base_profile,
@@ -392,7 +405,13 @@ def run_v9_automix_for_song(
             log.add({"stage": "backing_dynamic_tightness", "plugin": None, **backing_dyn})
             if explicit_keys:
                 profile = validate_v9_profile(replace(profile, **explicit_keys))
-            space_plan = v9_dsp.analyze_backing_space(inst_work, SR, tempo_bpm, profile=profile)
+            space_plan = v9_dsp.analyze_backing_space(
+                inst_work,
+                SR,
+                tempo_bpm,
+                profile=profile,
+                backing_tightness_01=backing_dyn["tightness_01"],
+            )
             log.add({"stage": "backing_space_analysis", "plugin": None, **space_plan.to_dict()})
 
             rack, rack_preset_resolved = resolve_v9_plugin_rack(
@@ -417,6 +436,7 @@ def run_v9_automix_for_song(
                 list(assets["stems"]), SR, n
             )
             ind_pre_audios: list[np.ndarray] | None = None
+            micro_inst_guide = inst_work if float(profile.climax_anchored_balance) >= 0.5 else None
             if len(ind_mains) >= 2:
                 cleaned_ind, lead_clean, _ = v9_lead_stems.clean_individual_main_stems(
                     ind_mains, SR, log
@@ -425,14 +445,14 @@ def run_v9_automix_for_song(
                 _apply_filename_section_hints(smap, ind_mains, tempo_bpm, SR, n, log)
                 ind_pre_audios, lead_front, mask, micro_stats = (
                     v9_lead_stems.micro_level_individual_main_stems(
-                        cleaned_ind, smap, SR, profile, log
+                        cleaned_ind, smap, SR, profile, log, inst_stereo=micro_inst_guide
                     )
                 )
             else:
                 lead_clean, _ = v9_chain.v9_lead_clean(lead_raw, SR, log)
                 smap = build_section_map(lead_clean, inst_work, SR, tempo_bpm)
                 lead_front, mask, micro_stats = v9_chain.v9_lead_micro_level(
-                    lead_clean, smap, SR, profile, log
+                    lead_clean, smap, SR, profile, log, inst_stereo=micro_inst_guide
                 )
 
             lead_base, eq_cfg, sec_rows, sec_bal_rows, sec_bundle = v9_chain.v9_lead_sculpt_and_comp(
@@ -461,8 +481,10 @@ def run_v9_automix_for_song(
             from mix_automation.v9.slice_lab import add_shared_backing_room_glue
 
             use_cl = float(profile.perceptual_closed_loop) >= 0.5
+            use_acoustic_d = float(profile.acoustic_density_mode) >= 0.5
+            use_climax_anc = float(profile.climax_anchored_balance) >= 0.5
             v9_mp_tgt = (
-                v9_mp.clean_post_chain_target_kvi_lu(space_plan.density_01)
+                v9_mp.clean_post_chain_target_kvi_lu(space_plan.density_01, acoustic_mode=use_acoustic_d)
                 if use_cl
                 else float(space_plan.vocal_target_offset_lu)
             )
@@ -518,6 +540,7 @@ def run_v9_automix_for_song(
                     backing_density=space_plan.density_01,
                     target_k_vi_lu=v9_mp_tgt,
                     max_lowmid_boost_db=float(profile.cl_eq_lowmid_max_boost_db),
+                    max_air_shelf_db=float(profile.cl_air_shelf_max_db),
                     adaptive_dyn_guard=(float(profile.dyn_high_guard_adaptive) >= 0.5),
                     clean_subtractive=(float(profile.clean_subtractive_eq) >= 0.5),
                     voice=voice,
@@ -665,8 +688,10 @@ def run_v9_automix_for_song(
                     target_k_vi_lu=v9_mp_tgt,
                     backing_density=space_plan.density_01,
                     harmony_stereo=harmony_dry_sum if aux_tracks else None,
+                    max_level_delta_db=(0.35 if use_acoustic_d else 0.45),
                     target_drr_ballad_db=float(profile.polish_drr_ballad_db),
                     target_drr_rock_db=float(profile.polish_drr_rock_db),
+                    climax_anchored=use_climax_anc,
                 )
                 cl_report["post_assembly_joint_polish"] = mp_info
                 log.add({"stage": "v9_13_post_assembly_joint_polish", "plugin": None, **mp_info})
@@ -905,6 +930,13 @@ def run_v9_automix_for_song(
             master_wav=master_path,
             run_pretrained=False,
         )
+        # v9.16.0 unified placement diagnostics (eliminates console vs audit split-brain)
+        active_fm_final = v8_dsp.active_mask(lead_placed, SR)
+        main_fm_final = v9_dsp.main_arrangement_frame_mask(active_fm_final, inst_used, SR)
+        bal_main_dry = v9_dsp.compute_competing_balance_db(lead_placed, inst_used, SR, main_fm_final)
+        metrics["k_vi_active_dry_lu"] = round(float(perceptual_audit.get("k_vi_lu", 0.0)), 3)
+        metrics["k_vi_main_arrangement_lu"] = round(float(bal_main_dry["k_vi_lu"]), 3)
+        metrics["voc_bus_minus_inst_lu"] = round(float(metrics.get("voc_minus_inst_lu", 0.0)), 3)
         report: dict[str, Any] = {
             **render_provenance(ENGINE_NAME, None),
             "version": V9_VERSION,
@@ -918,6 +950,9 @@ def run_v9_automix_for_song(
                 "used": "lead_mono (consolidate_vocal_stem_folder)",
                 "stem_roles_summary": stems.stem_roles_summary,
                 "stems_superseded": [str(x) for x in assets.get("stems_superseded") or []],
+                "skipped_waveform_duplicates": sorted(
+                    set(_ind_skipped) | set(aux_summary.get("skipped_duplicates") or [])
+                ),
             },
             "sr": SR,
             "tempo_bpm": round(tempo_bpm, 2),

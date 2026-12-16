@@ -19,8 +19,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-V9_VERSION = "v9.15.0"
-V9_VERSION_TAG = "v9_15_0"
+V9_VERSION = "v9.16.0"
+V9_VERSION_TAG = "v9_16_0"
 
 
 class V9Stage(str, Enum):
@@ -75,7 +75,7 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     "eq_dyn_lowmid_range_db": (0.0, 3.0),
     "eq_high_tame_max_cut_db": (0.0, 3.0),
     "eq_body_restore_max_db": (0.0, 3.0),
-    "eq_nasal_max_cut_db": (0.0, 3.0),
+    "eq_nasal_max_cut_db": (0.0, 4.0),
     "eq_dyn_nasal_range_db": (0.0, 3.5),
     "eq_forward_push_max_db": (0.0, 3.5),
     "eq_clarity_restore_max_db": (0.0, 3.5),
@@ -151,6 +151,11 @@ GUARDRAILS: dict[str, tuple[float, float]] = {
     # v9.15.0 reversible +-3 dB automation discipline & subtractive 1-role EQ simplification
     "max_total_auto_swing_db": (0.5, 9.0),
     "clean_subtractive_eq": (0.0, 1.0),
+    # v9.16.0 reversible mic-invariance, acoustic masking density & climax-anchored placement
+    "mic_debias_strength": (0.0, 1.0),
+    "cl_air_shelf_max_db": (0.0, 3.5),
+    "acoustic_density_mode": (0.0, 1.0),
+    "climax_anchored_balance": (0.0, 1.0),
     # Master bus & integrated vocal balance target (active K-LUFS vocal - inst)
     "vocal_target_offset_lu": (-2.0, 3.0),
     "master_sat_amount": (0.0, 1.2),
@@ -257,6 +262,10 @@ class V9Profile:
     dyn_high_guard_adaptive: float = 1.0
     max_total_auto_swing_db: float = 3.0
     clean_subtractive_eq: float = 1.0
+    mic_debias_strength: float = 1.0
+    cl_air_shelf_max_db: float = 2.5
+    acoustic_density_mode: float = 1.0
+    climax_anchored_balance: float = 1.0
 
     # 8. Deeper vocal placement + cohesive 2mix bus glue
     vocal_target_offset_lu: float = 0.85

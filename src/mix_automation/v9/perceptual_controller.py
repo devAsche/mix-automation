@@ -52,6 +52,31 @@ def _apply_peaking_mono(
     return signal.sosfilt(sos, np.asarray(x, dtype=np.float64)).astype(np.float32)
 
 
+def _rbj_high_shelf_sos(freq_hz: float, gain_db: float, sr: int, q: float = 0.71) -> np.ndarray:
+    """Audio EQ Cookbook high-shelf biquad as SOS matching Persistent Q HighShelf."""
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * float(np.clip(freq_hz, 40.0, 0.45 * sr)) / float(sr)
+    cw, sw = np.cos(w0), np.sin(w0)
+    alpha = sw / (2.0 * max(float(q), 0.1))
+    sq = 2.0 * np.sqrt(a) * alpha
+    b0 = a * ((a + 1.0) + (a - 1.0) * cw + sq)
+    b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cw)
+    b2 = a * ((a + 1.0) + (a - 1.0) * cw - sq)
+    a0 = (a + 1.0) - (a - 1.0) * cw + sq
+    a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw)
+    a2 = (a + 1.0) - (a - 1.0) * cw - sq
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
+def _apply_high_shelf_mono(
+    x: np.ndarray, freq_hz: float, gain_db: float, sr: int, q: float = 0.71
+) -> np.ndarray:
+    if abs(gain_db) < 0.05:
+        return np.asarray(x, dtype=np.float32)
+    sos = _rbj_high_shelf_sos(freq_hz, gain_db, sr, q=q)
+    return signal.sosfilt(sos, np.asarray(x, dtype=np.float64)).astype(np.float32)
+
+
 def _peak_excess_hz_in_band(
     vocal_mono: np.ndarray,
     inst_mono: np.ndarray,
@@ -122,6 +147,7 @@ def solve_closed_loop_tonal_glimpse_eq(
     max_lowmid_boost_db: float = 1.6,
     max_glimpse_boost_db: float = 1.8,
     max_glimpse_cut_db: float = 1.2,
+    max_air_shelf_db: float = 0.0,
     adaptive_dyn_guard: bool = True,
     clean_subtractive: bool = False,
     n_iters: int = 3,
@@ -132,11 +158,21 @@ def solve_closed_loop_tonal_glimpse_eq(
     Targets ear-validated `perceptual_metrics`:
       - `lowmid_p50_excess_vs_uppermid_db` (`LM-UM(p50)`) inside `[-0.8, +0.4] dB`
       - `glimpse_ratio_3db_hi` (`GlmpHi`) toward `[0.42, 0.49]` without excessive p90 spikes
+      - Optional v9.16.0 backing-matched 7 kHz air blend shelf (`max_air_shelf_db > 0`) keeping
+        `air` V-I p50 inside `[-2.2, +0.4] dB` (tucks bright sheen over warm dark backings,
+        restores air on muffled/dark recordings).
     Returns `(preview_audio, persistent_q_cfg, diagnostics)`.
     """
+    air_cap = float(max(0.0, max_air_shelf_db))
     if clean_subtractive:
-        max_lowmid_cut_db = min(float(max_lowmid_cut_db), 2.4)
-        max_glimpse_boost_db = min(float(max_glimpse_boost_db), 1.5)
+        if air_cap > 0.05:
+            # v9.16.0: single-authority closed-loop EQ needs real headroom (avoid 6/6 saturation!)
+            max_lowmid_cut_db = max(float(max_lowmid_cut_db), 3.8)
+            max_glimpse_boost_db = max(float(max_glimpse_boost_db), 2.8)
+        else:
+            # Exact v9.15.0 reversibility when cl_air_shelf_max_db == 0.0
+            max_lowmid_cut_db = min(float(max_lowmid_cut_db), 2.4)
+            max_glimpse_boost_db = min(float(max_glimpse_boost_db), 1.5)
 
     n = min(len(lead_post_chain), inst_stereo.shape[1])
     x0 = np.asarray(lead_post_chain[:n], dtype=np.float32)
@@ -189,6 +225,8 @@ def solve_closed_loop_tonal_glimpse_eq(
 
     lm_gain = 0.0
     um_gain = 0.0
+    air_gain = 0.0
+    air_hz = 7000.0
     y_eval = x_eval0.copy()
 
     for _ in range(max(1, n_iters)):
@@ -197,6 +235,7 @@ def solve_closed_loop_tonal_glimpse_eq(
         lm_ex = float(tc["lowmid_p50_excess_vs_uppermid_db"])
         glmp_hi = float(mg["glimpse_ratio_3db_hi"])
         spike = float(tc["uppermid_p90_spike_db"])
+        air_p50 = float((tc.get("bands_vi_percentiles") or {}).get("air", {}).get("p50_db", -1.0))
 
         # Step 1: Trim low-mid bloat (> +0.4 dB) or gently restore thin low-mid deficit (< -2.2 dB)
         d_lm = 0.0
@@ -216,13 +255,29 @@ def solve_closed_loop_tonal_glimpse_eq(
             d_um = -10.0 * (glmp_hi - (target_glmp_hi + 0.06))
         um_gain = float(np.clip(um_gain + d_um, -max_glimpse_cut_db, max_glimpse_boost_db))
 
+        # Step 3 (v9.16.0): Backing-matched 7 kHz air shelf (tucks sheen over dark backings,
+        # restores missing air on dull recordings into Pro Consensus [-2.2, +0.4] dB corridor)
+        if air_cap > 0.05:
+            d_air = 0.0
+            if air_p50 > 0.5:
+                d_air = -0.55 * (air_p50 - 0.1)
+                air_hz = 6800.0
+            elif air_p50 < -2.8 and spike < 11.5:
+                d_air = 0.50 * (-2.2 - air_p50)
+                air_hz = 7200.0
+            air_gain = float(np.clip(air_gain + d_air, -air_cap, air_cap))
+
         y_eval = _apply_peaking_mono(x_eval0, lm_hz, lm_gain, 1.15, sr)
         y_eval = _apply_peaking_mono(y_eval, glmp_hz, um_gain, 0.95, sr)
+        if air_cap > 0.05 and abs(air_gain) >= 0.05:
+            y_eval = _apply_high_shelf_mono(y_eval, air_hz, air_gain, sr, q=0.71)
 
     tc1 = pm.compute_tonal_percentiles_and_collision(y_eval, inst_m, sr, fmask)
     mg1 = pm.compute_masking_and_glimpse(y_eval, inst_m, sr, fmask)
     y = _apply_peaking_mono(x0, lm_hz, lm_gain, 1.15, sr)
     y = _apply_peaking_mono(y, glmp_hz, um_gain, 0.95, sr)
+    if air_cap > 0.05 and abs(air_gain) >= 0.35:
+        y = _apply_high_shelf_mono(y, air_hz, air_gain, sr, q=0.71)
 
     bands: list[dict[str, Any]] = []
     idx = 1
@@ -250,6 +305,21 @@ def solve_closed_loop_tonal_glimpse_eq(
                 "frequency_hz": round(glmp_hz, 1),
                 "gain_db": round(um_gain, 2),
                 "q": 0.95,
+                "slope_db_oct": None,
+                "placement": "Stereo",
+                "extra": {},
+            }
+        )
+        idx += 1
+    if air_cap > 0.05 and abs(air_gain) >= 0.35:
+        bands.append(
+            {
+                "band": idx,
+                "enabled": True,
+                "type": "HighShelf",
+                "frequency_hz": round(air_hz, 1),
+                "gain_db": round(air_gain, 2),
+                "q": 0.71,
                 "slope_db_oct": None,
                 "placement": "Stereo",
                 "extra": {},
@@ -332,6 +402,8 @@ def solve_closed_loop_tonal_glimpse_eq(
         "lowmid_gain_db": round(lm_gain, 2),
         "glimpse_hz": round(glmp_hz, 1),
         "glimpse_gain_db": round(um_gain, 2),
+        "air_shelf_hz": round(air_hz, 1),
+        "air_shelf_gain_db": round(air_gain, 2) if air_cap > 0.05 else 0.0,
         "dyn_harsh_guard_db": dyn_guard_db,
         "dyn_harsh_thr_dbfs": dyn_harsh_thr,
         "dyn_high_belt_guard_db": dyn_high_belt_db,

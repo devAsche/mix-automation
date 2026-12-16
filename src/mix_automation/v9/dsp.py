@@ -144,6 +144,7 @@ def syllable_micro_level(
     rise_ms: float = 26.0,
     fall_ms: float = 75.0,
     section_spans: Sequence[tuple[float, float]] | None = None,
+    inst_stereo: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Even out syllable-scale vowel dynamics BEFORE compression while protecting consonants."""
     x = np.asarray(vocal_mono, dtype=np.float64)
@@ -197,8 +198,26 @@ def syllable_micro_level(
             ref_curve, size=max(3, round(0.4 / dt)), mode="nearest"
         )
 
+    # v9.16.0: preserve natural quiet-solo intimacy when backing drops > 7 dB below song p75
+    frame_boost_cap = np.full(n_frames, float(max_boost_db), dtype=np.float64)
+    if inst_stereo is not None and max_boost_db > 1.0:
+        inst_arr = np.asarray(inst_stereo, dtype=np.float64)
+        inst_m = inst_arr.mean(axis=0) if inst_arr.ndim == 2 else inst_arr
+        if len(inst_m) >= n:
+            inst_m = inst_m[:n]
+        else:
+            inst_m = np.pad(inst_m, (0, n - len(inst_m)))
+        i_f = np.pad(inst_m, (0, pad_len)).reshape(n_frames, hop)
+        i_db = 10.0 * np.log10(np.maximum(np.mean(i_f**2, axis=1), EPS))
+        i_sm = ndimage.uniform_filter1d(i_db, size=max(5, round(0.8 / dt)), mode="nearest")
+        ref_i = float(np.percentile(i_sm[vowel_mask], 75))
+        drop_db = np.maximum(0.0, (ref_i - i_sm) - 7.0)
+        # At >= 13 dB backing dropout (e.g. solo piano intro), cap upward boost to 1.0 dB
+        scale_b = np.clip(1.0 - (drop_db / 6.0) * 0.75, 0.25, 1.0)
+        frame_boost_cap = np.maximum(1.0, float(max_boost_db) * scale_b)
+
     target_gain = np.zeros(n_frames, dtype=np.float64)
-    raw_corr = np.clip(-strength * (v_db - ref_curve), -max_cut_db, max_boost_db)
+    raw_corr = np.clip(-strength * (v_db - ref_curve), -max_cut_db, frame_boost_cap)
     target_gain[vowel_mask] = raw_corr[vowel_mask]
 
     bridge_len = max(1, round(0.06 / dt))
@@ -646,7 +665,12 @@ def backing_guided_eq_profile(
     i_ltas = pi.mean(axis=0)
 
     f0_hz = estimate_vocal_f0_hz(lead_for_eq, sr)
-    hpf_hz = float(np.clip(0.45 * f0_hz, prof.hpf_min_hz, prof.hpf_max_hz))
+    mic_debias = float(np.clip(getattr(prof, "mic_debias_strength", 0.0), 0.0, 1.0))
+    eff_hpf_min = float(prof.hpf_min_hz)
+    if mic_debias > 0.05 and (backing_density is None or backing_density >= 0.35):
+        # Pop/rock arrangements benefit from a clean 95 Hz floor so proximity rumble doesn't pump comps
+        eff_hpf_min = max(eff_hpf_min, 80.0 + 16.0 * mic_debias)
+    hpf_hz = float(np.clip((0.48 if mic_debias > 0.05 else 0.45) * f0_hz, eff_hpf_min, prof.hpf_max_hz))
 
     grid96 = 80.0 * 2.0 ** (np.arange(int(np.log2(16000.0 / 80.0) * 96) + 1) / 96.0)
     grid24 = 80.0 * 2.0 ** (np.arange(int(np.log2(16000.0 / 80.0) * 24) + 1) / 24.0)
@@ -663,13 +687,22 @@ def backing_guided_eq_profile(
         return float(np.sum(spec[sel]) + 1e-20)
 
     ref_core = _band_e(v_ltas, 700.0, 3000.0)
+    low_chest_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 115.0, 290.0) / ref_core))
     body_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 180.0, 700.0) / ref_core))
+    box_mic_rel_db = float(
+        10.0
+        * np.log10(
+            _band_e(v_ltas, 500.0, 900.0)
+            / np.sqrt(_band_e(v_ltas, 240.0, 450.0) * _band_e(v_ltas, 1500.0, 3200.0) + 1e-30)
+        )
+    )
     nasal_vs_fwd_db = float(
         10.0 * np.log10(_band_e(v_ltas, 700.0, 1450.0) / _band_e(v_ltas, 1500.0, 3500.0))
     )
     push_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 1600.0, 3400.0) / ref_core))
     edge_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 3000.0, 6000.0) / ref_core))
     air_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 8000.0, 14000.0) / ref_core))
+    hi_mic_rel_db = float(10.0 * np.log10(_band_e(v_ltas, 4000.0, 12000.0) / ref_core))
 
     v_lm = _band_e(v_ltas, 200.0, 650.0)
     i_lm = _band_e(i_ltas, 200.0, 650.0)
@@ -712,13 +745,14 @@ def backing_guided_eq_profile(
         q: float,
         extra: dict[str, Any] | None = None,
         tag: str = "",
+        band_type: str = "Peaking",
     ) -> None:
         nonlocal next_band
         bands.append(
             {
                 "band": next_band,
                 "enabled": True,
-                "type": "Peaking",
+                "type": band_type,
                 "frequency_hz": round(float(freq), 1),
                 "gain_db": round(float(gain), 2),
                 "q": round(float(q), 2),
@@ -731,6 +765,7 @@ def backing_guided_eq_profile(
             {
                 "band": next_band,
                 "tag": tag,
+                "type": band_type,
                 "hz": round(float(freq), 1),
                 "gain_db": round(float(gain), 2),
             }
@@ -756,16 +791,58 @@ def backing_guided_eq_profile(
                 chosen.append(k)
         return [(float(grid96[k]), float(prom[k])) for k in chosen]
 
+    # 0. Stage-A Mic & Room De-Biasing (v9.16.0, source-only normalization BEFORE compression)
+    # Brings any client mic/proximity/booth coloration into a clean commercial vocal corridor
+    # regardless of how warm/dark the backing track is.
+    mic_low_shelf_db = 0.0
+    mic_box_cut_db = 0.0
+    mic_hi_shelf_db = 0.0
+    if mic_debias > 0.05:
+        # 0a. Proximity & low-chest guard (115-290 Hz vs 700-3000 Hz core, anticipating ~6 dB comp lift)
+        prox_over = max((low_chest_rel_db - (-9.5)) * 0.50, (body_rel_db - (-1.5)) * 0.68)
+        if prox_over > 0.45:
+            mic_low_shelf_db = -float(np.clip(prox_over * mic_debias, 0.5, 4.2))
+            _add_band(
+                220.0,
+                mic_low_shelf_db,
+                0.71,
+                tag="mic_proximity_low_shelf",
+                band_type="LowShelf",
+            )
+        # 0b. Untreated booth / closet boxiness resonance (500-900 Hz anomaly > +7.2 dB)
+        if box_mic_rel_db > 7.2:
+            box_sel_m = (freqs >= 520.0) & (freqs <= 880.0)
+            box_m_hz = (
+                float(np.sum(freqs[box_sel_m] * v_ltas[box_sel_m]) / (np.sum(v_ltas[box_sel_m]) + 1e-20))
+                if np.any(box_sel_m)
+                else 700.0
+            )
+            mic_box_cut_db = -float(np.clip((box_mic_rel_db - 7.2) * 0.65 * mic_debias, 0.5, 3.5))
+            _add_band(float(np.clip(box_m_hz, 540.0, 860.0)), mic_box_cut_db, 1.6, tag="mic_booth_box_debias")
+        # 0c. Mic high-end tilt neutralization (dark dynamic mic < -18.8 dB vs bright condenser > -14.2 dB)
+        if hi_mic_rel_db < -18.8:
+            raw_hi_lift = (-18.8 - hi_mic_rel_db) * 0.60 * mic_debias
+            if raw_hi_lift >= 0.45:
+                mic_hi_shelf_db = float(np.clip(raw_hi_lift, 0.45, 3.0))
+                _add_band(5000.0, mic_hi_shelf_db, 0.71, tag="mic_dark_hi_debias", band_type="HighShelf")
+        elif hi_mic_rel_db > -14.2:
+            raw_hi_cut = (hi_mic_rel_db - (-14.2)) * 0.60 * mic_debias
+            if raw_hi_cut >= 0.45:
+                mic_hi_shelf_db = -float(np.clip(raw_hi_cut, 0.45, 3.0))
+                _add_band(5500.0, mic_hi_shelf_db, 0.71, tag="mic_bright_hi_debias", band_type="HighShelf")
+
     # 1a. PAZ-style backing-relative low-mid bloat clearing (broad Q=1.25 -> clean transparency!)
+    # Subtract attenuation already handled by Stage-A mic_proximity_low_shelf to prevent double-cutting!
     lowmid_tilt_cut_db = 0.0
     lowmid_tilt_hz = 0.0
-    if lowmid_vs_um_vi_excess_db > 1.2 and prof.eq_lowmid_tilt_max_cut_db > 0.2:
+    rem_lm_excess_db = lowmid_vs_um_vi_excess_db + 0.65 * mic_low_shelf_db
+    if rem_lm_excess_db > 1.2 and prof.eq_lowmid_tilt_max_cut_db > 0.2:
         lm_m24 = (grid24 >= 220.0) & (grid24 <= 560.0)
         sub_ex = excess_over_inst[lm_m24]
         sub_f = grid24[lm_m24]
         k_pk = int(np.argmax(sub_ex))
         lowmid_tilt_hz = float(np.clip(sub_f[k_pk], 240.0, 520.0))
-        raw_tilt = (lowmid_vs_um_vi_excess_db - 0.8) * 0.85
+        raw_tilt = (rem_lm_excess_db - 0.8) * 0.85
         lowmid_tilt_cut_db = -float(np.clip(raw_tilt, 0.8, prof.eq_lowmid_tilt_max_cut_db))
         _add_band(lowmid_tilt_hz, lowmid_tilt_cut_db, 1.25, tag="paz_lowmid_tilt_clear")
 
@@ -816,7 +893,8 @@ def backing_guided_eq_profile(
 
     # 2b. Clear muffled / nasal honk buildup (700-1450 Hz) + dynamic nasal stabilizer
     nasal_cut_db = 0.0
-    if nasal_vs_fwd_db > 2.2 and prof.eq_nasal_max_cut_db > 0.05:
+    eff_nasal_max = float(prof.eq_nasal_max_cut_db) + (1.6 * mic_debias if mic_debias > 0.05 else 0.0)
+    if nasal_vs_fwd_db > 2.2 and eff_nasal_max > 0.05:
         nasal_sel = (freqs >= 750.0) & (freqs <= 1380.0)
         if np.any(nasal_sel):
             nasal_centroid = float(
@@ -826,7 +904,7 @@ def backing_guided_eq_profile(
         else:
             nasal_hz = 1000.0
         nasal_cut_db = -float(
-            np.clip((nasal_vs_fwd_db - 2.2) * 0.42, 0.5, prof.eq_nasal_max_cut_db)
+            np.clip((nasal_vs_fwd_db - 2.2) * 0.42, 0.5, eff_nasal_max)
         )
         _add_band(nasal_hz, nasal_cut_db, 1.55, tag="nasal_muffle_clear")
 
@@ -933,7 +1011,13 @@ def backing_guided_eq_profile(
             "section": section_tag,
             "f0_median_hz": round(f0_hz, 1),
             "hpf_hz": round(hpf_hz, 1),
+            "low_chest_115_290_rel_db": round(low_chest_rel_db, 2),
             "body_180_700_rel_db": round(body_rel_db, 2),
+            "box_500_900_rel_db": round(box_mic_rel_db, 2),
+            "hi_mic_4k_12k_rel_db": round(hi_mic_rel_db, 2),
+            "mic_low_shelf_db": round(mic_low_shelf_db, 2),
+            "mic_box_cut_db": round(mic_box_cut_db, 2),
+            "mic_hi_shelf_db": round(mic_hi_shelf_db, 2),
             "lowmid_vs_um_vi_excess_db": round(lowmid_vs_um_vi_excess_db, 2),
             "lowmid_tilt_cut_db": round(lowmid_tilt_cut_db, 2),
             "nasal_vs_fwd_db": round(nasal_vs_fwd_db, 2),
@@ -1204,6 +1288,8 @@ def analyze_backing_space(
     sr: int,
     tempo_bpm: float,
     profile: V9Profile | None = None,
+    *,
+    backing_tightness_01: float | None = None,
 ) -> SpacePlan:
     """Derive a safe, backing-matched spatial plan purely from the backing track."""
     prof = profile or V9Profile()
@@ -1229,33 +1315,82 @@ def analyze_backing_space(
     onset_hz = float(len(peaks) / dur_s)
 
     freqs, _, p = stft_power(mid, sr)
-    e_hi = float(np.mean(band_power(p, freqs, 3000.0, 10000.0)) + EPS)
-    e_lo = float(np.mean(band_power(p, freqs, 200.0, 2000.0)) + EPS)
+    tot_fr = np.sum(p, axis=0) + EPS
+    top50 = tot_fr >= float(np.percentile(tot_fr, 50))
+    if not np.any(top50):
+        top50 = np.ones(len(tot_fr), dtype=bool)
+    e_hi = float(np.mean(band_power(p, freqs, 3000.0, 10000.0)[top50]) + EPS)
+    e_lo = float(np.mean(band_power(p, freqs, 200.0, 2000.0)[top50]) + EPS)
     bright_db = float(10.0 * np.log10(e_hi / e_lo))
 
     tempo_eff = tempo_bpm / 2.0 if tempo_bpm > 175.0 else tempo_bpm
     t_score = float(np.clip((tempo_eff - 75.0) / 85.0, 0.0, 1.0))
     o_score = float(np.clip((onset_hz - 1.0) / 4.5, 0.0, 1.0))
     w_score = float(np.clip((sm_db - (-12.0)) / 9.0, 0.0, 1.0))
-    density = float(np.clip(0.40 * t_score + 0.40 * o_score + 0.20 * w_score, 0.0, 1.0))
 
-    if density < 0.35:
-        archetype = "lush_ballad"
-    elif density < 0.70:
-        archetype = "standard_pop"
+    use_acoustic = float(getattr(prof, "acoustic_density_mode", 0.0)) >= 0.5
+    if use_acoustic:
+        # v9.16.0: Measure true competing-midrange spectral occupancy & flatness on top-50% frames
+        # instead of conflating fast/wide synth-pop (snow mile) with distorted rock walls.
+        e_mid = float(np.mean(band_power(p, freqs, 400.0, 4500.0)[top50]) + EPS)
+        e_all = float(np.mean(band_power(p, freqs, 60.0, 16000.0)[top50]) + EPS)
+        mid_share_db = float(10.0 * np.log10(e_mid / e_all))
+        sel_flat = (freqs >= 500.0) & (freqs <= 4500.0)
+        p_sel = np.maximum(p[sel_flat][:, top50], EPS)
+        spec_flat = float(np.median(np.exp(np.mean(np.log(p_sel), axis=0)) / np.mean(p_sel, axis=0)))
+        if backing_tightness_01 is None:
+            from mix_automation.v9 import perceptual_controller as _v9_pc_sp
+
+            tight_01 = float(_v9_pc_sp.measure_backing_dynamic_tightness(inst, sr)["tightness_01"])
+        else:
+            tight_01 = float(backing_tightness_01)
+
+        m_score = float(np.clip((mid_share_db - (-9.5)) / 5.5, 0.0, 1.0))
+        f_score = float(np.clip((spec_flat - 0.16) / 0.16, 0.0, 1.0))
+        tight_score = float(np.clip((tight_01 - 0.55) / 0.35, 0.0, 1.0))
+        density = float(np.clip(0.35 * m_score + 0.25 * f_score + 0.25 * tight_score + 0.15 * o_score, 0.0, 1.0))
+
+        # Macro ballad detector: slow onset rate + wide instrumental dynamic range (e.g. solo piano -> rock)
+        active_rms_db = rms_db[rms_db > (float(np.max(rms_db)) - 35.0)]
+        inst_dr_db = (
+            float(np.percentile(active_rms_db, 90) - np.percentile(active_rms_db, 10))
+            if len(active_rms_db) >= 20
+            else 0.0
+        )
+        if density < 0.35 or (onset_hz < 3.1 and inst_dr_db >= 11.0):
+            archetype = "lush_ballad"
+        elif density < 0.72:
+            archetype = "standard_pop"
+        else:
+            archetype = "dry_tight"
     else:
-        archetype = "dry_tight"
+        density = float(np.clip(0.40 * t_score + 0.40 * o_score + 0.20 * w_score, 0.0, 1.0))
+        if density < 0.35:
+            archetype = "lush_ballad"
+        elif density < 0.70:
+            archetype = "standard_pop"
+        else:
+            archetype = "dry_tight"
 
     spb = 60.0 / max(tempo_eff, 50.0)
     wet_trim = float(prof.space_wet_trim_db)
-    doubler_send = min(_lerp(-18.5, -16.5, density) + wet_trim, prof.doubler_max_send_db - 1.5)
+    # Match stereo width & early room to wide airy backings (prevents dry mono dot on wide synth-pop)
+    width_boost_db = (
+        float(np.clip((sm_db - (-8.5)) * 0.42, 0.0, 2.0)) * (1.0 - 0.5 * density)
+        if use_acoustic
+        else 0.0
+    )
+    doubler_send = min(
+        _lerp(-18.5, -16.5, density) + wet_trim + width_boost_db,
+        prof.doubler_max_send_db - 1.2,
+    )
     doubler_extra = float(
         np.clip(_lerp(1.0, 1.8, density), 0.0, prof.doubler_max_send_db - doubler_send)
     )
     # Richer early-reflection room + shorter pre-delay pulls the vocal a natural step into the mix
-    room_send = _lerp(-12.6, -13.4, density) + wet_trim
+    room_send = _lerp(-12.4, -13.4, density) + wet_trim + 0.55 * width_boost_db
     room_decay = _lerp(0.55, 0.40, density)
-    plate_send = _lerp(-13.8, -15.0, density) + wet_trim
+    plate_send = _lerp(-13.8, -15.0, density) + wet_trim + 0.35 * width_boost_db
     plate_decay = (
         float(np.clip(2.0 * spb, 1.20, 1.65))
         if archetype == "lush_ballad"
@@ -1321,6 +1456,43 @@ def midrange_bandpass(
     a = np.asarray(x, dtype=np.float64)
     sos = signal.butter(3, (lo_hz, min(hi_hz, 0.45 * sr)), btype="bandpass", fs=sr, output="sos")
     return signal.sosfilt(sos, a, axis=-1).astype(np.float32)
+
+
+def main_arrangement_frame_mask(
+    active_frame_mask: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    dropout_below_p75_db: float = 8.0,
+) -> np.ndarray:
+    """Exclude sparse solo-dropout frames (> 8 dB below p75 backing energy) from global balance anchor.
+
+    On normal arrangements (1.7-4.5 LU dynamic range) 100% of active vocal frames are retained.
+    On piano-to-rock ballads (10-16 LU dynamic range), solo-piano intro/outro frames are excluded
+    so global placement anchors cleanly on the full-band arrangement instead of burying choruses.
+    """
+    m = np.asarray(active_frame_mask, dtype=bool)
+    n_act = int(np.count_nonzero(m))
+    if n_act < 12:
+        return m
+    inst = np.asarray(inst_stereo, dtype=np.float64)
+    inst = np.stack([inst, inst]) if inst.ndim == 1 else inst
+    ki = v8_dsp.k_weight(inst, sr)
+    n = ki.shape[1]
+    n_fr = min(len(m), max(1, (n - N_FFT) // HOP + 1))
+    m_sub = m[:n_fr].copy()
+    inst_fr_db = np.full(n_fr, -120.0, dtype=np.float64)
+    for idx in np.flatnonzero(m_sub):
+        s0 = idx * HOP
+        s1 = min(n, s0 + N_FFT)
+        e_i = float(np.sum(np.mean(ki[:, s0:s1] ** 2, axis=1)))
+        inst_fr_db[idx] = v8_dsp.lufs_ungated(e_i)
+    ref_p75 = float(np.percentile(inst_fr_db[m_sub], 75))
+    kept = m_sub & (inst_fr_db >= (ref_p75 - float(dropout_below_p75_db)))
+    if int(np.count_nonzero(kept)) < max(8, int(0.25 * n_act)):
+        return m
+    out = np.zeros_like(m, dtype=bool)
+    out[:n_fr] = kept
+    return out
 
 
 def compute_competing_balance_db(

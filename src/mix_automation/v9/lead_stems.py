@@ -214,6 +214,8 @@ def micro_level_individual_main_stems(
     sr: int,
     profile: V9Profile,
     log: v8_chain.StageLog,
+    *,
+    inst_stereo: np.ndarray | None = None,
 ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, dict[str, Any]]:
     """Run consonant-safe section-local syllable micro-level per unmerged stem."""
     spans = None if smap is None else [(float(s["t0"]), float(s["t1"])) for s in smap.sections]
@@ -230,6 +232,7 @@ def micro_level_individual_main_stems(
             max_cut_db=profile.micro_level_max_cut_db,
             max_boost_db=profile.micro_level_max_boost_db,
             section_spans=spans,
+            inst_stereo=inst_stereo,
         )
         leveled.append(y.astype(np.float32))
         last_stats = st

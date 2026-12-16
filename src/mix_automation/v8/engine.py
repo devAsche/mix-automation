@@ -42,14 +42,39 @@ def fresh_output_dir(base: Path, now: datetime | None = None) -> Path:
 
 
 def estimate_tempo_bpm(inst: np.ndarray, sr: int) -> tuple[float, int]:
-    """Tempo from Beat This! beats (median inter-beat interval). Raises when no beat grid is found."""
+    """Tempo from Beat This! beats using multi-beat span regression to eliminate 20 ms grid quantization."""
     from mix_automation.v8.metrics.timing import beat_grid
 
     beats, _ = beat_grid(inst, sr)
     if len(beats) < 4:
         raise RuntimeError(f"v8: Beat This! found only {len(beats)} beats; cannot set the delay grid")
-    ioi = float(np.median(np.diff(beats)))
-    return 60.0 / ioi, len(beats)
+    beats_arr = np.asarray(beats, dtype=np.float64)
+    d1 = np.diff(beats_arr)
+    m1 = float(np.median(d1))
+    if len(beats_arr) < 8 or m1 <= 1e-4:
+        return 60.0 / max(m1, 1e-4), len(beats_arr)
+
+    # Multi-stride beat span (up to 32 beats) reduces Beat This!'s 20 ms frame quantization by >20x
+    # while skipping any tempo-break / fermata spans via steady-beat filtering.
+    steady = np.abs(d1 - m1) <= 0.18 * m1
+    k = min(32, max(4, len(beats_arr) // 3))
+    span_iois: list[float] = []
+    for i in range(len(beats_arr) - k):
+        if bool(np.all(steady[i : i + k])):
+            span_iois.append(float((beats_arr[i + k] - beats_arr[i]) / float(k)))
+    if len(span_iois) < 3:
+        k_fb = min(8, max(2, len(beats_arr) // 4))
+        for i in range(len(beats_arr) - k_fb):
+            if bool(np.all(steady[i : i + k_fb])):
+                span_iois.append(float((beats_arr[i + k_fb] - beats_arr[i]) / float(k_fb)))
+
+    ioi = float(np.median(span_iois)) if span_iois else m1
+    bpm = 60.0 / max(ioi, 1e-4)
+    # DAW-produced off-vocals are overwhelmingly exact integer BPMs; snap when within 0.16 BPM
+    nearest = float(round(bpm))
+    if abs(bpm - nearest) <= 0.16 and len(span_iois) >= 4:
+        bpm = nearest
+    return float(bpm), len(beats_arr)
 
 
 APPLIED_CEQ_NAME = "correction_eq_applied.json"  # read by scripts/s1/export_song.py
