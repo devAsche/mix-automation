@@ -869,8 +869,13 @@ def execute_v11_chain(
         target_micro_dyn_db=plan.target_output_micro_dyn_db,
         backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
     )
-    # Place base bus gain so median active mid_margin lands at target_mid_margin_db
-    base_place_db = float(np.clip(plan.target_mid_margin_db - tel0.mid_margin_db, -10.0, 8.0))
+    # Place base bus gain using joint perceptual K-LUFS + mid-band masking anchor
+    # so bass-heavy dense tracks (e.g. rock walls) and mid-balanced tracks land at the
+    # exact same perceived depth plane instead of drifting by 2+ dB across songs.
+    target_k_vi_lu = float(np.clip(-1.2 + plan.macro_intent.depth_offset_db, -4.0, 1.5))
+    err_k_vi = target_k_vi_lu - tel0.k_vi_lu
+    err_mid = plan.target_mid_margin_db - tel0.mid_margin_db
+    base_place_db = float(np.clip(0.65 * err_k_vi + 0.35 * err_mid, -10.0, 10.0))
     vocal_placed = (vocal_bus.astype(np.float64) * (10.0 ** (base_place_db / 20.0))).astype(np.float32)
 
     # Re-measure frame forwardness at placed level and compute smooth slew-limited distance-lock automation
@@ -885,12 +890,22 @@ def execute_v11_chain(
         backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
     )
     hop_s = 0.050
-    # Smooth raw forwardness with 0.8s moving window so automation reacts to musical phrases, not syllables
+    # Compute 50ms vocal-active mask so silent/breakdown gaps NEVER drag automation median down!
+    rms_50 = _frame_rms_db(lead_dry.astype(np.float64), sr, win_ms=100.0, hop_ms=50.0)
+    m_len = min(fwd_placed.size, rms_50.size)
+    fwd_p = fwd_placed[:m_len].astype(np.float64)
+    r50 = rms_50[:m_len]
+    act_50 = r50 > (float(np.percentile(r50, 95)) - 22.0)
+    if int(np.count_nonzero(act_50)) < 4:
+        act_50 = np.ones(m_len, dtype=bool)
+
+    # Center strictly on vocal-active frames and neutralize silent frames to 0.0 dB before smoothing
+    med_act = float(np.median(fwd_p[act_50]))
+    fwd_act_centered = np.where(act_50, fwd_p - med_act, 0.0)
+    # Smooth with 0.8s moving window so automation reacts to musical phrases, not syllables
     k_win = max(3, round(0.8 / hop_s))
-    fwd_smooth = np.convolve(fwd_placed, np.ones(k_win) / float(k_win), mode="same")
-    # Center around 0 so automation only stabilizes phrase-to-phrase distance without shifting overall level
-    fwd_centered = fwd_smooth - float(np.median(fwd_smooth))
-    raw_auto_db = -float(plan.macro_intent.distance_lock_strength) * 0.70 * fwd_centered
+    fwd_smooth = np.convolve(fwd_act_centered, np.ones(k_win) / float(k_win), mode="same")
+    raw_auto_db = -float(plan.macro_intent.distance_lock_strength) * 0.70 * fwd_smooth
     auto_frames_db = _slew_limit_curve(
         raw_auto_db,
         hop_s=hop_s,
