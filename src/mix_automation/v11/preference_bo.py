@@ -28,6 +28,7 @@ from mix_automation.v11.engine import (
     load_user_preferences,
     run_v11_song,
     select_representative_slice,
+    song_context_features,
 )
 from mix_automation.v11.models import (
     MACRO_AXES,
@@ -502,7 +503,7 @@ def start_or_advance_ab_round(
 
     records = [ComparisonRecord(**h) for h in state["history"]]
     round_idx = len(records) + 1
-    prior_intent, cue_weights = load_user_preferences()
+    prior_intent, cue_weights = load_user_preferences(diag=pre_diag)
     cand_a, cand_b = propose_next_pair(records, prior_intent=prior_intent)
 
     # Deterministic blind randomization mapping (X, Y) <-> (A, B)
@@ -619,14 +620,41 @@ def record_ab_judgment(
     else:
         new_weights = cue_weights
 
-    # Persist global learned preferences (macro intent + distance cue weights)
+    # Persist multi-song context-conditioned anchor bank (NEVER overwrite other songs' anchors!)
     pref_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_pref: dict[str, Any] = {}
+    if pref_path.exists():
+        existing_pref = json.loads(pref_path.read_text(encoding="utf-8"))
+    song_anchors: dict[str, dict[str, Any]] = dict(existing_pref.get("song_anchors") or {})
+
+    diag_dict = state.get("diagnosis", {})
+    bk_d = diag_dict.get("backing", {})
+    v_d = diag_dict.get("vocal", {})
+    song_feat = {
+        "packing_density": round(float(bk_d.get("packing_density", 0.5)), 4),
+        "spectral_tilt_db_per_oct": round(float(bk_d.get("spectral_tilt_db_per_oct", -5.2)), 4),
+        "mid_occupancy": round(float(bk_d.get("mid_occupancy", 0.3)), 4),
+        "diffuse_energy_ratio": round(float(bk_d.get("diffuse_energy_ratio", 0.25)), 4),
+        "syllable_rate_hz": round(float(v_d.get("syllable_rate_hz", 4.5)), 4),
+        "tempo_bpm": round(float(diag_dict.get("tempo_bpm", 120.0)), 2),
+        "backing_archetype": str(bk_d.get("backing_archetype", "unknown")),
+    }
+    song_anchors[str(state["song_name"])] = {
+        "song_features": song_feat,
+        "best_intent": best_intent.to_dict(),
+        "rounds_completed": len(records),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    total_all = sum(int(a.get("rounds_completed", 0)) for a in song_anchors.values())
+
     pref_payload = {
         "updated_at": datetime.now().isoformat(timespec="seconds"),
-        "total_comparisons": len(records),
+        "total_comparisons": total_all,
+        "anchor_count": len(song_anchors),
         "last_song": state["song_name"],
         "macro_intent": best_intent.to_dict(),
         "distance_cue_weights": new_weights.to_dict(),
+        "song_anchors": song_anchors,
     }
     pref_path.write_text(json.dumps(pref_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     state["current_best_intent"] = best_intent.to_dict()
@@ -638,4 +666,62 @@ def record_ab_judgment(
         "best_intent": best_intent.to_dict(),
         "distance_cue_weights": new_weights.to_dict(),
         "pref_path": str(pref_path.resolve()),
+        "anchor_count": len(song_anchors),
     }
+
+
+def rebuild_anchor_bank(
+    sessions_root: Path = Path("data/v11_ab_sessions"),
+    pref_path: Path = DEFAULT_PREF_PATH,
+) -> dict[str, Any]:
+    """Rebuild multi-song `song_anchors` in `v11_user_preferences.json` from all saved song sessions."""
+    song_anchors: dict[str, dict[str, Any]] = {}
+    latest_weights = DistanceCueWeights()
+    latest_intent = V11MacroIntent()
+    last_song = ""
+
+    if sessions_root.exists():
+        for st_path in sorted(sessions_root.glob("*/session_state.json")):
+            st = json.loads(st_path.read_text(encoding="utf-8"))
+            hist = st.get("history") or []
+            if not hist:
+                continue
+            recs = [ComparisonRecord(**h) for h in hist]
+            best_i = estimate_best_intent(recs)
+            diag_dict = st.get("diagnosis", {})
+            bk_d = diag_dict.get("backing", {})
+            v_d = diag_dict.get("vocal", {})
+            sname = str(st.get("song_name", st_path.parent.name))
+            song_anchors[sname] = {
+                "song_features": {
+                    "packing_density": round(float(bk_d.get("packing_density", 0.5)), 4),
+                    "spectral_tilt_db_per_oct": round(float(bk_d.get("spectral_tilt_db_per_oct", -5.2)), 4),
+                    "mid_occupancy": round(float(bk_d.get("mid_occupancy", 0.3)), 4),
+                    "diffuse_energy_ratio": round(float(bk_d.get("diffuse_energy_ratio", 0.25)), 4),
+                    "syllable_rate_hz": round(float(v_d.get("syllable_rate_hz", 4.5)), 4),
+                    "tempo_bpm": round(float(diag_dict.get("tempo_bpm", 120.0)), 2),
+                    "backing_archetype": str(bk_d.get("backing_archetype", "unknown")),
+                },
+                "best_intent": best_i.to_dict(),
+                "rounds_completed": len(recs),
+                "updated_at": str(hist[-1].get("timestamp", "")),
+            }
+            if st.get("current_cue_weights"):
+                latest_weights = DistanceCueWeights.from_dict(st["current_cue_weights"])
+            latest_intent = best_i
+            last_song = sname
+
+    # Touch helper symbol to keep imports crisp
+    _ = song_context_features
+    pref_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "total_comparisons": sum(int(a["rounds_completed"]) for a in song_anchors.values()),
+        "anchor_count": len(song_anchors),
+        "last_song": last_song,
+        "macro_intent": latest_intent.to_dict(),
+        "distance_cue_weights": latest_weights.to_dict(),
+        "song_anchors": song_anchors,
+    }
+    pref_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload

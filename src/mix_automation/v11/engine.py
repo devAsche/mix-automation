@@ -99,13 +99,84 @@ def select_representative_slice(
     return start_s, round(min(dur_s, start_s + slice_dur_s), 2)
 
 
-def load_user_preferences(pref_path: Path = DEFAULT_PREF_PATH) -> tuple[V11MacroIntent, DistanceCueWeights]:
-    """Load persisted user macro intent & distance-cue weights if present."""
+_CONTEXT_SCALES: tuple[tuple[str, float], ...] = (
+    ("packing_density", 0.22),
+    ("spectral_tilt_db_per_oct", 1.1),
+    ("mid_occupancy", 0.25),
+    ("diffuse_energy_ratio", 0.15),
+    ("syllable_rate_hz", 1.6),
+    ("tempo_bpm", 35.0),
+)
+
+
+def song_context_features(diag: SongDiagnosis) -> dict[str, float]:
+    """Extract continuous genre-agnostic acoustic features for conditional anchor prediction."""
+    return {
+        "packing_density": round(float(diag.backing.packing_density), 4),
+        "spectral_tilt_db_per_oct": round(float(diag.backing.spectral_tilt_db_per_oct), 4),
+        "mid_occupancy": round(float(diag.backing.mid_occupancy), 4),
+        "diffuse_energy_ratio": round(float(diag.backing.diffuse_energy_ratio), 4),
+        "syllable_rate_hz": round(float(diag.vocal.syllable_rate_hz), 4),
+        "tempo_bpm": round(float(diag.tempo_bpm), 2),
+    }
+
+
+def _context_vector(feat: dict[str, float]) -> np.ndarray:
+    return np.asarray(
+        [float(feat.get(k, 0.0)) / scale for k, scale in _CONTEXT_SCALES],
+        dtype=np.float64,
+    )
+
+
+def predict_intent_from_anchors(
+    diag: SongDiagnosis,
+    song_anchors: dict[str, dict[str, Any]],
+    *,
+    neutral_prior_weight: float = 0.20,
+) -> V11MacroIntent:
+    """Predict a song-appropriate V11MacroIntent via RBF kernel interpolation over stored song anchors.
+
+    Avoids collapsing diverse genres into a single static global average while shrinking smoothly
+    toward neutral 0.0 if an unseen song is acoustically far from all known anchors.
+    """
+    if not song_anchors:
+        return V11MacroIntent()
+    q_vec = _context_vector(song_context_features(diag))
+    neutral_vec = V11MacroIntent().to_vector()
+    weighted_sum = neutral_prior_weight * neutral_vec
+    total_w = float(neutral_prior_weight)
+
+    for anchor in song_anchors.values():
+        feat = anchor.get("song_features")
+        intent_d = anchor.get("best_intent")
+        if not isinstance(feat, dict) or not isinstance(intent_d, dict):
+            continue
+        a_vec = _context_vector(feat)
+        dist2 = float(np.sum((q_vec - a_vec) ** 2))
+        rounds = max(1, min(int(anchor.get("rounds_completed", 1)), 6))
+        # Gaussian RBF kernel in normalized acoustic feature space
+        w = float(np.exp(-0.5 * dist2) * (rounds / 4.0))
+        weighted_sum += w * V11MacroIntent.from_dict(intent_d).to_vector()
+        total_w += w
+
+    return V11MacroIntent.from_vector(weighted_sum / max(total_w, 1e-9))
+
+
+def load_user_preferences(
+    pref_path: Path = DEFAULT_PREF_PATH,
+    *,
+    diag: SongDiagnosis | None = None,
+) -> tuple[V11MacroIntent, DistanceCueWeights]:
+    """Load context-conditioned macro intent (if diag + song_anchors available) and distance cue weights."""
     if not pref_path.exists():
         return V11MacroIntent(), DistanceCueWeights()
     data = json.loads(pref_path.read_text(encoding="utf-8"))
-    intent = V11MacroIntent.from_dict(data.get("macro_intent", {}))
     weights = DistanceCueWeights.from_dict(data.get("distance_cue_weights", {}))
+    anchors = data.get("song_anchors")
+    if diag is not None and isinstance(anchors, dict) and anchors:
+        intent = predict_intent_from_anchors(diag, anchors)
+    else:
+        intent = V11MacroIntent.from_dict(data.get("macro_intent", {}))
     return intent, weights
 
 
@@ -275,7 +346,7 @@ def run_v11_song(
     diag = precomputed_diag or diagnose_song(lead_full, inst_full, sr, song_name=song_name)
 
     if intent is None or cue_weights is None:
-        saved_i, saved_w = load_user_preferences()
+        saved_i, saved_w = load_user_preferences(diag=diag)
         intent = intent or saved_i
         cue_weights = cue_weights or saved_w
 

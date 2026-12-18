@@ -63,12 +63,13 @@ def _plan_space(diag: SongDiagnosis, intent: V11MacroIntent) -> SpacePlan:
     plate_predelay_ms = round(float(np.clip(beat_s * 1000.0 / 16.0, 18.0, 48.0)), 1)
 
     # 4. Wet send levels (relative to dry vocal): driven by backing diffuse ratio + user macro
-    # Higher backing diffuse ratio -> vocal needs slightly more ambient glue to inhabit the same space
+    # Baseline calibrated (+1.8..+2.0 dB vs initial draft) from 2-song blind ear confirmation
+    # (snow mile & Eva both flagged +8 dB dryness as slightly dry).
     diff_bias_db = float(np.clip((b.diffuse_energy_ratio - 0.25) * 12.0, -3.0, 3.0))
     amt_shift_db = float(3.5 * intent.space_amount)
-    room_send_db = round(float(np.clip(-15.5 + 0.7 * diff_bias_db + 0.8 * amt_shift_db, -22.0, -9.5)), 2)
+    room_send_db = round(float(np.clip(-13.5 + 0.7 * diff_bias_db + 0.8 * amt_shift_db, -20.0, -7.5)), 2)
     plate_send_db = round(
-        float(np.clip(-17.0 + diff_bias_db + 1.5 * lyric_headroom - 1.5 * b.packing_density + amt_shift_db, -24.0, -10.0)),
+        float(np.clip(-15.2 + diff_bias_db + 1.5 * lyric_headroom - 1.5 * b.packing_density + amt_shift_db, -22.0, -8.5)),
         2,
     )
 

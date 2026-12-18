@@ -224,3 +224,31 @@ def test_preferential_bo_pairwise_gp_and_distance_weight_learning() -> None:
     gp.fit(X, [(0, 1, 1.0)])
     mu, _sd = gp.predict(X)
     assert mu[0] > mu[1]
+
+
+def test_multi_song_context_conditioned_anchor_prediction() -> None:
+    from mix_automation.v11.engine import predict_intent_from_anchors, song_context_features
+
+    sr = 44100
+    v = _synth_voice(sr)
+    d_sparse = diagnose_song(v, _synth_backing(sr, style="warm_sparse"), sr, song_name="warm_song", tempo_bpm=100.0)
+    d_rock = diagnose_song(v, _synth_backing(sr, style="dense_rock_wall"), sr, song_name="rock_song", tempo_bpm=142.0)
+
+    anchors = {
+        "warm_song": {
+            "song_features": song_context_features(d_sparse),
+            "best_intent": V11MacroIntent(depth_offset_db=-1.4, compression_tightness=0.8).to_dict(),
+            "rounds_completed": 4,
+        },
+        "rock_song": {
+            "song_features": song_context_features(d_rock),
+            "best_intent": V11MacroIntent(depth_offset_db=+0.8, compression_tightness=0.2).to_dict(),
+            "rounds_completed": 4,
+        },
+    }
+    pred_warm = predict_intent_from_anchors(d_sparse, anchors)
+    pred_rock = predict_intent_from_anchors(d_rock, anchors)
+
+    assert pred_warm.depth_offset_db < -0.5, f"Warm song should inherit tucked anchor, got {pred_warm}"
+    assert pred_rock.depth_offset_db > 0.2, f"Dense rock song should inherit forward anchor, got {pred_rock}"
+    assert pred_rock.depth_offset_db - pred_warm.depth_offset_db > 1.0
