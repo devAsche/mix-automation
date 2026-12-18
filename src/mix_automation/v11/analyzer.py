@@ -75,6 +75,22 @@ def _to_stereo_2xn(x: np.ndarray) -> np.ndarray:
     return np.stack([m, m], axis=0)
 
 
+def _noise_floor_gate_db(frame_db: np.ndarray, *, rel_drop_db: float = 22.0, floor_margin_db: float = 6.0) -> float:
+    """Compute active-singing dB threshold that rejects stationary room hiss without cutting quiet verses."""
+    if frame_db.size == 0:
+        return -60.0
+    p995 = float(np.percentile(frame_db, 99.5))
+    lo_cut = float(np.percentile(frame_db, 20.0))
+    lo_frames = frame_db[frame_db <= lo_cut]
+    # Stationary room hiss / silence has very low variance in its bottom 20% AND sits below -46 dBFS;
+    # a continuously sung quiet verse sits louder or carries syllable modulation.
+    if lo_frames.size >= 4 and float(np.std(lo_frames)) < 2.0:
+        floor_med = float(np.median(lo_frames))
+        if floor_med < -46.0:
+            return max(p995 - rel_drop_db, min(floor_med + floor_margin_db, p995 - 4.0))
+    return p995 - rel_drop_db
+
+
 def _frame_rms_db(mono: np.ndarray, sr: int, win_ms: float = 100.0, hop_ms: float = 25.0) -> np.ndarray:
     win = max(16, round(sr * win_ms / 1000.0))
     hop = max(8, round(sr * hop_ms / 1000.0))
@@ -156,11 +172,12 @@ def diagnose_vocal(vocal_mono: np.ndarray, sr: int) -> VocalDiagnosis:
     frame_e = np.sum(power, axis=0)
     frame_db = 10.0 * np.log10(np.maximum(frame_e, 1e-12))
 
-    # Active threshold: top-95% minus 26 dB (robust against room noise floor)
-    peak_ref = float(np.percentile(frame_db, 95)) if frame_db.size else -60.0
-    active = frame_db > (peak_ref - 26.0)
+    # Noise-floor-aware active threshold using p99.5 + stationary floor detection so partial-song
+    # / chorus-only recordings reject room hiss while full songs preserve quiet verses!
+    act_thr = _noise_floor_gate_db(frame_db, rel_drop_db=22.0, floor_margin_db=6.0)
+    active = frame_db > act_thr
     if int(np.count_nonzero(active)) < 8:
-        active = frame_db > (peak_ref - 40.0)
+        active = frame_db > (act_thr - 8.0)
     if int(np.count_nonzero(active)) < 4:
         active = np.ones_like(frame_db, dtype=bool)
     active_ratio = float(np.mean(active))
@@ -198,23 +215,33 @@ def diagnose_vocal(vocal_mono: np.ndarray, sr: int) -> VocalDiagnosis:
     mean_vowel_spec = np.mean(power[:, vowel_mask], axis=1)
     res_sev_db, res_peaks = _detect_narrowband_resonances(freqs, mean_vowel_spec)
 
-    # Dynamics: 100ms micro dynamics, 1.0s macro swing, crest factor
+    # Dynamics: 100ms micro dynamics, 1.0s macro swing, crest factor (strictly on noise-rejected singing!)
     rms100 = _frame_rms_db(x, sr, win_ms=100.0, hop_ms=25.0)
-    p95_100 = float(np.percentile(rms100, 95))
-    act100 = rms100[rms100 > p95_100 - 24.0]
+    thr100 = _noise_floor_gate_db(rms100, rel_drop_db=22.0, floor_margin_db=6.0)
+    act100 = rms100[rms100 > thr100]
     if act100.size < 4:
         act100 = rms100
     micro_dyn = float(np.percentile(act100, 90) - np.percentile(act100, 10))
 
+    # Derive 1.0s macro-swing active gate from 100ms stationary-floor detection so steady quiet verses
+    # are never misclassified as stationary room hiss.
     rms1000 = _frame_rms_db(x, sr, win_ms=1000.0, hop_ms=200.0)
-    act1000 = rms1000[rms1000 > float(np.percentile(rms1000, 95)) - 26.0]
+    p995_1000 = float(np.percentile(rms1000, 99.5))
+    lo100_cut = float(np.percentile(rms100, 20.0))
+    lo100 = rms100[rms100 <= lo100_cut]
+    has_stat_floor = lo100.size >= 4 and float(np.std(lo100)) < 1.8 and float(np.median(lo100)) < -46.0
+    if has_stat_floor:
+        thr1000 = max(p995_1000 - 24.0, min(float(np.median(lo100)) + 5.5, p995_1000 - 4.0))
+    else:
+        thr1000 = p995_1000 - 24.0
+    act1000 = rms1000[rms1000 > thr1000]
     if act1000.size < 3:
         act1000 = rms1000
     macro_swing = float(np.percentile(act1000, 95) - np.percentile(act1000, 15))
 
-    # Crest on active samples
+    # Crest on active samples (p99.5 threshold so long silent/noisy regions don't pollute crest)
     abs_x = np.abs(x)
-    act_samp = abs_x[abs_x > float(np.percentile(abs_x, 95)) * 0.05]
+    act_samp = abs_x[abs_x > float(np.percentile(abs_x, 99.5)) * 0.08]
     if act_samp.size < 64:
         act_samp = abs_x
     crest_db = float(
@@ -225,7 +252,8 @@ def diagnose_vocal(vocal_mono: np.ndarray, sr: int) -> VocalDiagnosis:
     # Active LUFS (K-weighted on active frames)
     k_sig = v8_dsp.k_weight(np.stack([x, x], axis=0), sr)
     k_rms100 = _frame_rms_db(k_sig[0], sr, win_ms=100.0, hop_ms=25.0)
-    k_act = k_rms100[k_rms100 > float(np.percentile(k_rms100, 95)) - 24.0]
+    k_thr = _noise_floor_gate_db(k_rms100, rel_drop_db=22.0, floor_margin_db=6.0)
+    k_act = k_rms100[k_rms100 > k_thr]
     active_lufs = float(10.0 * np.log10(np.mean(10.0 ** (k_act / 10.0))) - 0.691) if k_act.size else -40.0
 
     # Syllable / onset rate on active vocal frames (using 200-4000 Hz envelope peaks)
@@ -629,7 +657,7 @@ def measure_perceived_distance(
 
     v_tot = np.sum(pv, axis=0)
     v_db = 10.0 * np.log10(np.maximum(v_tot, 1e-12))
-    active = v_db > (float(np.percentile(v_db, 95)) - 22.0)
+    active = v_db > _noise_floor_gate_db(v_db, rel_drop_db=22.0, floor_margin_db=6.0)
     if int(np.count_nonzero(active)) < 4:
         active = np.ones(n_f, dtype=bool)
 

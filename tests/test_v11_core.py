@@ -252,3 +252,20 @@ def test_multi_song_context_conditioned_anchor_prediction() -> None:
     assert pred_warm.depth_offset_db < -0.5, f"Warm song should inherit tucked anchor, got {pred_warm}"
     assert pred_rock.depth_offset_db > 0.2, f"Dense rock song should inherit forward anchor, got {pred_rock}"
     assert pred_rock.depth_offset_db - pred_warm.depth_offset_db > 1.0
+
+
+def test_chorus_only_partial_recording_selects_sung_span_and_rejects_noise_floor() -> None:
+    from mix_automation.v11.engine import select_representative_slice
+
+    sr = 44100
+    rng = np.random.default_rng(123)
+    # 120s track with -36 dB room noise floor everywhere, and singing ONLY at 50s..70s
+    total_n = sr * 120
+    vocal = (0.014 * rng.standard_normal(total_n)).astype(np.float32)  # ~ -37 dB room floor
+    sung = _synth_voice(sr, dur_s=20.0, mic_mode="neutral") * 1.4
+    vocal[sr * 50 : sr * 70] += sung
+    inst = _synth_backing(sr, dur_s=120.0, style="dense_rock_wall")
+
+    s0, s1 = select_representative_slice(vocal, inst, sr, slice_dur_s=36.0)
+    assert 46.0 <= s0 <= 51.0, f"Slice must start right before chorus at 50s, got {s0}..{s1}"
+    assert 69.0 <= s1 <= 75.0, f"Slice must cover entire chorus ending at 70s, got {s0}..{s1}"

@@ -29,6 +29,7 @@ from mix_automation.v9.plugin_slots import (
 )
 from mix_automation.v11.analyzer import (
     _frame_rms_db,
+    _noise_floor_gate_db,
     _to_mono,
     _to_stereo_2xn,
     measure_perceived_distance,
@@ -90,7 +91,7 @@ def _run_plug(plug: Any, x: np.ndarray, sr: int, *, mono_only: bool = False) -> 
 
 def _active_mask_samples(mono: np.ndarray, sr: int) -> np.ndarray:
     rms100 = _frame_rms_db(mono, sr, win_ms=100.0, hop_ms=25.0)
-    thr = float(np.percentile(rms100, 95)) - 22.0
+    thr = _noise_floor_gate_db(rms100, rel_drop_db=20.0, floor_margin_db=6.0)
     act_f = rms100 > thr
     hop = max(8, round(sr * 0.025))
     sm = np.repeat(act_f, hop)[: mono.size]
@@ -129,9 +130,9 @@ def _extract_calib_slice(mono: np.ndarray, sr: int, max_s: float = 24.0) -> np.n
 
 
 def _measure_micro_dyn_db(mono: np.ndarray, sr: int) -> float:
-    """Measure sung-syllable 100ms P90-P10 dynamic spread (excluding quiet breath tails)."""
+    """Measure sung-syllable 100ms P90-P10 dynamic spread (excluding quiet breath tails & room noise)."""
     rms100 = _frame_rms_db(mono.astype(np.float64), sr, win_ms=100.0, hop_ms=25.0)
-    thr = float(np.percentile(rms100, 95)) - 14.0
+    thr = _noise_floor_gate_db(rms100, rel_drop_db=14.0, floor_margin_db=6.0)
     act = rms100[rms100 > thr]
     if act.size < 4:
         act = rms100

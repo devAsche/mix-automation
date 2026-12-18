@@ -22,7 +22,13 @@ from mix_automation.v9.s1_export import (
     check_song_v9,
     write_live_song,
 )
-from mix_automation.v11.analyzer import _frame_rms_db, _to_mono, _to_stereo_2xn, diagnose_song
+from mix_automation.v11.analyzer import (
+    _frame_rms_db,
+    _noise_floor_gate_db,
+    _to_mono,
+    _to_stereo_2xn,
+    diagnose_song,
+)
 from mix_automation.v11.dsp_core import (
     CH_FX_DELAY,
     CH_FX_PLATE,
@@ -69,33 +75,53 @@ def select_representative_slice(
     *,
     slice_dur_s: float = 36.0,
 ) -> tuple[float, float]:
-    """Automatically pick a high-value 36s window containing both active singing and chorus transition."""
+    """Automatically pick a high-value window guaranteed to cover actual sung vocals (even chorus-only takes)."""
     n = min(vocal_mono.size, inst_stereo.shape[1])
     dur_s = n / float(sr)
     if dur_s <= slice_dur_s + 2.0:
         return 0.0, dur_s
 
+    hop_s = 0.25
     v_rms = _frame_rms_db(vocal_mono.astype(np.float64), sr, win_ms=500.0, hop_ms=250.0)
     b_rms = _frame_rms_db(_to_mono(inst_stereo), sr, win_ms=500.0, hop_ms=250.0)
     m = min(v_rms.size, b_rms.size)
     v_rms, b_rms = v_rms[:m], b_rms[:m]
-    v_act = (v_rms > float(np.percentile(v_rms, 90)) - 20.0).astype(np.float64)
 
-    win_f = max(4, round(slice_dur_s / 0.25))
+    # Noise-floor-aware vocal gate (works identically for full songs AND 30s chorus-only recordings!)
+    v_thr = max(_noise_floor_gate_db(v_rms, rel_drop_db=14.0, floor_margin_db=5.5), -48.0)
+    v_act = (v_rms > v_thr).astype(np.float64)
+    act_idx = np.flatnonzero(v_act > 0.5)
+
+    # If the user only sang a single section (e.g. chorus-only take <= slice_dur_s + 4s),
+    # frame the entire sung span cleanly with ~1.5s lead-in/out!
+    if act_idx.size > 0:
+        first_s = float(act_idx[0]) * hop_s
+        last_s = float(act_idx[-1] + 1) * hop_s
+        sung_span_s = last_s - first_s
+        if sung_span_s <= slice_dur_s + 4.0:
+            s0 = max(0.0, first_s - 1.5)
+            s1 = min(dur_s, max(last_s + 1.5, s0 + min(slice_dur_s, sung_span_s + 3.0)))
+            return round(s0, 2), round(s1, 2)
+
+    win_f = max(4, round(slice_dur_s / hop_s))
     best_score = -1e9
-    best_idx = 0
-    for i in range(0, max(1, m - win_f), 4):
+    best_idx = int(act_idx[0]) if act_idx.size > 0 else 0
+    for i in range(0, max(1, m - win_f), 2):
         va = v_act[i : i + win_f]
-        br = b_rms[i : i + win_f]
-        # Reward high vocal activity + dynamic contrast (e.g., B-melody -> Chorus transition!)
         act_frac = float(np.mean(va))
+        if act_frac < 0.15 and act_idx.size > 0:
+            continue
+        br = b_rms[i : i + win_f]
+        vr = v_rms[i : i + win_f]
+        # Strongly prioritize actual sung coverage + energetic chorus transition
         contrast = float(np.percentile(br, 90) - np.percentile(br, 20))
         chorus_energy = float(np.percentile(br, 85))
-        score = 3.0 * act_frac + 0.35 * min(contrast, 10.0) + 0.12 * chorus_energy
+        sung_energy = float(np.mean(vr[va > 0.5])) if np.any(va > 0.5) else -60.0
+        score = 8.0 * act_frac + 0.30 * min(contrast, 10.0) + 0.10 * chorus_energy + 0.08 * sung_energy
         if score > best_score:
             best_score = score
             best_idx = i
-    start_s = round(best_idx * 0.25, 2)
+    start_s = round(best_idx * hop_s, 2)
     return start_s, round(min(dur_s, start_s + slice_dur_s), 2)
 
 

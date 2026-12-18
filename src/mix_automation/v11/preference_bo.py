@@ -313,7 +313,13 @@ def _write_ab_console_html(
     slice_start_s: float,
     slice_end_s: float,
 ) -> Path:
-    """Write a self-contained synchronized blind X/Y HTML5 listening console (-14 LUFS)."""
+    """Write a sample-accurate Web Audio API blind X/Y HTML5 listening console (-14 LUFS).
+
+    Decodes both WAVs completely into RAM AudioBuffers so:
+    - Seeking NEVER resets to 0:00 (zero dependency on HTTP Range 206 headers).
+    - X and Y play on the exact same AudioContext hardware sample clock (0.000 ms drift).
+    - Switching X <-> Y uses a 12 ms click-free GainNode crossfade (100% guaranteed switch).
+    """
     html = f"""<!doctype html>
 <html lang="ja">
 <head>
@@ -321,21 +327,30 @@ def _write_ab_console_html(
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>v11 Blind A/B Console — {song_name} (Round {round_idx})</title>
 <style>
-  :root {{ --bg:#121418; --card:#1b1f27; --ink:#eef1f6; --muted:#9aa4b5; --acc:#4ea8ff; --acc2:#38d39f; --line:#2c3340; }}
+  :root {{ --bg:#101318; --card:#191e27; --ink:#eef2f7; --muted:#95a0b3; --acc:#4ea8ff; --acc2:#38d39f; --warn:#ffb84d; --line:#2a3240; }}
   body {{ margin:0; padding:24px; background:var(--bg); color:var(--ink); font-family:"Segoe UI","Yu Gothic UI",sans-serif; line-height:1.6; }}
-  .wrap {{ max-width:860px; margin:0 auto; }}
+  .wrap {{ max-width:880px; margin:0 auto; }}
   .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px 24px; margin-bottom:18px; }}
   h1 {{ font-size:1.3rem; margin:0 0 6px; }}
   .sub {{ color:var(--muted); font-size:0.9rem; }}
-  .controls {{ display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin:16px 0; }}
-  button {{ cursor:pointer; border:1px solid var(--line); background:#252b36; color:var(--ink); padding:10px 18px; border-radius:8px; font-size:0.95rem; font-weight:600; }}
-  button.active-x {{ background:var(--acc); color:#09131f; border-color:var(--acc); }}
-  button.active-y {{ background:var(--acc2); color:#061a13; border-color:var(--acc2); }}
-  input[type=range] {{ width:100%; accent-color:var(--acc); }}
+  .status-bar {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin:12px 0; padding:10px 14px; border-radius:8px; background:#12161e; border:1px solid var(--line); }}
+  .badge {{ display:inline-block; padding:4px 12px; border-radius:999px; font-weight:700; font-size:0.9rem; }}
+  .badge-x {{ background:var(--acc); color:#071320; }}
+  .badge-y {{ background:var(--acc2); color:#051a12; }}
+  .badge-idle {{ background:#2a3240; color:var(--muted); }}
+  .controls {{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:14px 0; }}
+  button {{ cursor:pointer; border:1px solid var(--line); background:#242b37; color:var(--ink); padding:10px 18px; border-radius:8px; font-size:0.95rem; font-weight:600; transition:background 0.1s; }}
+  button:disabled {{ opacity:0.45; cursor:not-allowed; }}
+  button.active-x {{ background:var(--acc); color:#071320; border-color:var(--acc); }}
+  button.active-y {{ background:var(--acc2); color:#051a12; border-color:var(--acc2); }}
+  button.loop-on {{ border-color:var(--warn); color:var(--warn); }}
+  .wave-wrap {{ position:relative; width:100%; height:76px; background:#0d1016; border:1px solid var(--line); border-radius:8px; overflow:hidden; cursor:pointer; margin:10px 0 8px; }}
+  canvas {{ display:block; width:100%; height:100%; }}
+  input[type=range] {{ width:100%; accent-color:var(--acc); cursor:pointer; }}
   .tags {{ display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }}
-  .tags label {{ background:#232833; border:1px solid var(--line); border-radius:999px; padding:5px 12px; font-size:0.86rem; cursor:pointer; user-select:none; }}
-  textarea {{ width:100%; box-sizing:border-box; background:#12151b; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; font-family:inherit; }}
-  pre {{ background:#0d1015; border:1px solid var(--line); border-radius:8px; padding:12px; overflow-x:auto; color:#9ce5ff; font-size:0.86rem; }}
+  .tags label {{ background:#222834; border:1px solid var(--line); border-radius:999px; padding:5px 12px; font-size:0.86rem; cursor:pointer; user-select:none; }}
+  textarea {{ width:100%; box-sizing:border-box; background:#11141a; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; font-family:inherit; }}
+  pre {{ background:#0c0f14; border:1px solid var(--line); border-radius:8px; padding:12px; overflow-x:auto; color:#9ce5ff; font-size:0.85rem; }}
   .hint {{ font-size:0.84rem; color:var(--muted); }}
 </style>
 </head>
@@ -344,16 +359,21 @@ def _write_ab_console_html(
   <div class="card">
     <h1>MIX Automation v11 — ブラインド試聴コンソール（Round {round_idx}）</h1>
     <div class="sub">曲名: <b>{song_name}</b> ｜ 区間: {slice_start_s:.1f}s – {slice_end_s:.1f}s ｜ ラウドネス完全一致 (-14.0 LUFS)</div>
-    <p class="hint">※ X と Y は毎回ランダムに割り当てられています。再生位置を保ったまま <b>[1]</b> / <b>[2]</b> キーまたはボタンで瞬時切替できます（<b>[Space]</b> で再生/停止）。</p>
-    <div class="controls">
-      <button id="btnPlay">▶ 再生 / 停止 (Space)</button>
-      <button id="btnX" class="active-x">候補 X を聴く (1)</button>
-      <button id="btnY">候補 Y を聴く (2)</button>
+    <p class="hint">※ Web Audio API により X / Y をメモリ上で完全サンプル同期再生します。波形クリックやシークバー移動も 0 秒戻りせず即座に追従し、<b>[1]</b> / <b>[2]</b> で 12ms クロスフェード切替できます（<b>[Space]</b> 再生/停止）。</p>
+    <div class="status-bar">
+      <div><span id="liveBadge" class="badge badge-idle">音源デコード中...</span> <span id="loadInfo" class="sub" style="margin-left:8px;"></span></div>
       <span id="timeLbl" class="sub">0.0s / 0.0s</span>
     </div>
-    <input id="seek" type="range" min="0" max="100" step="0.1" value="0" />
-    <audio id="audX" src="{wav_x_rel}" preload="auto"></audio>
-    <audio id="audY" src="{wav_y_rel}" preload="auto"></audio>
+    <div class="wave-wrap" id="waveWrap" title="クリックで任意の位置へシーク">
+      <canvas id="waveCanvas"></canvas>
+    </div>
+    <input id="seek" type="range" min="0" max="100" step="0.05" value="0" disabled />
+    <div class="controls">
+      <button id="btnPlay" disabled>▶ 再生 / 停止 (Space)</button>
+      <button id="btnX" class="active-x" disabled>候補 X を聴く (1)</button>
+      <button id="btnY" disabled>候補 Y を聴く (2)</button>
+      <button id="btnLoop" class="loop-on" disabled>🔁 ループ: ON</button>
+    </div>
   </div>
 
   <div class="card">
@@ -372,64 +392,274 @@ def _write_ab_console_html(
       <label><input type="checkbox" value="空間の馴染み・広がりが自然" onchange="updateCmd()"> 空間の馴染み・広がりが自然</label>
       <label><input type="checkbox" value="サチュレーション/質感が合う" onchange="updateCmd()"> サチュレーション/質感が合う</label>
     </div>
-    <textarea id="memo" rows="2" placeholder="自由メモ（例：Xの方がサビで声の距離がブレない、Yは少し高域が硬い等）" oninput="updateCmd()"></textarea>
+    <textarea id="memo" rows="2" placeholder="自由メモ（例：Xの方が距離感が自然、Yは少し高域が硬い等）" oninput="updateCmd()"></textarea>
     <p class="sub" style="margin-top:14px;">下のコマンドを実行（または結果をチャットに貼付）すると選好 GP を更新して次のラウンドを生成します:</p>
     <pre id="cmdOut">判定ボタン（X / Y / 引き分け）を選んでください</pre>
   </div>
 </div>
 <script>
-const audX = document.getElementById('audX');
-const audY = document.getElementById('audY');
+const URL_X = {json.dumps(wav_x_rel)};
+const URL_Y = {json.dumps(wav_y_rel)};
+
+let audioCtx = null;
+let bufX = null, bufY = null;
+let srcX = null, srcY = null;
+let gainX = null, gainY = null;
+let duration = 0;
+let active = 'X';
+let isPlaying = false;
+let loopEnabled = true;
+let startCtxTime = 0;
+let offsetSec = 0;
+let rafId = null;
+let isDraggingSeek = false;
+let chosen = '';
+let wavePeaks = [];
+
+const btnPlay = document.getElementById('btnPlay');
+const btnX = document.getElementById('btnX');
+const btnY = document.getElementById('btnY');
+const btnLoop = document.getElementById('btnLoop');
 const seek = document.getElementById('seek');
 const timeLbl = document.getElementById('timeLbl');
-let active = 'X';
-let playing = false;
-let chosen = '';
+const liveBadge = document.getElementById('liveBadge');
+const loadInfo = document.getElementById('loadInfo');
+const waveCanvas = document.getElementById('waveCanvas');
+const waveWrap = document.getElementById('waveWrap');
 
-function syncVolumes() {{
-  audX.muted = (active !== 'X');
-  audY.muted = (active !== 'Y');
-  document.getElementById('btnX').className = active === 'X' ? 'active-x' : '';
-  document.getElementById('btnY').className = active === 'Y' ? 'active-y' : '';
+function ensureCtx() {{
+  if (!audioCtx) {{
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    gainX = audioCtx.createGain();
+    gainY = audioCtx.createGain();
+    gainX.connect(audioCtx.destination);
+    gainY.connect(audioCtx.destination);
+  }}
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}}
+
+function currentPosition() {{
+  if (!isPlaying || !audioCtx || duration <= 0) return offsetSec;
+  let pos = offsetSec + (audioCtx.currentTime - startCtxTime);
+  if (loopEnabled) {{
+    pos = ((pos % duration) + duration) % duration;
+  }} else if (pos >= duration) {{
+    pos = duration;
+  }}
+  return pos;
+}}
+
+function applyGains(immediate = false) {{
+  if (!audioCtx || !gainX || !gainY) return;
+  const now = audioCtx.currentTime;
+  const gX = active === 'X' ? 1.0 : 0.0;
+  const gY = active === 'Y' ? 1.0 : 0.0;
+  gainX.gain.cancelScheduledValues(now);
+  gainY.gain.cancelScheduledValues(now);
+  if (immediate) {{
+    gainX.gain.setValueAtTime(gX, now);
+    gainY.gain.setValueAtTime(gY, now);
+  }} else {{
+    gainX.gain.setValueAtTime(gainX.gain.value, now);
+    gainY.gain.setValueAtTime(gainY.gain.value, now);
+    gainX.gain.linearRampToValueAtTime(gX, now + 0.012);
+    gainY.gain.linearRampToValueAtTime(gY, now + 0.012);
+  }}
+}}
+
+function updateUI() {{
+  btnX.className = active === 'X' ? 'active-x' : '';
+  btnY.className = active === 'Y' ? 'active-y' : '';
+  btnLoop.className = loopEnabled ? 'loop-on' : '';
+  btnLoop.textContent = loopEnabled ? '🔁 ループ: ON' : '🔁 ループ: OFF';
+  btnPlay.textContent = isPlaying ? '⏸ 停止 (Space)' : '▶ 再生 (Space)';
+  if (!bufX) return;
+  if (isPlaying) {{
+    liveBadge.className = active === 'X' ? 'badge badge-x' : 'badge badge-y';
+    liveBadge.textContent = active === 'X' ? '▶ 再生中: 候補 X' : '▶ 再生中: 候補 Y';
+  }} else {{
+    liveBadge.className = 'badge badge-idle';
+    liveBadge.textContent = active === 'X' ? '待機中 (候補 X 選択)' : '待機中 (候補 Y 選択)';
+  }}
+}}
+
+function stopNodes() {{
+  if (srcX) {{ try {{ srcX.onended = null; srcX.stop(); srcX.disconnect(); }} catch(e) {{}} srcX = null; }}
+  if (srcY) {{ try {{ srcY.onended = null; srcY.stop(); srcY.disconnect(); }} catch(e) {{}} srcY = null; }}
+}}
+
+function startFrom(posSec) {{
+  if (!bufX || !bufY) return;
+  ensureCtx();
+  stopNodes();
+  offsetSec = Math.max(0, Math.min(posSec, Math.max(0, duration - 0.05)));
+  srcX = audioCtx.createBufferSource();
+  srcY = audioCtx.createBufferSource();
+  srcX.buffer = bufX;
+  srcY.buffer = bufY;
+  srcX.loop = loopEnabled;
+  srcY.loop = loopEnabled;
+  srcX.connect(gainX);
+  srcY.connect(gainY);
+  applyGains(true);
+  const startAt = audioCtx.currentTime + 0.015;
+  startCtxTime = startAt;
+  srcX.start(startAt, offsetSec);
+  srcY.start(startAt, offsetSec);
+  isPlaying = true;
+  srcX.onended = () => {{
+    if (!loopEnabled && isPlaying) {{
+      isPlaying = false;
+      offsetSec = 0;
+      stopNodes();
+      updateUI();
+      drawWave(0);
+    }}
+  }};
+  updateUI();
+  tick();
+}}
+
+function pausePlayback() {{
+  if (!isPlaying) return;
+  offsetSec = currentPosition();
+  stopNodes();
+  isPlaying = false;
+  updateUI();
+  drawWave(offsetSec);
+}}
+
+function togglePlay() {{
+  if (!bufX) return;
+  if (isPlaying) pausePlayback();
+  else startFrom(offsetSec);
 }}
 
 function switchTo(ch) {{
   active = ch;
-  const ref = (ch === 'X') ? audY : audX;
-  const tgt = (ch === 'X') ? audX : audY;
-  if (Math.abs(tgt.currentTime - ref.currentTime) > 0.04) {{
-    tgt.currentTime = ref.currentTime;
-  }}
-  syncVolumes();
+  applyGains(false);
+  updateUI();
+  drawWave(currentPosition());
 }}
 
-async function togglePlay() {{
-  if (!playing) {{
-    audY.currentTime = audX.currentTime;
-    syncVolumes();
-    await Promise.all([audX.play(), audY.play()]);
-    playing = true;
-  }} else {{
-    audX.pause(); audY.pause();
-    playing = false;
+function seekTo(posSec) {{
+  const clamped = Math.max(0, Math.min(posSec, duration));
+  offsetSec = clamped;
+  seek.value = clamped.toFixed(2);
+  timeLbl.textContent = clamped.toFixed(1) + 's / ' + duration.toFixed(1) + 's';
+  drawWave(clamped);
+  if (isPlaying) startFrom(clamped);
+}}
+
+function computeWavePeaks(buffer, bins = 440) {{
+  const ch0 = buffer.getChannelData(0);
+  const step = Math.max(1, Math.floor(ch0.length / bins));
+  const out = new Float32Array(bins);
+  for (let i = 0; i < bins; i++) {{
+    let mx = 0;
+    const s = i * step;
+    const e = Math.min(ch0.length, s + step);
+    for (let j = s; j < e; j += 4) {{
+      const v = Math.abs(ch0[j]);
+      if (v > mx) mx = v;
+    }}
+    out[i] = mx;
+  }}
+  return out;
+}}
+
+function drawWave(posSec) {{
+  const dpr = window.devicePixelRatio || 1;
+  const w = waveWrap.clientWidth;
+  const h = waveWrap.clientHeight;
+  if (waveCanvas.width !== w * dpr || waveCanvas.height !== h * dpr) {{
+    waveCanvas.width = w * dpr;
+    waveCanvas.height = h * dpr;
+  }}
+  const ctx = waveCanvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  if (!wavePeaks.length || duration <= 0) return;
+
+  const progX = (posSec / duration) * w;
+  const barW = w / wavePeaks.length;
+  const colDone = active === 'X' ? '#4ea8ff' : '#38d39f';
+  for (let i = 0; i < wavePeaks.length; i++) {{
+    const x = i * barW;
+    const bh = Math.max(2, wavePeaks[i] * (h - 10));
+    ctx.fillStyle = x <= progX ? colDone : '#2f394a';
+    ctx.fillRect(x, (h - bh) * 0.5, Math.max(1, barW - 0.5), bh);
+  }}
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(Math.max(0, progX - 1), 0, 2, h);
+}}
+
+function tick() {{
+  if (rafId) cancelAnimationFrame(rafId);
+  if (!isPlaying) return;
+  const pos = currentPosition();
+  if (!isDraggingSeek) {{
+    seek.value = pos.toFixed(2);
+    timeLbl.textContent = pos.toFixed(1) + 's / ' + duration.toFixed(1) + 's';
+  }}
+  drawWave(pos);
+  rafId = requestAnimationFrame(tick);
+}}
+
+async function loadAudioBuffers() {{
+  try {{
+    loadInfo.textContent = 'WAV ダウンロード & デコード中...';
+    const tmpCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const [rX, rY] = await Promise.all([fetch(URL_X), fetch(URL_Y)]);
+    if (!rX.ok || !rY.ok) throw new Error('WAV 取得失敗 (' + rX.status + ', ' + rY.status + ')');
+    const [abX, abY] = await Promise.all([rX.arrayBuffer(), rY.arrayBuffer()]);
+    [bufX, bufY] = await Promise.all([tmpCtx.decodeAudioData(abX), tmpCtx.decodeAudioData(abY)]);
+    await tmpCtx.close();
+    duration = Math.min(bufX.duration, bufY.duration);
+    seek.max = duration.toFixed(2);
+    seek.disabled = false;
+    btnPlay.disabled = false;
+    btnX.disabled = false;
+    btnY.disabled = false;
+    btnLoop.disabled = false;
+    wavePeaks = computeWavePeaks(bufX);
+    loadInfo.textContent = '準備完了（完全同期モード）';
+    timeLbl.textContent = '0.0s / ' + duration.toFixed(1) + 's';
+    updateUI();
+    drawWave(0);
+  }} catch (err) {{
+    liveBadge.textContent = '読込エラー';
+    loadInfo.textContent = String(err);
   }}
 }}
 
-document.getElementById('btnPlay').onclick = togglePlay;
-document.getElementById('btnX').onclick = () => switchTo('X');
-document.getElementById('btnY').onclick = () => switchTo('Y');
-seek.oninput = () => {{
+btnPlay.onclick = togglePlay;
+btnX.onclick = () => switchTo('X');
+btnY.onclick = () => switchTo('Y');
+btnLoop.onclick = () => {{
+  loopEnabled = !loopEnabled;
+  if (srcX) srcX.loop = loopEnabled;
+  if (srcY) srcY.loop = loopEnabled;
+  updateUI();
+}};
+
+seek.addEventListener('pointerdown', () => {{ isDraggingSeek = true; }});
+seek.addEventListener('input', () => {{
   const t = parseFloat(seek.value);
-  audX.currentTime = t; audY.currentTime = t;
-}};
-audX.ontimeupdate = () => {{
-  if (audX.duration) {{
-    seek.max = audX.duration;
-    seek.value = audX.currentTime;
-    timeLbl.textContent = audX.currentTime.toFixed(1) + 's / ' + audX.duration.toFixed(1) + 's';
-  }}
-}};
-audX.onended = () => {{ playing = false; audX.currentTime = 0; audY.currentTime = 0; }};
+  timeLbl.textContent = t.toFixed(1) + 's / ' + duration.toFixed(1) + 's';
+  drawWave(t);
+}});
+seek.addEventListener('change', () => {{
+  isDraggingSeek = false;
+  seekTo(parseFloat(seek.value));
+}});
+
+waveWrap.addEventListener('click', (e) => {{
+  if (duration <= 0) return;
+  const rect = waveWrap.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  seekTo(ratio * duration);
+}});
 
 document.addEventListener('keydown', (e) => {{
   if (e.target.tagName === 'TEXTAREA') return;
@@ -437,6 +667,8 @@ document.addEventListener('keydown', (e) => {{
   if (e.key === '1') switchTo('X');
   if (e.key === '2') switchTo('Y');
 }});
+
+window.addEventListener('resize', () => drawWave(currentPosition()));
 
 function pick(val) {{
   chosen = val;
@@ -456,7 +688,8 @@ function updateCmd() {{
   document.getElementById('cmdOut').textContent =
     `mix-auto v11-ab-record "${{sessDir}}" --winner ${{chosen}}${{rPart}}${{mPart}} --next`;
 }}
-syncVolumes();
+
+loadAudioBuffers();
 </script>
 </body>
 </html>
