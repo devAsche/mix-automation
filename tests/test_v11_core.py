@@ -585,7 +585,7 @@ def _stage(plan, slot_id: str):  # type: ignore[no-untyped-def]
 def test_stage4_planner_dynamic_bands_selection_caps_and_soothe_guard() -> None:
     from mix_automation.v11.models import V11FeatureFlags
 
-    # Chest-dominant boom + strong HF onsets -> lowmid_boom (~262 Hz) then hf_onset (3600 Hz)
+    # Chest-dominant boom + strong HF onsets -> lowmid_boom (~262 Hz) then hf_onset (4800 Hz)
     d = _stage4_diag(prox_dev=4.0, box_dev=2.0, onset_hf_p80=3.0)
     plan = build_chain_plan(d, V11MacroIntent(), feature_flags=V11FeatureFlags())
     post = _stage(plan, "post_eq")
@@ -593,12 +593,16 @@ def test_stage4_planner_dynamic_bands_selection_caps_and_soothe_guard() -> None:
     dyn = post.params["dynamic_bands"]
     assert [b["kind"] for b in dyn] == ["lowmid_boom", "hf_onset"]
     lm, hf = dyn
-    assert lm["freq_hz"] == 262.0 and lm["attack_ms"] == 14.0 and lm["release_ms"] == 120.0
+    assert lm["freq_hz"] == 262.0 and lm["attack_ms"] == 12.0 and lm["release_ms"] == 110.0
+    assert lm["ratio"] == 4.5 and lm["knee_db"] == 1.5 and lm["q"] == 1.35 and lm["max_bottom50_atten_db"] == 0.5
     assert lm["max_range_db"] == 2.25 and lm["target_top20_atten_db"] == 1.95
-    assert hf["freq_hz"] == 3600.0 and hf["attack_ms"] == 1.5 and hf["target_chain_onset_gain_hf_db"] == 0.5
+    assert hf["freq_hz"] == 4800.0 and hf["attack_ms"] == 0.8 and hf["release_ms"] == 30.0
+    assert hf["q"] == 1.2 and hf["ratio"] == 5.0 and hf["knee_db"] == 1.5 and hf["max_range_db"] == 4.5
+    assert hf["target_chain_onset_gain_hf_db"] == 0.5 and hf["max_vowel_atten_db"] == 0.75
+    assert hf["min_selectivity_ratio"] == 1.4
     # Static post-EQ low-mid cuts are handed over to the dynamic band
     assert all(b["band"] not in ("chest_prox", "box_lowmid") for b in post.params["bands"])
-    assert "dyn[lowmid_boom@262Hz, hf_onset@3600Hz]" in post.reason
+    assert "dyn[lowmid_boom@262Hz, hf_onset@4800Hz]" in post.reason
     assert any("dyn[lowmid_boom@262Hz" in s for s in plan.summary_lines)
     # Soothe2 keeps off the dynamic low-mid band
     soothe = _stage(plan, "pre_soothe")
@@ -811,3 +815,48 @@ def test_stage4_dynamic_calibration_and_slot_reset_with_mock_pq() -> None:
     assert plug_noop.band_1_enabled is True and plug_noop.band_1_dynamic is False
     assert plug_noop.band_1_frequency == 190.0 and plug_noop.band_1_gain == -1.2
     assert plug_noop.band_2_enabled is False
+
+    # 3. hf_onset positive case: chain-exaggerated 4-7 kHz consonant bursts on top of dark vowels
+    #    -> the 4.8 kHz dynamic band tames the onsets selectively and is adopted.
+    rng_n = np.random.default_rng(7)
+    dur_s = 6.0
+    n = int(sr * dur_s)
+    t = np.arange(n, dtype=np.float64) / sr
+    vowel_src = np.zeros(n, dtype=np.float64)
+    for k in range(1, 15):
+        vowel_src += (1.0 / k**2.0) * np.sin(2.0 * np.pi * 220.0 * k * t + rng_n.uniform(0, 2 * np.pi))
+    sos_burst = signal.butter(4, [4000.0, 7000.0], btype="bandpass", fs=sr, output="sos")
+    burst_src = signal.sosfiltfilt(sos_burst, rng_n.standard_normal(n))
+    burst_src /= np.sqrt(np.mean(burst_src**2))
+    env_v = np.zeros(n)
+    env_b = np.zeros(n)
+    period, syl_len, fade_s, burst_len = 0.50, 0.40, 0.20, 0.030
+    for s0 in np.arange(0.2, dur_s - 0.6, period):
+        i0 = int(s0 * sr)
+        i1 = i0 + int(syl_len * sr)
+        k_ = np.arange(i1 - i0)
+        env_v[i0:i1] = np.minimum(np.minimum(1.0, k_ / (0.004 * sr)), (i1 - i0 - k_) / (fade_s * sr))
+        env_b[i0 : i0 + int(burst_len * sr)] = np.hanning(int(burst_len * sr))
+    raw = 0.5 * vowel_src * env_v + 0.10 * burst_src * env_b
+    chain = 0.5 * vowel_src * env_v + 0.30 * burst_src * env_b  # chain-exaggerated consonant attacks
+    raw = (0.2 * raw / np.max(np.abs(raw))).astype(np.float32)
+    chain = (0.2 * chain / np.max(np.abs(chain))).astype(np.float32)
+
+    from mix_automation.v11.models import V11FeatureFlags
+
+    d_hf = _stage4_diag(prox_dev=4.0, box_dev=2.0, onset_hf_p80=3.0)
+    post_hf = _stage(build_chain_plan(d_hf, V11MacroIntent(), feature_flags=V11FeatureFlags()), "post_eq")
+    hf_spec = post_hf.params["dynamic_bands"][1]
+    assert hf_spec["kind"] == "hf_onset"
+    plug_hf = _MockPQ()
+    _y_hf, log_hf = _calibrate_post_eq_dynamic_bands(plug_hf, chain, raw, sr, static_bands=[], dyn_specs=[hf_spec])
+    (hf_log,) = log_hf
+    assert hf_log["chain_onset_gain_hf_before_db"] > 0.5
+    assert hf_log["applied"] is True, hf_log
+    assert hf_log["onset_3p5_8k_atten_db"] >= 0.35
+    assert hf_log["vowel_atten_db"] <= 0.75 + 0.05
+    assert hf_log["selectivity_ratio"] >= 1.4
+    assert 0.9 <= hf_log["target_onset_atten_db"] <= 2.2
+    assert hf_log["chain_onset_gain_hf_after_db"] < hf_log["chain_onset_gain_hf_before_db"]
+    assert plug_hf.band_1_enabled is True and plug_hf.band_1_dynamic is True
+    assert plug_hf.band_1_frequency == hf_spec["freq_hz"]

@@ -475,10 +475,11 @@ def build_chain_plan(
                 "kind": "lowmid_boom",
                 "freq_hz": dyn_fc,
                 "q": 1.35,
-                "attack_ms": 14.0,
-                "release_ms": 120.0,
-                "ratio": 2.8,
-                "knee_db": 8.0,
+                # Hard-ish knee keeps quiet phrase tails out of the gain computer (probe: knee 8 leaked)
+                "attack_ms": 12.0,
+                "release_ms": 110.0,
+                "ratio": 4.5,
+                "knee_db": 1.5,
                 "max_range_db": round(dyn_range, 2),
                 "target_top20_atten_db": round(float(np.clip(1.8 + 0.15 * (lm_dev - 3.0), 1.8, 3.0)), 2),
                 "max_bottom50_atten_db": 0.5,
@@ -486,18 +487,20 @@ def build_chain_plan(
     # Priority 1: dynamic upper-mid onset tamer (catches consonant attacks the compressors exaggerate)
     if needs_dyn_onset:
         bk_bright_idx = float(np.clip((b.spectral_tilt_db_per_oct - (-5.1)) / 1.5, -1.0, 1.0))
-        onset_fc = round(float(np.clip(3600.0 + 400.0 * bk_bright_idx, 3000.0, 4400.0)), 0)
+        # 4.4-5.6 kHz: consonant-attack core above the singer's formant (2.5-3.5 kHz), so vowels are spared
+        onset_fc = round(float(np.clip(4800.0 + 400.0 * bk_bright_idx, 4400.0, 5600.0)), 0)
         dynamic_bands.append({
             "kind": "hf_onset",
             "freq_hz": onset_fc,
-            "q": 1.35,
-            "attack_ms": 1.5,
-            "release_ms": 50.0,
-            "ratio": 3.5,
-            "knee_db": 4.0,
-            "max_range_db": 4.0,
+            "q": 1.2,
+            "attack_ms": 0.8,
+            "release_ms": 30.0,
+            "ratio": 5.0,
+            "knee_db": 1.5,
+            "max_range_db": 4.5,
             "target_chain_onset_gain_hf_db": 0.5,
-            "max_vowel_atten_db": 0.6,
+            "max_vowel_atten_db": 0.75,
+            "min_selectivity_ratio": 1.4,
         })
 
     active_post_bands: list[dict[str, float]] = []

@@ -279,6 +279,15 @@ def _mask_atten_db(ref_db: np.ndarray, out_db: np.ndarray, mask: np.ndarray) -> 
     return 10.0 * float(np.log10(max(p_ref, 1e-20) / max(p_out, 1e-20)))
 
 
+def _mask_median_atten_db(ref_db: np.ndarray, out_db: np.ndarray, mask: np.ndarray) -> float:
+    """Median per-frame attenuation (dB, + = quieter) of ``out_db`` vs ``ref_db`` over ``mask`` frames."""
+    m = min(ref_db.size, out_db.size, mask.size)
+    sel = mask[:m]
+    if int(np.count_nonzero(sel)) == 0:
+        return 0.0
+    return float(np.median(ref_db[:m][sel] - out_db[:m][sel]))
+
+
 def _calibrate_post_eq_dynamic_bands(
     plug: Any,
     x_full: np.ndarray,
@@ -360,20 +369,39 @@ def _calibrate_post_eq_dynamic_bands(
         d_t = band_static[:m] - core_static[:m]
         boom_mask = act & (d_t >= float(np.percentile(d_t[act], 80)))
         quiet_mask = act & (d_t <= float(np.percentile(d_t[act], 50)))
+        # Quiet phrase tails / soft singing: the actually quiet half of active frames (by full level),
+        # so loud-but-not-boomy frames never dilute the protection measure.
+        full_m = full_db[:m]
+        quiet_tail_mask = act & (full_m <= float(np.percentile(full_m[act], 50)))
+        if int(np.count_nonzero(quiet_tail_mask)) < 5:
+            quiet_tail_mask = quiet_mask
 
-        thr_init = float(np.percentile(band_static[:m][act], 70))
-        lo_t = float(np.clip(thr_init - 14.0, -55.0, -10.0))
-        hi_t = float(np.clip(thr_init + 12.0, -50.0, -4.0))
+        # Search around the boom frames' own band level so the bracket never misses them
+        if np.any(boom_mask):
+            boom_lvl = float(np.percentile(band_static[:m][boom_mask], 80))
+        else:
+            boom_lvl = float(np.percentile(band_static[:m][act], 70))
+        lo_t = float(np.clip(boom_lvl - 10.0, -52.0, -8.0))
+        hi_t = float(np.clip(boom_lvl + 10.0, -46.0, -2.0))
         if hi_t <= lo_t:
             hi_t = lo_t + 6.0
 
         def _eval(  # type: ignore[no-untyped-def]
-            thr: float, rng_db: float, *, _s=spec, _lo=b_lo, _hi=b_hi, _bs=band_static, _bm=boom_mask, _qm=quiet_mask
+            thr: float,
+            rng_db: float,
+            *,
+            _s=spec,
+            _lo=b_lo,
+            _hi=b_hi,
+            _bs=band_static,
+            _bm=boom_mask,
+            _qm=quiet_tail_mask,
         ):
             cand = {**_s, "threshold_db": thr, "dynamic_range_db": rng_db}
             y_c = _render([*resolved_dyn, cand], cal_x)
             band_c = _band_frame_db(y_c, sr, _lo, _hi)
-            return y_c, _mask_atten_db(_bs, band_c, _bm), _mask_atten_db(_bs, band_c, _qm)
+            # Boom frames: power mean toward the target; quiet tails: per-frame median (no loud-frame bias)
+            return y_c, _mask_atten_db(_bs, band_c, _bm), _mask_median_atten_db(_bs, band_c, _qm)
 
         best = (0.5 * (lo_t + hi_t), 1e9, 0.0, 0.0)
         for _ in range(5):
@@ -464,9 +492,10 @@ def _calibrate_post_eq_dynamic_bands(
     # --- 2. Priority 1: dynamic HF onset tamer ---
     for spec in (s for s in dyn_specs if s.get("kind") == "hf_onset"):
         fc = float(spec["freq_hz"])
-        rng = float(spec.get("max_range_db", 4.0))
+        rng = float(spec.get("max_range_db", 4.5))
         tgt_gain = float(spec.get("target_chain_onset_gain_hf_db", 0.5))
-        max_vowel = float(spec.get("max_vowel_atten_db", 0.6))
+        max_vowel = float(spec.get("max_vowel_atten_db", 0.75))
+        min_sel = float(spec.get("min_selectivity_ratio", 1.4))
         log: dict[str, Any] = {
             "kind": "hf_onset",
             "freq_hz": fc,
@@ -487,71 +516,81 @@ def _calibrate_post_eq_dynamic_bands(
             dyn_log.append(log)
             continue
 
-        b_lo = max(1800.0, fc / 1.4)
-        b_hi = min(7500.0, fc * 1.4)
-        band_base = _band_frame_db(y_base, sr, b_lo, b_hi)
-        m = min(band_base.size, active.size)
-        thr_c = float(np.percentile(band_base[:m][active[:m]], 75))
-        lo_t = float(np.clip(thr_c - 15.0, -70.0, -6.0))
-        hi_t = float(np.clip(thr_c + 9.0, -64.0, -2.0))
-        if hi_t <= lo_t:
-            hi_t = lo_t + 6.0
-
-        # Vowel frames: active, non-sibilant, outside latency-aligned onset attack windows
+        # Evaluation bands: consonant attack 3.5-8 kHz (target) vs vowel presence 2-5 kHz (protected)
+        hi_base = _band_frame_db(y_base, sr, 3500.0, 8000.0)
         pres_base = _band_frame_db(y_base, sr, 2000.0, 5000.0)
         sib_db = _band_frame_db(y_base, sr, 4500.0, 9000.0)
         body_db = _band_frame_db(y_base, sr, 110.0, 2000.0)
-        mv = min(pres_base.size, sib_db.size, body_db.size, active.size)
-        vowel = active[:mv] & ((sib_db[:mv] - body_db[:mv]) <= -6.5)
+        mv = min(hi_base.size, pres_base.size, sib_db.size, body_db.size, active.size)
         hop_s = 0.010
         fr_t = np.arange(mv) * hop_s + 0.010
         lag_s = float(lag) / float(sr)
+        # Union of latency-aligned onset attack windows
+        on_win = np.zeros(mv, dtype=bool)
         for t0 in np.asarray(on_t_cal, dtype=np.float64).ravel():
             t0_y = t0 + lag_s
-            vowel &= ~((fr_t >= t0_y - 0.002 - 0.010) & (fr_t <= t0_y + 0.030 + 0.010))
+            on_win |= (fr_t >= t0_y - 0.002 - 0.010) & (fr_t <= t0_y + 0.030 + 0.010)
+        on_mask = active[:mv] & on_win
+        if int(np.count_nonzero(on_mask)) == 0:
+            log["skipped_insufficient_onsets"] = True
+            dyn_log.append(log)
+            continue
+        # Vowel frames: active, non-sibilant, outside the onset attack windows
+        vowel = active[:mv] & ((sib_db[:mv] - body_db[:mv]) <= -6.5) & ~on_win
         if int(np.count_nonzero(vowel)) < 5:
             vowel = active[:mv].copy()
 
-        noop_err = max(0.0, gain_before - tgt_gain)
-        best = (0.5 * (lo_t + hi_t), 1e9, gain_before, 0.0)
-        for _ in range(5):
+        tgt_onset_att = round(float(np.clip(0.85 * (gain_before - tgt_gain), 0.9, 2.2)), 2)
+        on_lvl = float(np.percentile(hi_base[:mv][on_mask], 80))
+        lo_t = float(np.clip(on_lvl - 14.0, -64.0, -8.0))
+        hi_t = float(np.clip(on_lvl + 14.0, -56.0, -2.0))
+        if hi_t <= lo_t:
+            hi_t = lo_t + 6.0
+
+        noop_err = tgt_onset_att
+        best = (0.5 * (lo_t + hi_t), 1e9, 0.0, 0.0)
+        for _ in range(6):
             mid = 0.5 * (lo_t + hi_t)
             cand = {**spec, "threshold_db": mid, "dynamic_range_db": rng}
             y_c = _render([*resolved_dyn, cand], cal_x)
-            r_c = measure_onset_ratios(shift_aligned(y_c, lag), sr, on_t_cal)
-            if r_c["n_valid_hf"] < 2:
-                # Indeterminate onset measurement -> back off safely (raise threshold)
-                lo_t = mid
-                continue
-            gain_c = float(r_c["hf_med_db"] - raw_onset["hf_med_db"])
+            o_att = _mask_atten_db(hi_base, _band_frame_db(y_c, sr, 3500.0, 8000.0), on_mask)
             v_att = _mask_atten_db(pres_base, _band_frame_db(y_c, sr, 2000.0, 5000.0), vowel)
-            err = max(0.0, gain_c - tgt_gain) + 0.2 * max(0.0, tgt_gain - gain_c) + 8.0 * max(0.0, v_att - max_vowel)
+            selectivity_ok = o_att >= max(0.35, min_sel * max(v_att, 0.05))
+            err = abs(o_att - tgt_onset_att) + 10.0 * max(0.0, v_att - max_vowel) + (0.0 if selectivity_ok else 6.0)
             if err < best[1]:
-                best = (mid, err, gain_c, v_att)
-            # Lower threshold -> more onset taming; back off when vowels suffer or target is met
-            if v_att > max_vowel or gain_c <= tgt_gain:
+                best = (mid, err, o_att, v_att)
+            # Lower threshold -> more onset taming; back off when vowels suffer or the target is passed
+            if v_att > max_vowel or o_att > tgt_onset_att:
                 lo_t = mid
             else:
                 hi_t = mid
-        thr_best, best_err, gain_after, v_att = best
-        if best_err >= noop_err:
+        thr_best, best_err, best_o_att, best_v_att = best
+        if best_err >= noop_err or best_o_att < 0.35 or best_v_att > max_vowel + 0.05:
             log.update({
                 "applied": False,
                 "dropped_reason": "no_safe_improvement",
                 "threshold_db": round(thr_best, 2),
                 "dynamic_range_db": 0.0,
                 "chain_onset_gain_hf_after_db": round(gain_before, 2),
+                "onset_3p5_8k_atten_db": 0.0,
                 "vowel_atten_db": 0.0,
+                "target_onset_atten_db": tgt_onset_att,
                 "target_chain_onset_gain_hf_db": tgt_gain,
             })
         else:
             resolved_dyn.append({**spec, "threshold_db": round(thr_best, 2), "dynamic_range_db": round(rng, 2)})
+            # Reference only: chain HF onset gain with the adopted setting
+            r_ad = measure_onset_ratios(shift_aligned(_render(list(resolved_dyn), cal_x), lag), sr, on_t_cal)
+            gain_after = float(r_ad["hf_med_db"] - raw_onset["hf_med_db"]) if r_ad["n_valid_hf"] >= 2 else gain_before
             log.update({
                 "applied": True,
                 "threshold_db": round(thr_best, 2),
                 "dynamic_range_db": round(rng, 2),
                 "chain_onset_gain_hf_after_db": round(gain_after, 2),
-                "vowel_atten_db": round(v_att, 2),
+                "onset_3p5_8k_atten_db": round(best_o_att, 2),
+                "vowel_atten_db": round(best_v_att, 2),
+                "target_onset_atten_db": tgt_onset_att,
+                "selectivity_ratio": round(best_o_att / max(best_v_att, 0.05), 2),
                 "target_chain_onset_gain_hf_db": tgt_gain,
             })
         dyn_log.append(log)
