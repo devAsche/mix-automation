@@ -12,6 +12,9 @@ Sign conventions (pre-registered in docs/V11_2_M0_METRICS.md):
   PL partial loudness of the vocal nuclei over the backing (excess-loudness
      approximation of Moore et al. 1997), in dB-equivalent                   higher = louder/clearer
   O  onset protrusion added by the chain (processed - raw)                  lower  = less forward
+  K  consonant-attack HF (>= f_sib_lo) relative to the vowel nuclei,
+     processed - raw. Registered after the M4 / M4.1 blind tests, where the
+     version with more K won all 5 decisive comparisons                   higher = clearer, nearer
   H  envelope hold from the nucleus peak into the syllable tail (P50-P10)   lower  = denser
   X  low-mid SNR minus intelligibility-core SNR                             lower  = less boomy
   S  sibilant excess over the singer's own HF and the backing HF            lower  = less harsh
@@ -68,6 +71,7 @@ class PerceptualMetrics:
     o_bb_db: float
     o_hf_db: float
     o_adapt_mu: float
+    k_att_hf_db: float
     h_db: float
     h_delta_db: float
     x_db: float
@@ -195,6 +199,7 @@ def measure_perceptual_detailed(
     gw_s: list[float] = []
     pl_s: list[float] = []
     nuc_all: list[np.ndarray] = []
+    att_all: list[np.ndarray] = []
     for syl in sm.syllables:
         nuc = _frame_idx(times, syl.nucleus_start_s, syl.nucleus_end_s)
         att = _frame_idx(times, syl.onset_s - K.ONSET_PRE_S, syl.attack_end_s)
@@ -203,6 +208,8 @@ def measure_perceptual_detailed(
         if nuc.size == 0:
             continue
         nuc_all.append(nuc)
+        if att.size:
+            att_all.append(att)
         ev_n = np.mean(ev[:, nuc], axis=1)
         eb_n = np.mean(eb[:, nuc], axis=1)
         a_s.append(_weighted_snr(ev_n, eb_n, imp))
@@ -271,6 +278,18 @@ def measure_perceptual_detailed(
             snr_low = to_db(np.sum(ev[low][:, fr])) - to_db(np.sum(eb[low][:, fr]))
             snr_mid = to_db(np.sum(ev[mid][:, fr])) - to_db(np.sum(eb[mid][:, fr]))
             x_db = float(snr_low - snr_mid)
+
+    # --- K: consonant-attack HF relative to vowel nuclei, processed vs raw ---
+    k_att = NAN
+    if er is not None and nuc_all and att_all:
+        fr_n = np.unique(np.concatenate(nuc_all))
+        fr_a = np.unique(np.concatenate(att_all))
+        hfk = bank.center_hz >= f_sib_lo
+
+        def _k(e: np.ndarray) -> float:
+            return float(to_db(np.mean(np.sum(e[hfk][:, fr_a], axis=0))) - to_db(np.mean(np.sum(e[:, fr_n], axis=0))))
+
+        k_att = _k(ev) - _k(er)
 
     # --- S: sibilant excess over own voiced HF (P90) and over the backing HF at that moment ---
     s_db = NAN
@@ -358,6 +377,7 @@ def measure_perceptual_detailed(
         o_bb_db=_med(o_bb),
         o_hf_db=_med(o_hf),
         o_adapt_mu=o_adapt,
+        k_att_hf_db=k_att,
         h_db=_med(h_s),
         h_delta_db=(_med(h_s) - _med(h_r)) if h_r else NAN,
         x_db=x_db,

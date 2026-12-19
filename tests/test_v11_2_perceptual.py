@@ -145,3 +145,15 @@ def test_e_layer_sensitivity_of_differences(track, monkeypatch, name: str) -> No
         for key, val in nominal.items():
             assert abs(pert[key] - val) < K.JND_LEVEL_DB, (name, factor, key, val, pert[key])
     monkeypatch.setattr(K, name, base)
+
+
+def test_k_tracks_consonant_attack_hf(track) -> None:
+    v, att, b = track
+    sm = segment_syllables(v, SR)
+    sos = signal.butter(2, 3000.0, btype="high", fs=SR, output="sos")
+    dull = v.copy()
+    dull[att] -= (1.0 - 10 ** (-6.0 / 20.0)) * signal.sosfilt(sos, v)[att]
+    same = measure_perceptual(v, b, SR, raw_vocal=v, syl_map=sm, with_adaptation=False)
+    m = measure_perceptual(dull, b, SR, raw_vocal=v, syl_map=sm, with_adaptation=False)
+    assert abs(same.k_att_hf_db) < 0.05
+    assert m.k_att_hf_db < -K.JND_LEVEL_DB

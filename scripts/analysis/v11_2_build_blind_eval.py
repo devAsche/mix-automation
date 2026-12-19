@@ -33,6 +33,7 @@ SONGS = ("snow mile", "エバ", "demon's shot")
 TEMPLATE = ROOT / "data" / "outputs_v11" / "verify_v11_1" / "blind_eval" / "index.html"
 # metric -> +1 higher favoured / -1 lower favoured (docs/V11_2_M0_METRICS.md)
 FAVOURS = {
+    "k_att_hf_db": +1,
     "g_mean": +1,
     "gw_cvar": +1,
     "pl_median_db": +1,

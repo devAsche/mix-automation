@@ -22,6 +22,7 @@ from mix_automation.v11.models import (
     SpacePlan,
     V11FeatureFlags,
     V11MacroIntent,
+    default_feature_flags,
 )
 from mix_automation.v11_2 import constants as K2
 
@@ -144,7 +145,7 @@ def build_chain_plan(
 ) -> ChainPlan:
     """Dynamically select plugins, stage count, order, and acoustic targets from SongDiagnosis."""
     mi = intent or V11MacroIntent()
-    flags = feature_flags or V11FeatureFlags()
+    flags = feature_flags or default_feature_flags()
     if flags.mid_occupancy_v2 and diag.backing.mid_occupancy_v2 >= 0.0:
         # v11.2 M4: corrected vocal-band occupancy drives tonal targets and the plate HPF (anchors untouched)
         b_eff = replace(diag.backing, mid_occupancy=diag.backing.mid_occupancy_v2)

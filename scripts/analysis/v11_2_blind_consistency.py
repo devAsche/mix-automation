@@ -57,6 +57,8 @@ PREREGISTERED: dict[str, int] = {
     "gw_cvar": +1,
     "pl_median_db": +1,
     "pl_cvar_db": +1,
+    # registered after the M4 / M4.1 blind tests (docs/V11_2_M4_BASE.md 5.6):
+    "k_att_hf_db": +1,
     # legacy v11 cues (direction as used by v11's own composite score)
     "legacy_composite_distance_score": -1,
     "legacy_hf_forward_db": -1,

@@ -145,6 +145,14 @@ class V11FeatureFlags:
         return cls(**{f.name: bool(data.get(f.name, getattr(defaults, f.name))) for f in fields(cls)})
 
 
+def default_feature_flags() -> V11FeatureFlags:
+    """Behaviour used when no flags are given: v11.2-base (M4.1), chosen in the 2026-12-19 blind tests.
+
+    `V11FeatureFlags()` (the dataclass default) stays v11.1 so saved flag dicts keep their meaning.
+    """
+    return V11FeatureFlags.v11_2_base()
+
+
 @dataclass(frozen=True)
 class DistanceCueWeights:
     """Learnable perceptual weights for the 4 auditory distance cues.

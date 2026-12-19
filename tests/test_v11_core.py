@@ -442,8 +442,10 @@ def test_stage2_feature_flags_legacy_preset_and_roundtrip() -> None:
     assert PLANNER_VERSION in md
     assert "ON: `-`" in md and "dynamic_lowmid_tamer" in md
 
+    from mix_automation.v11.models import default_feature_flags
+
     plan_default = build_chain_plan(diag, V11MacroIntent())
-    assert plan_default.feature_flags == V11FeatureFlags()
+    assert plan_default.feature_flags == default_feature_flags() == V11FeatureFlags.v11_2_base()
 
 
 def test_stage2_anchor_space_version_alignment_non_destructive() -> None:
