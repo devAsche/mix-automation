@@ -20,6 +20,11 @@
   - `0b3d801` — K-LUFS＋中域マージン合成配置基準＋アクティブ区間限定オートメーション中央値
   - `2fb846b` — 複数曲条件付き RBF アンカー予測モデル＋2 曲確認済み空間ベースライン底上げ
   - `bb4eabb` — サビ単独録音対応（`p99.5`＋定常ノイズ床検出）＋Web Audio API サンプル同期コンソール刷新
+  - `bb3d14d` — Stage 1: 計測基盤拡充（`onset_ratio_hf/bb`・`chain_onset_gain_*`・YIN-lite `F0_p5`・`fx_sum` 直接計測ウェット／休符分離、音声変化なし）
+  - `30121e8` — Stage 2: 完全可逆スイッチ `V11FeatureFlags`（`--legacy-v11` 等）＋アンカー `planner_version`/`space_baseline_version` 非破壊整合
+  - `303eec6` — Stage 3: F0 連動 HPF（`clip(0.75 * F0_p5, 70, 160)` Hz）＋超低域ランブル時 `24 dB/oct` スロープ適応
+  - `ccf5553` — Stage 4: Post-EQ `Persistent Q` 動的バンド（優先度 1 動的上中域・優先度 2 動的低中域＋芯保護／不採用フォールバック）＋2 段 `comp_1` の BB オンセット基準化
+  - `c8ee0e7` — Stage 4.5: 実機 `Persistent Q` スイープ結果に基づく物理チューニング（`hf_onset` を 4.4–5.6 kHz 帯へ移行、`lowmid_boom` のハード寄りニー＋静かな語尾中央値保護）
 - **【重要】ワーキングツリーに残っている未コミット変更について**:
   - `src/mix_automation/v9/{chain,config,dsp,engine,macro_polish,perceptual_controller}.py` には、v11 開始前にユーザーが却下した `v9.17.0` 実験の未コミット差分がそのまま残っている。**破壊的コマンド禁止の原則により勝手に `git checkout` していない。** ユーザーの事前確認なしにこれらを巻き戻したり、`v11` コミットへ混ぜたりしないこと。
   - `v11` は `src/mix_automation/v11/` に完全独立しており、`v9/` の未コミット状態に影響されず動作する（`v9/s1_export.py`, `v9/s1_automation.py`, `v9/plugin_slots.py` の安定した出力インフラのみ再利用）。
@@ -74,6 +79,25 @@
 ### 優先度 3：【3 曲比較で定量化完了】空間の明るさ（LPF）連動のウェット量補正
 - **現象**: 暖かい空間（`snow mile`/`エバ`, LPF 3.3–4.1 kHz）では `spatial_dryness = +8.0〜+8.5 dB` で「乾き気味」、明るい空間（`demon's shot`, LPF 5.9 kHz）では `+5.5〜+6.0 dB` で「自然」、`+4.0 dB` で「やや過剰」と、3 曲でスイートスポットが **`+5.5〜+6.5 dB`** にピタッと揃った。
 - **改修案**: 明るいリバーブほど同じ dB でも耳に濡れて聞こえるため、`_plan_space` で `plate_lpf_hz` に連動した明るさ補正（例：LPF が高いほど `-1.0〜-1.5 dB/oct` だけ控えめ、低いほど少し足す）を入れることで、暖色系曲も明色系曲も初回から `+5.5〜+6.5 dB` に着地させる。
+
+### 2026-12-19 `v11.1` 実装・3 曲直列実機検証結果（優先度 1〜3 完了状況）
+
+- **完全可逆性の確保**: `V11FeatureFlags`（`models.py`）により、新機構（`f0_adaptive_hpf`, `dynamic_onset_tamer`, `dynamic_lowmid_tamer`, `onset_based_comp1_attack`, `space_anchor_version_align`）を個別に ON/OFF 可能。CLI では `--legacy-v11`（旧 `v11.0` 完全再現）、`--no-f0-hpf`、`--no-dyn-onset`、`--no-dyn-lowmid` を指定可能。`profiles/v11_user_preferences.json` は無断改変せず読み取り時の非破壊換算とした。
+- **優先度 1・2（実装・実機検証済み）**:
+  - 実機 `Persistent Q` プローブで `band_1_slope=24.0` および動的バンドの完全な帯域選択検出を確認。さらに実機スイープで 3.4 kHz 帯は母音シンギングフォルマントと重なるため `4.4–5.6 kHz`（`attack=0.8ms`, `release=30ms`, `ratio=5.0`, `knee=1.5`）へ配置し、語頭 3.5–8 kHz 減衰と母音 2–5 kHz 保護（選択比 `>= 1.4`）を二分探索較正する方式へ昇華。
+  - `lowmid_boom` は F0 連動 HPF（`snow mile: 114.9Hz/18dB`, `エバ: 136.0Hz/18dB`, `demon's shot: 76.9Hz/24dB`）＋コンプ後 `post_eq` 動的バンド（`knee=1.5`, `ratio=4.5`）で実装。
+- **優先度 3（実機検証により 3 重交絡を実証・LPF 係数導入を保留）**:
+  - 旧 `snow mile`/`エバ`（`+8.0〜+8.5 dB`）は `2fb846b` 前の計測、`demon's shot`（`+5.5〜+6.0 dB`）は後の計測という時系列交絡に加え、Side 近似と `target_wet_ratio` 差が重なっていた。
+  - 同一ベースライン＋`fx_sum` 直接計測（`wet_ratio_active_db`）で 3 曲を再測したところ、**`snow mile: -12.81 dB`、`エバ: -13.02 dB`、`demon's shot: -13.47 dB`** と **±0.35 dB 以内**に揃っていることが判明したため、LPF 連動の固定補正係数は過学習回避のため未導入とし、計測修正とアンカー版管理を優先実装した。
+
+| 曲名 | F0_p5 → HPF | Post-EQ 動的バンド実測（`v11.1`） | `hf_forward` (旧→新) | `mid_margin` (旧→新) | `wet_act` | S1 issues |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`snow mile`** | `153.2Hz` → `114.9Hz/18dB` | `hf_onset@4741Hz`: 語頭 `-0.87dB` / 母音 `-0.49dB` (選択比 `1.77`) | `+1.68 → +1.12 dB` | `+2.40 → +2.41 dB` | `-12.81 dB` | `0` |
+| **`エバ`** | `181.3Hz` → `136.0Hz/18dB` | `hf_onset@4613Hz`: 語頭 `-1.52dB` / 母音 `-0.72dB` (選択比 `2.12`) | `+4.63 → +3.85 dB` | `+5.56 → +5.53 dB` | `-13.02 dB` | `0` |
+| **`demon's shot`** | `102.5Hz` → `76.9Hz/24dB` | `lowmid_boom@279Hz`: 上位20% `-1.09dB` / 静語尾 `-0.46dB`<br>`hf_onset@5165Hz`: 語頭 `-1.11dB` / 母音 `-0.21dB` (選択比 `5.32`) | `+4.84 → +4.46 dB` | `+1.85 → +1.52 dB` | `-13.47 dB` | `0` |
+
+- **旧 `v11.0` vs 新 `v11.1` 同期比較コンソール**（`-14.0 LUFS`・既存セッション非破壊）:
+  `data/outputs_v11/verify_v11_1/<曲名>/round_99_blind_ab.html`（`X=旧 v11.0`, `Y=新 v11.1`）
 
 ### 優先度 4：4 曲目の異ジャンルアンカー取得＋フル尺・ハモリ／複数レーン対応
 - **未カバー領域**: テンポが遅く余白の大きいバラード系（`data/raw/心做し`, BPM 84）と明るめポップロック（`data/raw/ラブ&デストロイ`）のアンカーを追加すると RBF 条件付き予測のカバー範囲が一気に広がる。
