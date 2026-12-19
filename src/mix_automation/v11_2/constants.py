@@ -109,6 +109,7 @@ S1_MONO_TO_STEREO_PAN_DB = _reg(
     "-3.01 dB (verified 2026-12-19: Studio One mixdown of demon's shot nulls best at -3.0 dB vocal offset)",
 )
 SECOND_HARMONIC = _reg("SECOND_HARMONIC", 2.0, "P", "-", "2nd harmonic of the sung fundamental")
+S1_FADER_MAX_DB = _reg("S1_FADER_MAX_DB", 10.0, "P", "dB", "Studio One 5.5 channel fader maximum (+10 dB)")
 
 # YIN F0 estimator (de Cheveigne & Kawahara 2002) as already validated in v11 (estimate_vocal_f0_p5).
 SINGING_F0_MIN_HZ = _reg("SINGING_F0_MIN_HZ", 75.0, "P", "Hz", "lowest sung F0 considered (bass E2 ~ 82 Hz)")
@@ -194,6 +195,16 @@ DUCK_RATIO = _reg(
 DUCK_ATTACK_S = _reg("DUCK_ATTACK_S", 0.012, "A", "s", "reverb duck attack of the approved v11 renders")
 DUCK_RELEASE_S = _reg("DUCK_RELEASE_S", 0.160, "A", "s", "reverb duck release of the approved v11 renders")
 DUCK_KNEE_DB = _reg("DUCK_KNEE_DB", 6.0, "A", "dB", "soft knee of the reverb duck (Studio One Compressor default)")
+HARMONY_REL_LEAD_DB = _reg(
+    "HARMONY_REL_LEAD_DB", -8.0, "A", "LU",
+    "active loudness of an interval-harmony / double lane relative to the Lead as heard (the lead stays the "
+    "dominant voice); provisional starting placement, not yet set by a blind test",
+)
+OCTAVE_REL_LEAD_DB = _reg(
+    "OCTAVE_REL_LEAD_DB", -12.0, "A", "LU",
+    "active loudness of an octave lane relative to the Lead as heard: an octave fuses with the lead and "
+    "recolours it, so it sits under an interval harmony; provisional, not yet set by a blind test",
+)
 
 # ---------------------------------------------------------------------------------------------
 # D layer: derivation rules (values are computed at run time; documented here for the audit)
@@ -217,6 +228,9 @@ DERIVATIONS: dict[str, str] = {
     "v11 renders on singing samples (twins.calibrate_duck_threshold)",
     "syllable spans": "onset (v11 detector) to the next onset or to the activity gate; nucleus = contiguous "
     "frames within PLATEAU_DROP_DB of the syllable maximum (syllables.segment_syllables)",
+    "harmony_lane_fader_db": "Lead active loudness as heard (Lead channel x automation x Vocal Bus fader) + "
+    "HARMONY_REL_LEAD_DB / OCTAVE_REL_LEAD_DB - the lane's own active loudness after the pan law, capped at "
+    "S1_FADER_MAX_DB (harmony.lane_fader_db)",
 }
 
 TRIVIAL_LITERALS: frozenset[float] = frozenset({0.0, 1.0, 2.0, 0.5, 10.0, 20.0, -1.0})

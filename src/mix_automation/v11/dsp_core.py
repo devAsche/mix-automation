@@ -47,6 +47,7 @@ from mix_automation.v11.models import (
     SongDiagnosis,
 )
 from mix_automation.v11_2 import constants as K2
+from mix_automation.v11_2.harmony import HarmonyLane, lane_fader_db
 from mix_automation.v11_2.perceptual import hf_reduction_db, sibilance_frames
 from mix_automation.v11_2.ride import apply_ride, plan_syllable_ride
 from mix_automation.v11_2.twins import calibrate_duck_threshold, s1_compressor_twin
@@ -1215,6 +1216,7 @@ def execute_v11_chain(
     cue_weights: DistanceCueWeights | None = None,
     pool: PluginPool | None = None,
     collector: PresetCollector | None = None,
+    harmony_lanes: list[HarmonyLane] | None = None,
 ) -> dict[str, Any]:
     """Execute the dynamically planned VST3 chain and return rendered stems, telemetry, and presets."""
     pp = pool or PluginPool(enabled=True)
@@ -1699,6 +1701,34 @@ def execute_v11_chain(
         inst_final = inst_work
 
     mix_sum = (inst_final.astype(np.float64) + vocal_final.astype(np.float64)).astype(np.float32)
+    harmony_meta: list[dict[str, Any]] = []
+    if harmony_lanes:
+        # Harmony lanes: fader-only tracks (centre pan) -> Harmony Bus -> Main, same graph as the .song
+        n_h = min(n, auto_samp_db.size)
+        heard = lead_ch[:n_h].astype(np.float64) * (10.0 ** ((base_place_db + auto_samp_db[:n_h]) / 20.0))
+        lead_heard_lufs = _measure_active_lufs_mono(heard, sr)
+        harm_bus = np.zeros((2, n), dtype=np.float64)
+        for lane in harmony_lanes:
+            a = lane.audio[..., :n].astype(np.float64)
+            st = a if lane.stereo else np.stack([a * pan_g, a * pan_g], axis=0)
+            act = _active_mask_samples(np.mean(st, axis=0), sr)
+            kx = v8_dsp.k_weight(st, sr)
+            lane_lufs = float(v8_dsp.lufs_ungated(float(np.sum(np.mean(kx[:, act] ** 2, axis=1)))))
+            if not (np.isfinite(lane_lufs) and np.isfinite(lead_heard_lufs)):
+                continue
+            g_db, limited = lane_fader_db(lead_heard_lufs, lane_lufs, lane.rel_lead_db)
+            harm_bus[:, : st.shape[1]] += st * (10.0 ** (g_db / 20.0))
+            harmony_meta.append({
+                "name": lane.name,
+                "role": lane.role,
+                "stereo": lane.stereo,
+                "rel_lead_db": lane.rel_lead_db,
+                "fader_db": round(g_db, 2),
+                "fader_limited": limited,
+                "lane_lufs": round(lane_lufs, 2),
+            })
+        stage_log.append({"stage": "harmony_lanes", "lead_heard_lufs": round(lead_heard_lufs, 2), "lanes": harmony_meta})
+        mix_sum = (mix_sum.astype(np.float64) + harm_bus).astype(np.float32)
 
     # Final distance telemetry on the real rendered mix.
     # The 2nd positional dry arg stays as before (legacy spatial_dryness_db compatibility); Stage 1
@@ -1795,6 +1825,7 @@ def execute_v11_chain(
         "graph_first": gf,
         "lead_chain_input": lead_chain_input,
         "ride": ride_info,
+        "harmony": harmony_meta,
         "lead_auto_points_s": gf_auto_points,
         "vocal_bus_fader_db": round(base_place_db, 2) if gf else None,
     }

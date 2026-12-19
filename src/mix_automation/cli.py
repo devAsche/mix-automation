@@ -626,6 +626,7 @@ def _v11_feature_flags(
     no_dyn_lowmid: bool,
     v11_2_base: bool = False,
     v11_1: bool = False,
+    no_harmony_lanes: bool = False,
 ):
     """Build V11FeatureFlags from reversible CLI switches (default = v11.2-base; --v11-1 / --legacy-v11 go back)."""
     from dataclasses import replace
@@ -647,6 +648,8 @@ def _v11_feature_flags(
         overrides["dynamic_onset_tamer"] = False
     if no_dyn_lowmid:
         overrides["dynamic_lowmid_tamer"] = False
+    if no_harmony_lanes:
+        overrides["harmony_lanes"] = False
     return replace(flags, **overrides) if overrides else flags
 
 
@@ -694,6 +697,9 @@ def v11_mix(
     no_dyn_lowmid: bool = typer.Option(False, "--no-dyn-lowmid", help="Disable dynamic low-mid tamer."),
     v11_2_base: bool = typer.Option(False, "--v11-2-base", help="v11.2-base preset (the default since 2026-12-19)."),
     v11_1: bool = typer.Option(False, "--v11-1", help="Previous default: v11.1 behaviour."),
+    no_harmony_lanes: bool = typer.Option(
+        False, "--no-harmony-lanes", help="Drop non-lead vocal stems (behaviour before 2026-12-19)."
+    ),
 ) -> None:
     """Run MIX Automation v11 Dynamic Clean Core render + Studio One 5.5 live export."""
     from mix_automation.v11.engine import run_v11_song
@@ -707,7 +713,9 @@ def v11_mix(
         slice_start_s=slice_start,
         slice_dur_s=slice_dur,
         export_s1=not no_s1,
-        feature_flags=_v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base, v11_1),
+        feature_flags=_v11_feature_flags(
+            legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base, v11_1, no_harmony_lanes
+        ),
     )
     console.print(f"[bold green]v11 complete in {res.elapsed_s:.1f}s -> {res.out_dir}[/bold green]")
     console.print(f"  Comp stages: {res.plan.comp_stage_count} | Saturation: {res.plan.saturation_enabled} | S1 issues: {len(res.s1_issues)}")

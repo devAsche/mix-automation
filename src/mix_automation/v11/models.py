@@ -73,6 +73,7 @@ class V11MacroIntent:
 
 
 V11_2_FLAG_NAMES: tuple[str, ...] = (
+    "harmony_lanes",
     "syllable_ride",
     "graph_first_parity",
     "formant_aware_resonance",
@@ -99,6 +100,9 @@ class V11FeatureFlags:
     v11.2 M5 switch:
       syllable_ride: pre-compression syllable ride toward the phrase median (strength = plan.ride_strength),
         printed into the Lead WAV of the .song with a muted unridden backup track.
+    v11.2 harmony switch (part of v11_2_base; no effect on songs without harmony stems):
+      harmony_lanes: every non-lead vocal stem becomes a fader-only track (centre pan, no inserts) on a
+        Harmony Bus -> Main, placed under the Lead by a fixed interval. Before this the v11 engine dropped them.
     """
 
     f0_adaptive_hpf: bool = True
@@ -112,6 +116,7 @@ class V11FeatureFlags:
     mid_occupancy_v2: bool = False
     hpf_jnd_rule: bool = False
     syllable_ride: bool = False
+    harmony_lanes: bool = False
 
     @classmethod
     def legacy_v11_0(cls) -> V11FeatureFlags:
@@ -135,6 +140,7 @@ class V11FeatureFlags:
             deesser_target_calibration=True,
             mid_occupancy_v2=False,
             hpf_jnd_rule=True,
+            harmony_lanes=True,
         )
 
     @classmethod

@@ -50,6 +50,7 @@ from mix_automation.v11.models import (
     V11RenderResult,
 )
 from mix_automation.v11.planner import build_chain_plan, format_plan_markdown
+from mix_automation.v11_2.harmony import HarmonyLane, discover_harmony_lanes
 from mix_automation.v11_2.profiler import StageProfiler
 
 DEFAULT_PREF_PATH = Path("profiles/v11_user_preferences.json")
@@ -260,6 +261,7 @@ def _export_v11_studio_one_song(
     collector: PresetCollector,
     *,
     backup_wav: Path | None = None,
+    harmony_wavs: list[tuple[HarmonyLane, Path, float]] | None = None,
 ) -> tuple[Path, list[str]]:
     """Export the exact dynamically selected v11 VST3 chain to a live PreSonus Studio One 5.5 `.song`."""
     uid_vbus = v8_s1._uid()
@@ -386,6 +388,32 @@ def _export_v11_studio_one_song(
             inserts=_inserts_for(CH_VOCAL_BUS),
         )
     ]
+    harmony_tracks: list[LiveTrackSpec] = []
+    if harmony_wavs:
+        # Harmony lanes: fader-only tracks (centre pan, no inserts) -> Harmony Bus -> Main, as rendered
+        uid_hbus = v8_s1._uid()
+        group_buses.append(
+            BusChannelSpec(
+                kind="AudioGroupChannel",
+                uid=uid_hbus,
+                label="Harmony Bus",
+                color="FF9966CC",
+                dest_uid=v8_s1.MASTER_UID,
+                dest_label=v8_s1.MASTER_LABEL,
+            )
+        )
+        harmony_tracks = [
+            LiveTrackSpec(
+                name=f"Harm {lane.name}",
+                wav=wav,
+                color="FFBB88DD",
+                stereo=lane.stereo,
+                gain_db=fader_db,
+                dest_uid=uid_hbus,
+                dest_label="Harmony Bus",
+            )
+            for lane, wav, fader_db in harmony_wavs
+        ]
 
     tracks = [
         LiveTrackSpec(
@@ -417,6 +445,7 @@ def _export_v11_studio_one_song(
             if backup_wav is not None
             else []
         ),
+        *harmony_tracks,
         LiveTrackSpec(
             name="Inst (Off-Vocal)",
             wav=inst_raw_wav,
@@ -489,6 +518,11 @@ def run_v11_song(
         ride_strength=ride_strength,
     )
 
+    lanes: list[HarmonyLane] = []
+    if plan.feature_flags.harmony_lanes:
+        with prof.stage("harmony_lanes"):
+            lanes = discover_harmony_lanes(song_dir, sr, lead_full.size, lead_full)
+
     if slice_mode:
         if slice_start_s is None:
             s0, s1 = select_representative_slice(lead_full, inst_full, sr, slice_dur_s=slice_dur_s)
@@ -498,6 +532,7 @@ def run_v11_song(
         i0, i1 = round(s0 * sr), round(s1 * sr)
         lead_in = lead_full[i0:i1]
         inst_in = inst_full[:, i0:i1]
+        lanes = [lane.sliced(i0, i1) for lane in lanes]
     else:
         lead_in = lead_full
         inst_in = inst_full
@@ -513,6 +548,7 @@ def run_v11_song(
         cue_weights=cue_weights,
         pool=pool,
         collector=collector,
+        harmony_lanes=lanes,
     )
     prof.records.append(("execute_chain", time.perf_counter() - t_exec))
 
@@ -545,6 +581,12 @@ def run_v11_song(
             sf.write(backup_wav, staged, sr, subtype="PCM_24")
             (out_dir / "ride.json").write_text(json.dumps(render_out["ride"], ensure_ascii=False, indent=1), encoding="utf-8")
         sf.write(inst_raw_wav, inst_in.T.astype(np.float32), sr, subtype="PCM_24")
+        fader_by_name = {h["name"]: float(h["fader_db"]) for h in render_out.get("harmony") or []}
+        harmony_wavs: list[tuple[HarmonyLane, Path, float]] = []
+        for i, lane in enumerate(ln for ln in lanes if ln.name in fader_by_name):
+            h_wav = stems_dir / f"Harmony_{i + 1:02d}.wav"
+            sf.write(h_wav, lane.audio.T.astype(np.float32), sr, subtype="PCM_24")
+            harmony_wavs.append((lane, h_wav, fader_by_name[lane.name]))
         song_path, s1_issues = _export_v11_studio_one_song(
             out_dir,
             song_name,
@@ -555,6 +597,7 @@ def run_v11_song(
             render_out,
             collector,
             backup_wav=backup_wav,
+            harmony_wavs=harmony_wavs,
         )
         song_path_str = str(song_path)
     prof.records.append(("s1_export", time.perf_counter() - t_s1))
