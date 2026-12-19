@@ -619,10 +619,31 @@ def list_v9_plugins() -> None:
     console.print(rtbl)
 
 
+def _v11_feature_flags(legacy_v11: bool, no_f0_hpf: bool, no_dyn_onset: bool, no_dyn_lowmid: bool):
+    """Build V11FeatureFlags from reversible CLI switches (defaults = all v11.1 features ON)."""
+    from dataclasses import replace
+
+    from mix_automation.v11.models import V11FeatureFlags
+
+    flags = V11FeatureFlags.legacy_v11_0() if legacy_v11 else V11FeatureFlags()
+    overrides: dict[str, bool] = {}
+    if no_f0_hpf:
+        overrides["f0_adaptive_hpf"] = False
+    if no_dyn_onset:
+        overrides["dynamic_onset_tamer"] = False
+    if no_dyn_lowmid:
+        overrides["dynamic_lowmid_tamer"] = False
+    return replace(flags, **overrides) if overrides else flags
+
+
 @app.command("v11-diagnose")
 def v11_diagnose(
     song_dir: Path = typer.Argument(..., help="Song directory containing main vocal and off-vocal stems."),
     out_md: Path | None = typer.Option(None, "--out-md", help="Optional path to save diagnosis & chain plan Markdown."),
+    legacy_v11: bool = typer.Option(False, "--legacy-v11", help="Disable all v11.1 feature flags (v11.0 behavior)."),
+    no_f0_hpf: bool = typer.Option(False, "--no-f0-hpf", help="Disable F0-adaptive HPF."),
+    no_dyn_onset: bool = typer.Option(False, "--no-dyn-onset", help="Disable dynamic onset tamer."),
+    no_dyn_lowmid: bool = typer.Option(False, "--no-dyn-lowmid", help="Disable dynamic low-mid tamer."),
 ) -> None:
     """Run v11 acoustic + diffuse-field diagnosis and display dynamic plugin selection plan (no VST load)."""
     from mix_automation.v11.analyzer import diagnose_song
@@ -631,8 +652,9 @@ def v11_diagnose(
 
     lead, inst, sr, name = load_song_audio_pair(song_dir)
     diag = diagnose_song(lead, inst, sr, song_name=name)
-    intent, _w = load_user_preferences()
-    plan = build_chain_plan(diag, intent)
+    flags = _v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid)
+    intent, _w = load_user_preferences(diag=diag, feature_flags=flags)
+    plan = build_chain_plan(diag, intent, feature_flags=flags)
     md = format_plan_markdown(diag, plan)
     console.print(md)
     if out_md is not None:
@@ -650,6 +672,10 @@ def v11_mix(
     slice_dur: float = typer.Option(36.0, "--slice-dur", help="Slice duration in seconds."),
     backing_ducking: bool = typer.Option(False, "--backing-ducking", help="Enable light (<=1dB) collision backing polish (OFF by default)."),
     no_s1: bool = typer.Option(False, "--no-s1", help="Skip Studio One 5.5 .song export."),
+    legacy_v11: bool = typer.Option(False, "--legacy-v11", help="Disable all v11.1 feature flags (v11.0 behavior)."),
+    no_f0_hpf: bool = typer.Option(False, "--no-f0-hpf", help="Disable F0-adaptive HPF."),
+    no_dyn_onset: bool = typer.Option(False, "--no-dyn-onset", help="Disable dynamic onset tamer."),
+    no_dyn_lowmid: bool = typer.Option(False, "--no-dyn-lowmid", help="Disable dynamic low-mid tamer."),
 ) -> None:
     """Run MIX Automation v11 Dynamic Clean Core render + Studio One 5.5 live export."""
     from mix_automation.v11.engine import run_v11_song
@@ -663,6 +689,7 @@ def v11_mix(
         slice_start_s=slice_start,
         slice_dur_s=slice_dur,
         export_s1=not no_s1,
+        feature_flags=_v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid),
     )
     console.print(f"[bold green]v11 complete in {res.elapsed_s:.1f}s -> {res.out_dir}[/bold green]")
     console.print(f"  Comp stages: {res.plan.comp_stage_count} | Saturation: {res.plan.saturation_enabled} | S1 issues: {len(res.s1_issues)}")

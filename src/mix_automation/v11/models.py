@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 import numpy as np
+
+# Version tags for planner logic and the space-send baseline calibration.
+# space baseline v1 = before 2fb846b (Room/Plate send baseline raised by +2.0/+1.8 dB), v2 = after.
+PLANNER_VERSION = "v11.1"
+SPACE_BASELINE_VERSION = 2
+LEGACY_SPACE_BUMP_CUTOFF_ISO = "2026-12-18T21:24:00"
 
 # Canonical 8-dimensional macro intent axis definitions: (name, low, high, default, label_ja)
 MACRO_AXES: tuple[tuple[str, float, float, float, str], ...] = (
@@ -63,6 +69,29 @@ class V11MacroIntent:
             val = float(data.get(name, default))
             kwargs[name] = float(np.clip(val, lo, hi))
         return cls(**kwargs)
+
+
+@dataclass(frozen=True)
+class V11FeatureFlags:
+    """Reversible switches for v11.1 behaviors; `legacy_v11_0()` turns all of them off."""
+
+    f0_adaptive_hpf: bool = True
+    dynamic_onset_tamer: bool = True
+    dynamic_lowmid_tamer: bool = True
+    onset_based_comp1_attack: bool = True
+    space_anchor_version_align: bool = True
+
+    @classmethod
+    def legacy_v11_0(cls) -> V11FeatureFlags:
+        return cls(**{f.name: False for f in fields(cls)})
+
+    def to_dict(self) -> dict[str, bool]:
+        return {f.name: bool(getattr(self, f.name)) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> V11FeatureFlags:
+        defaults = cls()
+        return cls(**{f.name: bool(data.get(f.name, getattr(defaults, f.name))) for f in fields(cls)})
 
 
 @dataclass(frozen=True)
@@ -238,6 +267,9 @@ class ChainPlan:
     space: SpacePlan
     macro_intent: V11MacroIntent
     summary_lines: tuple[str, ...]
+    planner_version: str = PLANNER_VERSION
+    space_baseline_version: int = SPACE_BASELINE_VERSION
+    feature_flags: V11FeatureFlags = field(default_factory=V11FeatureFlags)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

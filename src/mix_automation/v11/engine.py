@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,11 @@ from mix_automation.v11.dsp_core import (
     execute_v11_chain,
 )
 from mix_automation.v11.models import (
+    LEGACY_SPACE_BUMP_CUTOFF_ISO,
+    SPACE_BASELINE_VERSION,
     DistanceCueWeights,
     SongDiagnosis,
+    V11FeatureFlags,
     V11MacroIntent,
     V11RenderResult,
 )
@@ -154,11 +158,46 @@ def _context_vector(feat: dict[str, float]) -> np.ndarray:
     )
 
 
+# 2fb846b raised the space-send baseline by Room +2.0 dB / Plate +1.8 dB (mean +1.9 dB).
+# planner._plan_space maps space_amount to amt_shift_db = 3.5 * space_amount.
+_SPACE_BASELINE_BUMP_DB = 1.9
+_SPACE_AMOUNT_DB_PER_UNIT = 3.5
+
+
+def infer_anchor_space_baseline_version(anchor: dict[str, Any]) -> int:
+    """Return the space baseline version an anchor's `best_intent` was judged under."""
+    explicit = anchor.get("space_baseline_version")
+    if explicit is not None:
+        try:
+            return int(explicit)
+        except (TypeError, ValueError):
+            pass
+    updated_at = anchor.get("updated_at")
+    if isinstance(updated_at, str) and updated_at.strip() and updated_at.strip() < LEGACY_SPACE_BUMP_CUTOFF_ISO:
+        return 1
+    return SPACE_BASELINE_VERSION
+
+
+def align_anchor_intent_for_planner(
+    anchor: dict[str, Any],
+    *,
+    target_space_baseline_version: int = SPACE_BASELINE_VERSION,
+) -> V11MacroIntent:
+    """Rebase an anchor's `best_intent.space_amount` onto the target space baseline (read-only)."""
+    intent = V11MacroIntent.from_dict(anchor.get("best_intent") or {})
+    src_ver = infer_anchor_space_baseline_version(anchor)
+    if src_ver == 1 and target_space_baseline_version == 2:
+        shifted = float(np.clip(intent.space_amount - _SPACE_BASELINE_BUMP_DB / _SPACE_AMOUNT_DB_PER_UNIT, -1.0, 1.0))
+        return replace(intent, space_amount=round(shifted, 4))
+    return intent
+
+
 def predict_intent_from_anchors(
     diag: SongDiagnosis,
     song_anchors: dict[str, dict[str, Any]],
     *,
     neutral_prior_weight: float = 0.20,
+    align_space_version: bool = True,
 ) -> V11MacroIntent:
     """Predict a song-appropriate V11MacroIntent via RBF kernel interpolation over stored song anchors.
 
@@ -182,7 +221,8 @@ def predict_intent_from_anchors(
         rounds = max(1, min(int(anchor.get("rounds_completed", 1)), 6))
         # Gaussian RBF kernel in normalized acoustic feature space
         w = float(np.exp(-0.5 * dist2) * (rounds / 4.0))
-        weighted_sum += w * V11MacroIntent.from_dict(intent_d).to_vector()
+        a_intent = align_anchor_intent_for_planner(anchor) if align_space_version else V11MacroIntent.from_dict(intent_d)
+        weighted_sum += w * a_intent.to_vector()
         total_w += w
 
     return V11MacroIntent.from_vector(weighted_sum / max(total_w, 1e-9))
@@ -192,6 +232,7 @@ def load_user_preferences(
     pref_path: Path = DEFAULT_PREF_PATH,
     *,
     diag: SongDiagnosis | None = None,
+    feature_flags: V11FeatureFlags | None = None,
 ) -> tuple[V11MacroIntent, DistanceCueWeights]:
     """Load context-conditioned macro intent (if diag + song_anchors available) and distance cue weights."""
     if not pref_path.exists():
@@ -200,7 +241,8 @@ def load_user_preferences(
     weights = DistanceCueWeights.from_dict(data.get("distance_cue_weights", {}))
     anchors = data.get("song_anchors")
     if diag is not None and isinstance(anchors, dict) and anchors:
-        intent = predict_intent_from_anchors(diag, anchors)
+        align = feature_flags.space_anchor_version_align if feature_flags else True
+        intent = predict_intent_from_anchors(diag, anchors, align_space_version=align)
     else:
         intent = V11MacroIntent.from_dict(data.get("macro_intent", {}))
     return intent, weights
@@ -362,6 +404,7 @@ def run_v11_song(
     export_s1: bool = True,
     pool: PluginPool | None = None,
     precomputed_diag: SongDiagnosis | None = None,
+    feature_flags: V11FeatureFlags | None = None,
 ) -> V11RenderResult:
     """Run the full v11 pipeline (or fast representative slice) for a song directory."""
     t0 = time.perf_counter()
@@ -372,11 +415,16 @@ def run_v11_song(
     diag = precomputed_diag or diagnose_song(lead_full, inst_full, sr, song_name=song_name)
 
     if intent is None or cue_weights is None:
-        saved_i, saved_w = load_user_preferences(diag=diag)
+        saved_i, saved_w = load_user_preferences(diag=diag, feature_flags=feature_flags)
         intent = intent or saved_i
         cue_weights = cue_weights or saved_w
 
-    plan = build_chain_plan(diag, intent, enable_backing_ducking=enable_backing_ducking)
+    plan = build_chain_plan(
+        diag,
+        intent,
+        enable_backing_ducking=enable_backing_ducking,
+        feature_flags=feature_flags,
+    )
 
     if slice_mode:
         if slice_start_s is None:

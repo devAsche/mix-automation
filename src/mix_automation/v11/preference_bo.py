@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,10 +31,18 @@ from mix_automation.v11.engine import (
     song_context_features,
 )
 from mix_automation.v11.models import (
+    LEGACY_SPACE_BUMP_CUTOFF_ISO,
     MACRO_AXES,
+    PLANNER_VERSION,
+    SPACE_BASELINE_VERSION,
+    BackingDiagnosis,
     DistanceCueWeights,
+    SongDiagnosis,
+    V11FeatureFlags,
     V11MacroIntent,
+    VocalDiagnosis,
 )
+from mix_automation.v11.planner import _plan_space
 
 
 @dataclass
@@ -699,6 +707,66 @@ loadAudioBuffers();
     return html_path
 
 
+def _diagnosis_from_dict(diag_dict: dict[str, Any]) -> SongDiagnosis | None:
+    """Rebuild a SongDiagnosis from its saved `to_dict()` form; None if the record is incomplete."""
+
+    def _build(cls: type, data: dict[str, Any]) -> Any:
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in names})
+
+    try:
+        v_d = dict(diag_dict["vocal"])
+        v_d["resonance_peaks_hz"] = tuple(tuple(float(x) for x in pk) for pk in v_d.get("resonance_peaks_hz") or ())
+        return SongDiagnosis(
+            song_name=str(diag_dict.get("song_name", "")),
+            sr=int(diag_dict["sr"]),
+            duration_s=float(diag_dict["duration_s"]),
+            tempo_bpm=float(diag_dict["tempo_bpm"]),
+            vocal=_build(VocalDiagnosis, v_d),
+            backing=_build(BackingDiagnosis, dict(diag_dict["backing"])),
+            tonal_target_delta_db=dict(diag_dict.get("tonal_target_delta_db") or {}),
+            notes=tuple(diag_dict.get("notes") or ()),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _winner_telemetry(hist_entry: dict[str, Any] | None) -> dict[str, Any]:
+    if not hist_entry:
+        return {}
+    winner = hist_entry.get("winner")
+    if winner == "A":
+        return dict(hist_entry.get("telemetry_a") or {})
+    if winner == "B":
+        return dict(hist_entry.get("telemetry_b") or {})
+    return {}
+
+
+def _space_physics_snapshot(
+    diag_dict: dict[str, Any],
+    intent: V11MacroIntent,
+    winner_telemetry: dict[str, Any] | None = None,
+) -> dict[str, float]:
+    """Deterministic space-send physics for (diagnosis, intent) plus last winner's measured wet cues."""
+    snap: dict[str, float] = {}
+    diag = _diagnosis_from_dict(diag_dict)
+    if diag is not None:
+        sp = _plan_space(diag, intent)
+        snap.update(
+            {
+                "room_send_db": float(sp.room_send_db),
+                "plate_send_db": float(sp.plate_send_db),
+                "plate_lpf_hz": float(sp.plate_lpf_hz),
+                "room_lpf_hz": float(sp.room_lpf_hz),
+                "plate_decay_s": float(sp.plate_decay_s),
+            }
+        )
+    for key in ("spatial_dryness_db", "wet_ratio_active_db", "wet_ratio_gap_db"):
+        if winner_telemetry and key in winner_telemetry:
+            snap[key] = float(winner_telemetry[key])
+    return snap
+
+
 def start_or_advance_ab_round(
     song_dir: Path,
     session_dir: Path,
@@ -706,6 +774,7 @@ def start_or_advance_ab_round(
     slice_dur_s: float = 36.0,
     slice_start_s: float | None = None,
     pool: PluginPool | None = None,
+    feature_flags: V11FeatureFlags | None = None,
 ) -> dict[str, Any]:
     """Generate the next blind A/B pair (real VST3 plugins, -14 LUFS) and interactive HTML console."""
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -736,7 +805,7 @@ def start_or_advance_ab_round(
 
     records = [ComparisonRecord(**h) for h in state["history"]]
     round_idx = len(records) + 1
-    prior_intent, cue_weights = load_user_preferences(diag=pre_diag)
+    prior_intent, cue_weights = load_user_preferences(diag=pre_diag, feature_flags=feature_flags)
     cand_a, cand_b = propose_next_pair(records, prior_intent=prior_intent)
 
     # Deterministic blind randomization mapping (X, Y) <-> (A, B)
@@ -762,6 +831,7 @@ def start_or_advance_ab_round(
         export_s1=False,
         pool=pp,
         precomputed_diag=diag,
+        feature_flags=feature_flags,
     )
     res_y = run_v11_song(
         Path(state["song_dir"]),
@@ -774,6 +844,7 @@ def start_or_advance_ab_round(
         export_s1=False,
         pool=pp,
         precomputed_diag=diag,
+        feature_flags=feature_flags,
     )
 
     wav_x_rel = f"round_{round_idx:02d}/cand_X/{song_name}_v11_listen_-14LUFS.wav"
@@ -877,6 +948,9 @@ def record_ab_judgment(
         "best_intent": best_intent.to_dict(),
         "rounds_completed": len(records),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "planner_version": PLANNER_VERSION,
+        "space_baseline_version": SPACE_BASELINE_VERSION,
+        "space_physics": _space_physics_snapshot(diag_dict, best_intent, _winner_telemetry(state["history"][-1])),
     }
     total_all = sum(int(a.get("rounds_completed", 0)) for a in song_anchors.values())
 
@@ -925,6 +999,7 @@ def rebuild_anchor_bank(
             bk_d = diag_dict.get("backing", {})
             v_d = diag_dict.get("vocal", {})
             sname = str(st.get("song_name", st_path.parent.name))
+            last_ts = str(hist[-1].get("timestamp", ""))
             song_anchors[sname] = {
                 "song_features": {
                     "packing_density": round(float(bk_d.get("packing_density", 0.5)), 4),
@@ -937,7 +1012,12 @@ def rebuild_anchor_bank(
                 },
                 "best_intent": best_i.to_dict(),
                 "rounds_completed": len(recs),
-                "updated_at": str(hist[-1].get("timestamp", "")),
+                "updated_at": last_ts,
+                "planner_version": PLANNER_VERSION,
+                "space_baseline_version": (
+                    1 if (last_ts and last_ts < LEGACY_SPACE_BUMP_CUTOFF_ISO) else SPACE_BASELINE_VERSION
+                ),
+                "space_physics": _space_physics_snapshot(diag_dict, best_i, _winner_telemetry(hist[-1])),
             }
             if st.get("current_cue_weights"):
                 latest_weights = DistanceCueWeights.from_dict(st["current_cue_weights"])

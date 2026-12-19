@@ -14,6 +14,7 @@ from mix_automation.v11.models import (
     PluginStageSpec,
     SongDiagnosis,
     SpacePlan,
+    V11FeatureFlags,
     V11MacroIntent,
 )
 
@@ -132,9 +133,11 @@ def build_chain_plan(
     intent: V11MacroIntent | None = None,
     *,
     enable_backing_ducking: bool = False,
+    feature_flags: V11FeatureFlags | None = None,
 ) -> ChainPlan:
     """Dynamically select plugins, stage count, order, and acoustic targets from SongDiagnosis."""
     mi = intent or V11MacroIntent()
+    flags = feature_flags or V11FeatureFlags()
     v = diag.vocal
     b = diag.backing
 
@@ -512,6 +515,17 @@ def build_chain_plan(
         space=space,
         macro_intent=mi,
         summary_lines=tuple(summary),
+        feature_flags=flags,
+    )
+
+
+def _format_version_line(plan: ChainPlan) -> str:
+    flag_d = plan.feature_flags.to_dict()
+    on = [k for k, v in flag_d.items() if v]
+    off = [k for k, v in flag_d.items() if not v]
+    return (
+        f"- planner: `{plan.planner_version}` / space baseline: `v{plan.space_baseline_version}` / "
+        f"feature flags ON: `{', '.join(on) or '-'}` / OFF: `{', '.join(off) or '-'}`"
     )
 
 
@@ -520,6 +534,7 @@ def format_plan_markdown(diag: SongDiagnosis, plan: ChainPlan) -> str:
     lines = [
         f"# MIX Automation v11 音響診断 & 動的プラグイン選定レポート: {diag.song_name}",
         "",
+        _format_version_line(plan),
         f"- BPM: `{diag.tempo_bpm:.2f}` / 長さ: `{diag.duration_s:.1f}s` / SR: `{diag.sr} Hz`",
         f"- 選定コンプ段数: **`{plan.comp_stage_count} 段`** / 出力 micro-dynamics 目標: **`{plan.target_output_micro_dyn_db:.2f} dB`**",
         f"- サチュレーション: **`{'ON' if plan.saturation_enabled else 'OFF (未インサート)'}`** / オケダッキング: **`{'ON (軽微)' if plan.backing_ducking_enabled else 'OFF (ボーカル単体主義)'}`**",

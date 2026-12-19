@@ -410,3 +410,79 @@ def test_stage1_direct_fx_wet_active_and_gap_separation() -> None:
     for key in ("mid_margin_db", "hf_forward_db", "micro_instability_db", "spatial_dryness_db", "composite_distance_score"):
         assert getattr(tel, key) == getattr(tel_legacy, key), key
     assert np.array_equal(fwd, fwd_legacy)
+
+
+def test_stage2_feature_flags_legacy_preset_and_roundtrip() -> None:
+    from mix_automation.v11.models import PLANNER_VERSION, SPACE_BASELINE_VERSION, V11FeatureFlags
+
+    legacy = V11FeatureFlags.legacy_v11_0()
+    assert not any(legacy.to_dict().values())
+    assert all(V11FeatureFlags().to_dict().values())
+    assert V11FeatureFlags.from_dict(legacy.to_dict()) == legacy
+    custom = V11FeatureFlags(dynamic_onset_tamer=False)
+    assert V11FeatureFlags.from_dict(custom.to_dict()) == custom
+    assert V11FeatureFlags.from_dict({}) == V11FeatureFlags()
+
+    sr = 44100
+    diag = diagnose_song(_synth_voice(sr), _synth_backing(sr), sr, song_name="flags_song", tempo_bpm=100.0)
+    plan = build_chain_plan(diag, V11MacroIntent(), feature_flags=legacy)
+    assert plan.feature_flags == legacy
+    assert plan.planner_version == PLANNER_VERSION
+    assert plan.space_baseline_version == SPACE_BASELINE_VERSION
+    assert plan.to_dict()["feature_flags"]["f0_adaptive_hpf"] is False
+    md = format_plan_markdown(diag, plan)
+    assert PLANNER_VERSION in md
+    assert "ON: `-`" in md and "dynamic_lowmid_tamer" in md
+
+    plan_default = build_chain_plan(diag, V11MacroIntent())
+    assert plan_default.feature_flags == V11FeatureFlags()
+
+
+def test_stage2_anchor_space_version_alignment_non_destructive() -> None:
+    import copy
+
+    from mix_automation.v11.engine import (
+        align_anchor_intent_for_planner,
+        infer_anchor_space_baseline_version,
+        predict_intent_from_anchors,
+        song_context_features,
+    )
+
+    sr = 44100
+    diag = diagnose_song(_synth_voice(sr), _synth_backing(sr), sr, song_name="legacy_song", tempo_bpm=100.0)
+    feat = song_context_features(diag)
+    legacy_anchor = {
+        "song_features": feat,
+        "best_intent": V11MacroIntent(space_amount=-0.04).to_dict(),
+        "rounds_completed": 6,
+        "updated_at": "2026-12-16T22:10:00",
+    }
+    current_anchor = {
+        "song_features": feat,
+        "best_intent": V11MacroIntent(space_amount=-0.04).to_dict(),
+        "rounds_completed": 6,
+        "updated_at": "2026-12-19T10:00:00",
+    }
+    assert infer_anchor_space_baseline_version(legacy_anchor) == 1
+    assert infer_anchor_space_baseline_version(current_anchor) == 2
+    assert infer_anchor_space_baseline_version({"best_intent": {}}) == 2
+    assert infer_anchor_space_baseline_version({**legacy_anchor, "space_baseline_version": 2}) == 2
+
+    snapshot = copy.deepcopy(legacy_anchor)
+    aligned = align_anchor_intent_for_planner(legacy_anchor)
+    assert abs(aligned.space_amount - (-0.04 - 1.9 / 3.5)) < 1e-3
+    assert abs(aligned.space_amount - (-0.58)) < 0.01
+    assert aligned.depth_offset_db == V11MacroIntent().depth_offset_db
+    assert legacy_anchor == snapshot, "alignment must not mutate the stored anchor"
+    assert align_anchor_intent_for_planner(current_anchor).space_amount == -0.04
+
+    # Zero prior weight + single anchor => prediction equals the (aligned or raw) anchor intent
+    pred_aligned = predict_intent_from_anchors(diag, {"s": legacy_anchor}, neutral_prior_weight=0.0)
+    pred_raw = predict_intent_from_anchors(
+        diag, {"s": legacy_anchor}, neutral_prior_weight=0.0, align_space_version=False
+    )
+    pred_current = predict_intent_from_anchors(diag, {"s": current_anchor}, neutral_prior_weight=0.0)
+    assert abs(pred_aligned.space_amount - (-0.58)) < 0.01
+    assert abs(pred_raw.space_amount - (-0.04)) < 0.01
+    assert abs(pred_current.space_amount - (-0.04)) < 0.01
+    assert legacy_anchor == snapshot
