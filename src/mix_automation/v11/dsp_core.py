@@ -165,6 +165,7 @@ def _configure_persistent_q_bands(
     *,
     hpf_hz: float | None,
     bands: list[dict[str, float]],
+    hpf_slope: float = 18.0,
 ) -> None:
     """Configure Persistent Q cleanly with ONLY the planned bands (no leftover defaults)."""
     set_vst3_param_strict(plug, "bypass", False)
@@ -180,7 +181,7 @@ def _configure_persistent_q_bands(
         set_vst3_param_strict(plug, f"band_{slot}_enabled", True)
         set_vst3_param_strict(plug, f"band_{slot}_type", "Highpass")
         set_vst3_param_strict(plug, f"band_{slot}_frequency", float(np.clip(hpf_hz, 40.0, 200.0)))
-        set_vst3_param_strict(plug, f"band_{slot}_slope", 18.0)
+        set_vst3_param_strict(plug, f"band_{slot}_slope", float(np.clip(hpf_slope, 6.0, 24.0)))
         slot += 1
 
     for b in bands:
@@ -593,9 +594,14 @@ def execute_v11_chain(
                 plug,
                 hpf_hz=st.params.get("hpf_hz"),
                 bands=list(st.params.get("bands", [])),
+                hpf_slope=float(st.params.get("hpf_slope", 18.0)),
             )
             x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
-            measured = {"hpf_hz": st.params.get("hpf_hz"), "n_bands": len(st.params.get("bands", []))}
+            measured = {
+                "hpf_hz": st.params.get("hpf_hz"),
+                "hpf_slope": float(st.params.get("hpf_slope", 18.0)),
+                "n_bands": len(st.params.get("bands", [])),
+            }
 
         elif st.role == "resonance_suppressor":
             cal_x = _extract_calib_slice(x, sr, max_s=20.0)

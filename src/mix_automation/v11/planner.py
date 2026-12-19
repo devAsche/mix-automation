@@ -151,7 +151,15 @@ def build_chain_plan(
     # ------------------------------------------------------------------
     pre_cuts: list[dict[str, float]] = []
     # HPF always needed if sub_rumble exists or low-end mic prox is heavy
-    hpf_hz = 85.0 if v.ltass_dev_db.get("chest_prox", 0.0) < 1.5 else 100.0
+    if flags.f0_adaptive_hpf and v.f0_p5_hz > 0.0:
+        # Track the singer's lowest sung fundamental; steepen to 24 dB/oct only for heavy rumble
+        hpf_hz = round(float(np.clip(0.75 * v.f0_p5_hz, 70.0, 160.0)), 1)
+        hpf_slope = 24.0 if v.ltass_dev_db.get("sub_rumble", -26.0) > 10.0 else 18.0
+        hpf_note = f", F0_p5={v.f0_p5_hz:.0f}Hz"
+    else:
+        hpf_hz = 85.0 if v.ltass_dev_db.get("chest_prox", 0.0) < 1.5 else 100.0
+        hpf_slope = 18.0
+        hpf_note = ""
     needs_box_cut = v.ltass_dev_db.get("box_lowmid", 0.0) >= 1.6
     needs_prox_cut = v.ltass_dev_db.get("chest_prox", 0.0) >= 1.8
     needs_res_cuts = v.resonance_severity_db >= 2.8 and len(v.resonance_peaks_hz) > 0
@@ -172,7 +180,8 @@ def build_chain_plan(
         reason = (
             f"コンプ前整理が必要 (res={v.resonance_severity_db:.1f}dB, "
             f"prox_dev={v.ltass_dev_db.get('chest_prox', 0):+.1f}dB, "
-            f"box_dev={v.ltass_dev_db.get('box_lowmid', 0):+.1f}dB) → HPF {hpf_hz:.0f}Hz + 減算 {len(pre_cuts)} バンド"
+            f"box_dev={v.ltass_dev_db.get('box_lowmid', 0):+.1f}dB{hpf_note}) "
+            f"→ HPF {hpf_hz:.0f}Hz/{hpf_slope:.0f}dB + 減算 {len(pre_cuts)} バンド"
         )
         lead_stages.append(
             PluginStageSpec(
@@ -181,7 +190,7 @@ def build_chain_plan(
                 plugin_key="persistent_q",
                 channel=CH_LEAD,
                 reason=reason,
-                params={"hpf_hz": hpf_hz, "bands": pre_cuts},
+                params={"hpf_hz": hpf_hz, "hpf_slope": hpf_slope, "bands": pre_cuts},
             )
         )
         summary.append(f"[Pre-EQ] Persistent Q 採用: {reason}")

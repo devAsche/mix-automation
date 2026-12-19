@@ -486,3 +486,51 @@ def test_stage2_anchor_space_version_alignment_non_destructive() -> None:
     assert abs(pred_raw.space_amount - (-0.04)) < 0.01
     assert abs(pred_current.space_amount - (-0.04)) < 0.01
     assert legacy_anchor == snapshot
+
+
+def _synth_pitched_voice(sr: int, f0: float, *, rumble_amp: float = 0.0, dur_s: float = 6.0) -> np.ndarray:
+    t = np.arange(int(sr * dur_s), dtype=np.float64) / sr
+    sig = np.zeros_like(t)
+    for k in range(1, 40):
+        if f0 * k > 9000.0:
+            break
+        sig += np.sin(2.0 * np.pi * f0 * k * t + 0.3 * k) / k**1.45
+    sig *= 0.55 + 0.45 * np.maximum(0.0, np.sin(2.0 * np.pi * 3.0 * t))
+    sig = sig / np.max(np.abs(sig))
+    sig += rumble_amp * np.sin(2.0 * np.pi * 55.0 * t)
+    return (0.18 * sig / np.max(np.abs(sig))).astype(np.float32)
+
+
+def test_stage3_f0_adaptive_hpf_and_legacy_reversibility() -> None:
+    from mix_automation.v11.models import V11FeatureFlags
+
+    sr = 44100
+    bk = _synth_backing(sr)
+
+    def _pre_eq(diag, flags):  # type: ignore[no-untyped-def]
+        plan = build_chain_plan(diag, V11MacroIntent(), feature_flags=flags)
+        stages = [s for s in plan.lead_stages if s.slot_id == "pre_eq"]
+        assert len(stages) == 1
+        return stages[0]
+
+    d_high = diagnose_song(_synth_pitched_voice(sr, 240.0), bk, sr, song_name="high", tempo_bpm=100.0)
+    d_low = diagnose_song(_synth_pitched_voice(sr, 115.0, rumble_amp=0.4), bk, sr, song_name="low", tempo_bpm=100.0)
+    assert d_high.vocal.f0_p5_hz > 0.0 and d_low.vocal.f0_p5_hz > 0.0
+
+    hi = _pre_eq(d_high, V11FeatureFlags())
+    assert 150.0 <= hi.params["hpf_hz"] <= 160.0
+    assert hi.params["hpf_slope"] == 18.0
+    assert "F0_p5=" in hi.reason and "/18dB" in hi.reason
+
+    lo = _pre_eq(d_low, V11FeatureFlags())
+    assert 75.0 <= lo.params["hpf_hz"] <= 98.0
+    assert lo.params["hpf_hz"] < d_low.vocal.f0_p5_hz
+    assert lo.params["hpf_slope"] == 24.0
+    assert "/24dB" in lo.reason
+
+    legacy = V11FeatureFlags.legacy_v11_0()
+    for diag in (d_high, d_low):
+        st = _pre_eq(diag, legacy)
+        assert st.params["hpf_hz"] in (85.0, 100.0)
+        assert st.params["hpf_slope"] == 18.0
+        assert "F0_p5=" not in st.reason
