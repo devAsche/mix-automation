@@ -117,3 +117,8 @@ def test_hf_reduction_reports_consonant_attack_loss() -> None:
     _sib, voiced, attack = hf_reduction_db(v, dulled, SR, frames)
     assert attack > K.JND_LEVEL_DB
     assert not np.isfinite(voiced) or voiced < attack
+
+
+def test_studio_one_pan_law_constant() -> None:
+    """Studio One feeds a centred mono channel into a stereo bus at -3.01 dB per side (constant power)."""
+    assert abs(10.0 ** (K.S1_MONO_TO_STEREO_PAN_DB / 20.0) - np.sqrt(0.5)) < 1e-4

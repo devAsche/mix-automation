@@ -103,6 +103,11 @@ LOUDNESS_EXPONENT = _reg(
 BUTTERWORTH_DB_PER_OCT_PER_ORDER = _reg(
     "BUTTERWORTH_DB_PER_OCT_PER_ORDER", 6.0, "P", "dB/oct", "asymptotic slope per filter order"
 )
+S1_MONO_TO_STEREO_PAN_DB = _reg(
+    "S1_MONO_TO_STEREO_PAN_DB", -3.0103, "P", "dB",
+    "Studio One 5.5 constant-power pan law: a centred mono channel feeds each side of a stereo bus / send at "
+    "-3.01 dB (verified 2026-12-19: Studio One mixdown of demon's shot nulls best at -3.0 dB vocal offset)",
+)
 SECOND_HARMONIC = _reg("SECOND_HARMONIC", 2.0, "P", "-", "2nd harmonic of the sung fundamental")
 
 # YIN F0 estimator (de Cheveigne & Kawahara 2002) as already validated in v11 (estimate_vocal_f0_p5).

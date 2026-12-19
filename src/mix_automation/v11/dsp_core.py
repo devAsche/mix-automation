@@ -966,6 +966,8 @@ def _apply_light_backing_collision_duck(inst_2xn: np.ndarray, vocal_mono: np.nda
 
 
 _MAKEUP_PARAM = {"waves_rcomp": "gain", "waves_c1": "makeup"}
+# Graph-First: a centred mono track feeds a stereo bus / send at Studio One's pan law
+_S1_PAN_GAIN = float(10.0 ** (K2.S1_MONO_TO_STEREO_PAN_DB / 20.0))
 
 
 def _fold_residual_makeup(
@@ -1066,11 +1068,12 @@ def _gf_fx_returns(
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, float], dict[str, float]]:
     """Graph-First FX channels: plugin -> Persistent Q (HPF/LPF) -> native SC Compressor -> fader.
 
-    ``lead_mono`` is the post-fader Lead signal feeding the sends and the sidechain keys. With
-    ``faders`` / ``duck_thr`` None they are derived here (pass 1); pass 2 reuses them unchanged.
+    ``lead_mono`` is the post-fader Lead signal feeding the sends and the sidechain keys. The Lead
+    is a mono track, so Studio One feeds each side of the stereo sends at the -3.01 dB pan law.
+    With ``faders`` / ``duck_thr`` None they are derived here (pass 1); pass 2 reuses them unchanged.
     """
     sp = plan.space
-    lead = _to_mono(lead_mono).astype(np.float32)
+    lead = (_to_mono(lead_mono) * _S1_PAN_GAIN).astype(np.float32)
     lead_st = np.stack([lead, lead], axis=0)
     act = _active_mask_samples(lead.astype(np.float64), sr)
     dry_rms = float(np.sqrt(np.mean(lead[act].astype(np.float64) ** 2) + 1e-12))
@@ -1415,7 +1418,10 @@ def execute_v11_chain(
             collector.capture_plugin(CH_LEAD, st.role, actual_key, plug, meta=measured)
 
     lead_dry = x.astype(np.float32)
-    lead_stereo = np.stack([lead_dry, lead_dry], axis=0)
+    # Per-channel dry Lead as it arrives on the stereo Vocal Bus (Studio One pan law under Graph-First)
+    pan_g = _S1_PAN_GAIN if gf else 1.0
+    lead_ch = (lead_dry.astype(np.float64) * pan_g).astype(np.float32)
+    lead_stereo = np.stack([lead_ch, lead_ch], axis=0)
 
     # ------------------------------------------------------------------
     # 2. Diffuse-Field-Matched Spatial Sends (Room, Plate, optional Delay)
@@ -1588,7 +1594,7 @@ def execute_v11_chain(
     # ------------------------------------------------------------------
     tel0, _fwd_curve = measure_perceived_distance(
         vocal_bus,
-        lead_dry,
+        lead_ch,
         inst_work,
         sr,
         weights=cue_weights,
@@ -1609,7 +1615,7 @@ def execute_v11_chain(
     # Re-measure frame forwardness at placed level and compute smooth slew-limited distance-lock automation
     _tel1, fwd_placed = measure_perceived_distance(
         vocal_placed,
-        lead_dry * (10.0 ** (base_place_db / 20.0)),
+        lead_ch * (10.0 ** (base_place_db / 20.0)),
         inst_work,
         sr,
         weights=cue_weights,
@@ -1658,7 +1664,8 @@ def execute_v11_chain(
         fx_sum, fx_meta, _f2, _t2 = _gf_fx_returns(
             pp, plan, diag, lead_auto, sr, faders=gf_faders, duck_thr=gf_duck_thr, collector=collector
         )
-        bus_in = (np.stack([lead_auto, lead_auto], axis=0).astype(np.float64) + fx_sum).astype(np.float32)
+        lead_auto_ch = lead_auto.astype(np.float64) * pan_g
+        bus_in = (np.stack([lead_auto_ch, lead_auto_ch], axis=0) + fx_sum).astype(np.float32)
         for plug_b in bus_glue_plugs:
             bus_in = v8_chain.run_plugin(plug_b, bus_in, sr)
         vocal_final = (bus_in.astype(np.float64) * (10.0 ** (base_place_db / 20.0))).astype(np.float32)
@@ -1694,7 +1701,7 @@ def execute_v11_chain(
         fx_meas = fx_sum[:, :n_meas] * meas_gain[None, :]
     final_tel, _ = measure_perceived_distance(
         vocal_final,
-        lead_dry * (10.0 ** (base_place_db / 20.0)),
+        lead_ch * (10.0 ** (base_place_db / 20.0)),
         inst_final,
         sr,
         weights=cue_weights,
@@ -1704,7 +1711,7 @@ def execute_v11_chain(
         automation_curve_db=auto_frames_db,
         fx_wet_stereo=fx_meas,
         raw_vocal_mono=v_raw,
-        direct_dry_mono=lead_dry[:n_meas].astype(np.float64) * meas_gain,
+        direct_dry_mono=lead_ch[:n_meas].astype(np.float64) * meas_gain,
     )
 
     # Transparent Master Glue & True Peak Limiter
