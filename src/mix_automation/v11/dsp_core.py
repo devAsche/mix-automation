@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from typing import Any
 
 import numpy as np
@@ -983,6 +984,7 @@ def execute_v11_chain(
     # 1. Execute Dynamically Planned Lead Stages (exact order & count from planner)
     # ------------------------------------------------------------------
     for st in plan.lead_stages:
+        t_stage = time.perf_counter()
         actual_key = lead_mono_plugin_key(st.plugin_key)
         mono_only = is_mono_only_plugin(actual_key)
         plug, rec0 = pp.acquire(actual_key)
@@ -1121,7 +1123,14 @@ def execute_v11_chain(
             x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
             measured = {"threshold_db": thr, "cutoff_hz": cutoff}
 
-        stage_log.append({"slot_id": st.slot_id, "role": st.role, "plugin": actual_key, "measured": measured, **rec0})
+        stage_log.append({
+            "slot_id": st.slot_id,
+            "role": st.role,
+            "plugin": actual_key,
+            "measured": measured,
+            "elapsed_s": round(time.perf_counter() - t_stage, 2),
+            **rec0,
+        })
         if collector is not None:
             collector.capture_plugin(CH_LEAD, st.role, actual_key, plug, meta=measured)
 
@@ -1136,6 +1145,7 @@ def execute_v11_chain(
     fx_meta: dict[str, Any] = {}
 
     # Room (Early reflection cohesion)
+    t_fx = time.perf_counter()
     if sp.room_plugin != "none":
         plug_r, rec_r = pp.acquire(sp.room_plugin)
         configure_early_room_phoenix(
@@ -1155,7 +1165,7 @@ def execute_v11_chain(
         wet_r_scaled = (wet_r.astype(np.float64) * (10.0 ** (fdr_r / 20.0)))
         fx_sum += wet_r_scaled
         fx_meta["room"] = {"plugin": sp.room_plugin, "fader_db": round(fdr_r, 2), "target_rel_db": sp.room_send_db}
-        stage_log.append({"stage": "fx_room", **fx_meta["room"], **rec_r})
+        stage_log.append({"stage": "fx_room", **fx_meta["room"], "elapsed_s": round(time.perf_counter() - t_fx, 2), **rec_r})
         if collector is not None:
             collector.capture_plugin(CH_FX_ROOM, "room_reverb", sp.room_plugin, plug_r, meta=fx_meta["room"])
             pq_r, _ = pp.acquire("persistent_q")
@@ -1163,6 +1173,7 @@ def execute_v11_chain(
             collector.capture_plugin(CH_FX_ROOM, "room_post_eq", "persistent_q", pq_r)
 
     # Plate (Ducked tail)
+    t_fx = time.perf_counter()
     if sp.plate_plugin != "none":
         eff_p = sp.plate_plugin
         plug_p, rec_p = pp.acquire(eff_p)
@@ -1192,7 +1203,7 @@ def execute_v11_chain(
         wet_p_ducked = _apply_sidechain_duck((wet_p * (10.0 ** (fdr_p / 20.0))).astype(np.float32), lead_dry, sr, sp.plate_duck_db)
         fx_sum += wet_p_ducked.astype(np.float64)
         fx_meta["plate"] = {"plugin": eff_p, "fader_db": round(fdr_p, 2), "target_rel_db": sp.plate_send_db, "duck_db": sp.plate_duck_db}
-        stage_log.append({"stage": "fx_plate", **fx_meta["plate"], **rec_p})
+        stage_log.append({"stage": "fx_plate", **fx_meta["plate"], "elapsed_s": round(time.perf_counter() - t_fx, 2), **rec_p})
         if collector is not None:
             collector.capture_plugin(CH_FX_PLATE, "main_reverb", eff_p, plug_p, meta=fx_meta["plate"])
             pq_p, _ = pp.acquire("persistent_q")
@@ -1200,6 +1211,7 @@ def execute_v11_chain(
             collector.capture_plugin(CH_FX_PLATE, "plate_post_eq", "persistent_q", pq_p)
 
     # Optional Delay
+    t_fx = time.perf_counter()
     if sp.delay_plugin != "none":
         plug_d, rec_d = pp.acquire(sp.delay_plugin)
         delay_ms = float(np.clip((60000.0 / max(diag.tempo_bpm, 55.0)) * 0.5, 160.0, 520.0))  # 1/8 note
@@ -1233,7 +1245,7 @@ def execute_v11_chain(
         wet_d_ducked = _apply_sidechain_duck((wet_d * (10.0 ** (fdr_d / 20.0))).astype(np.float32), lead_dry, sr, 4.0)
         fx_sum += wet_d_ducked.astype(np.float64)
         fx_meta["delay"] = {"plugin": sp.delay_plugin, "fader_db": round(fdr_d, 2), "delay_ms": round(delay_ms, 1)}
-        stage_log.append({"stage": "fx_delay", **fx_meta["delay"], **rec_d})
+        stage_log.append({"stage": "fx_delay", **fx_meta["delay"], "elapsed_s": round(time.perf_counter() - t_fx, 2), **rec_d})
         if collector is not None:
             collector.capture_plugin(CH_FX_DELAY, "delay", sp.delay_plugin, plug_d, meta=fx_meta["delay"])
 

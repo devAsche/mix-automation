@@ -403,15 +403,36 @@ def estimate_vocal_f0_p5(
     parabolic refinement) on 40 ms frames / 20 ms hop. Frames must pass the noise-floor gate,
     not be sibilant (4.5-9 kHz vs 110-2000 Hz > -6.5 dB) and have ac_peak = 1 - d' >= 0.45.
     """
-    x = _to_mono(mono)
-    win = max(32, round(0.040 * sr))
-    hop = max(16, round(0.020 * sr))
-    if x.size < win + hop:
+    f0s = estimate_vocal_f0_track(
+        mono, sr, fmin_hz=fmin_hz, fmax_hz=fmax_hz, yin_threshold=yin_threshold, chunk_frames=chunk_frames
+    )
+    if f0s.size < 4:
         return 0.0
+    return round(float(np.percentile(f0s, 5)), 1)
+
+
+def estimate_vocal_f0_track(
+    mono: np.ndarray,
+    sr: int,
+    *,
+    fmin_hz: float = 75.0,
+    fmax_hz: float = 750.0,
+    yin_threshold: float = 0.25,
+    min_periodicity: float = 0.45,
+    win_s: float = 0.040,
+    hop_s: float = 0.020,
+    chunk_frames: int = 256,
+) -> np.ndarray:
+    """All accepted voiced-frame F0 values (Hz) of the YIN-lite tracker behind ``estimate_vocal_f0_p5``."""
+    x = _to_mono(mono)
+    win = max(32, round(win_s * sr))
+    hop = max(16, round(hop_s * sr))
+    if x.size < win + hop:
+        return np.zeros(0, dtype=np.float64)
     tau_min = max(2, int(np.floor(sr / fmax_hz)))
     tau_max = min(win - 3, int(np.ceil(sr / fmin_hz)))
     if tau_max <= tau_min + 2:
-        return 0.0
+        return np.zeros(0, dtype=np.float64)
 
     n_fr = 1 + (x.size - win) // hop
     starts = np.arange(n_fr, dtype=np.int64) * hop
@@ -419,7 +440,7 @@ def estimate_vocal_f0_p5(
     fr_db = 10.0 * np.log10(np.maximum((csum[starts + win] - csum[starts]) / float(win), 1e-12))
     cand = starts[fr_db > _noise_floor_gate_db(fr_db, rel_drop_db=22.0, floor_margin_db=6.0)]
     if cand.size < 4:
-        return 0.0
+        return np.zeros(0, dtype=np.float64)
 
     nfft = 1 << int(np.ceil(np.log2(2 * win)))
     fq = np.fft.rfftfreq(nfft, 1.0 / sr)
@@ -456,7 +477,7 @@ def estimate_vocal_f0_p5(
             while k + 1 < seg.size and seg[k + 1] < seg[k]:
                 k += 1
             tau = k + tau_min
-            if 1.0 - float(dn[j, tau]) < 0.45:
+            if 1.0 - float(dn[j, tau]) < min_periodicity:
                 continue
             y0, y1, y2 = float(dn[j, tau - 1]), float(dn[j, tau]), float(dn[j, tau + 1])
             den = y0 - 2.0 * y1 + y2
@@ -465,9 +486,7 @@ def estimate_vocal_f0_p5(
             f0 = sr / tau_f
             if fmin_hz <= f0 <= fmax_hz:
                 f0s.append(f0)
-    if len(f0s) < 4:
-        return 0.0
-    return round(float(np.percentile(np.asarray(f0s), 5)), 1)
+    return np.asarray(f0s, dtype=np.float64)
 
 
 def diagnose_vocal(vocal_mono: np.ndarray, sr: int) -> VocalDiagnosis:

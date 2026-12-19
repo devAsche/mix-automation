@@ -50,6 +50,7 @@ from mix_automation.v11.models import (
     V11RenderResult,
 )
 from mix_automation.v11.planner import build_chain_plan, format_plan_markdown
+from mix_automation.v11_2.profiler import StageProfiler
 
 DEFAULT_PREF_PATH = Path("profiles/v11_user_preferences.json")
 
@@ -408,11 +409,14 @@ def run_v11_song(
 ) -> V11RenderResult:
     """Run the full v11 pipeline (or fast representative slice) for a song directory."""
     t0 = time.perf_counter()
+    prof = StageProfiler()
     out_dir.mkdir(parents=True, exist_ok=True)
-    lead_full, inst_full, sr, song_name = load_song_audio_pair(song_dir)
+    with prof.stage("load_audio"):
+        lead_full, inst_full, sr, song_name = load_song_audio_pair(song_dir)
 
     # Always diagnose on the full song so dynamic plugin selection reflects the whole track
-    diag = precomputed_diag or diagnose_song(lead_full, inst_full, sr, song_name=song_name)
+    with prof.stage("diagnose"):
+        diag = precomputed_diag or diagnose_song(lead_full, inst_full, sr, song_name=song_name)
 
     if intent is None or cue_weights is None:
         saved_i, saved_w = load_user_preferences(diag=diag, feature_flags=feature_flags)
@@ -440,6 +444,7 @@ def run_v11_song(
         inst_in = inst_full
 
     collector = PresetCollector() if export_s1 else None
+    t_exec = time.perf_counter()
     render_out = execute_v11_chain(
         lead_in,
         inst_in,
@@ -450,6 +455,7 @@ def run_v11_song(
         pool=pool,
         collector=collector,
     )
+    prof.records.append(("execute_chain", time.perf_counter() - t_exec))
 
     mix_wav = out_dir / f"{song_name}_v11_mix.wav"
     mix14_wav = out_dir / f"{song_name}_v11_listen_-14LUFS.wav"
@@ -464,6 +470,7 @@ def run_v11_song(
 
     song_path_str: str | None = None
     s1_issues: list[str] = []
+    t_s1 = time.perf_counter()
     if export_s1 and collector is not None:
         stems_dir = out_dir / "s1_stems"
         stems_dir.mkdir(parents=True, exist_ok=True)
@@ -484,6 +491,8 @@ def run_v11_song(
             collector,
         )
         song_path_str = str(song_path)
+    prof.records.append(("s1_export", time.perf_counter() - t_s1))
+    stage_log = [*render_out["stage_log"], {"stage": "profile", "seconds": {k: round(v, 2) for k, v in prof.summary().items()}}]
 
     elapsed = time.perf_counter() - t0
     res = V11RenderResult(
@@ -495,7 +504,7 @@ def run_v11_song(
         diagnosis=diag,
         plan=plan,
         distance=render_out["distance"],
-        stage_log=render_out["stage_log"],
+        stage_log=stage_log,
         s1_issues=s1_issues,
         elapsed_s=elapsed,
     )
