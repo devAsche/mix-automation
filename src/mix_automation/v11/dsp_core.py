@@ -995,7 +995,9 @@ def _calibrate_deesser_to_excess(
     """RX De-ess threshold (real range -60..0 dB) set so the sibilant excess S falls to 1 JND.
 
     S = sibilant HF over both the singer's own voiced HF (P90) and the backing HF at that moment.
-    Voiced-frame HF may lose at most 1 JND (consonant / presence guard). No excess -> bypassed.
+    Hard guards (M4.1): voiced-frame HF and consonant-attack HF may each lose at most 1 JND. The
+    M4 blind test lost demon's shot when the de-esser took 2.4 dB off the consonant attacks
+    ("attacks crushed, lyrics unclear, too far"). No excess, or no setting inside the guards -> bypassed.
     """
     cal_x, cal_b = _extract_calib_slice_pair(x, inst_mono, sr, max_s=20.0)
     frames = sibilance_frames(cal_x, cal_b, sr)
@@ -1006,21 +1008,28 @@ def _calibrate_deesser_to_excess(
         set_vst3_param_strict(plug, "global_bypass", True)
         return x, {"bypassed": True, "sibilant_excess_db": round(s_db, 2) if np.isfinite(s_db) else None}
     lo, hi = -60.0, 0.0
-    best: tuple[float, float, float] = (hi, 0.0, 0.0)
+    best: tuple[float, float, float, float] | None = None
     for _ in range(7):
         mid = 0.5 * (lo + hi)
         set_vst3_param_strict(plug, "threshold", round(mid, 2))
         y_c = _to_mono(_run_plug(plug, cal_x, sr, mono_only=False))
-        red_sib, red_voi = hf_reduction_db(cal_x, y_c, sr, frames)
-        ok = bool(np.isfinite(red_sib)) and (not np.isfinite(red_voi) or red_voi <= K2.JND_LEVEL_DB)
+        red_sib, red_voi, red_att = hf_reduction_db(cal_x, y_c, sr, frames)
+        ok = (
+            bool(np.isfinite(red_sib))
+            and (not np.isfinite(red_voi) or red_voi <= K2.JND_LEVEL_DB)
+            and (not np.isfinite(red_att) or red_att <= K2.JND_LEVEL_DB)
+        )
         if ok:
-            best = (mid, red_sib, red_voi)
-        # Lower threshold -> more de-essing; stop deepening once the target is met or voiced HF suffers
+            best = (mid, red_sib, red_voi, red_att)
+        # Lower threshold -> more de-essing; stop deepening once the target is met or a guard is hit
         if (not ok) or red_sib >= target:
             lo = mid
         else:
             hi = mid
-    thr, red_sib, red_voi = best
+    if best is None:
+        set_vst3_param_strict(plug, "global_bypass", True)
+        return x, {"bypassed": True, "reason": "no_setting_within_consonant_guards", "sibilant_excess_db": round(s_db, 2)}
+    thr, red_sib, red_voi, red_att = best
     set_vst3_param_strict(plug, "threshold", round(thr, 2))
     y_full = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
     return y_full, {
@@ -1029,6 +1038,7 @@ def _calibrate_deesser_to_excess(
         "target_reduction_db": round(target, 2),
         "sibilant_reduction_db": round(float(red_sib), 2),
         "voiced_hf_reduction_db": round(float(red_voi), 2) if np.isfinite(red_voi) else None,
+        "attack_hf_reduction_db": round(float(red_att), 2) if np.isfinite(red_att) else None,
         "f_sib_lo_hz": round(float(frames["f_sib_lo_hz"]), 1),
     }
 

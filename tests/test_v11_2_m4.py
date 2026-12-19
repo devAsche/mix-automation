@@ -100,3 +100,20 @@ def test_planner_v11_2_base_drops_hf_onset_and_tags_version() -> None:
             assert st.params.get("calibrate_to_excess") is True
         if st.role == "pre_surgical_eq" and diag.vocal.hpf_jnd_hz > 0.0:
             assert st.params["hpf_hz"] == round(diag.vocal.hpf_jnd_hz, 1)
+
+
+def test_hf_reduction_reports_consonant_attack_loss() -> None:
+    """The de-esser guard must see HF lost on consonant attacks, not only on voiced frames."""
+    from mix_automation.v11_2.perceptual import hf_reduction_db, sibilance_frames
+    from tests.test_v11_2_perceptual import _backing, _syllable_track
+
+    v, att = _syllable_track()
+    b = _backing()
+    frames = sibilance_frames(v, b, SR)
+    assert np.any(frames["attack"])
+    sos = signal.butter(2, 3000.0, btype="high", fs=SR, output="sos")
+    dulled = v.copy()
+    dulled[att] -= (1.0 - 10 ** (-6.0 / 20.0)) * signal.sosfilt(sos, v)[att]  # -6 dB HF on attacks only
+    _sib, voiced, attack = hf_reduction_db(v, dulled, SR, frames)
+    assert attack > K.JND_LEVEL_DB
+    assert not np.isfinite(voiced) or voiced < attack

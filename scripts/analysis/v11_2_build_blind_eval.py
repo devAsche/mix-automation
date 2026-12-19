@@ -57,10 +57,16 @@ def _metrics(cand_dir: Path, song: str, lead: np.ndarray, inst: np.ndarray, sr: 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--a-root", type=Path, required=True)
-    ap.add_argument("--a-tag", required=True)
-    ap.add_argument("--b-root", type=Path, required=True)
-    ap.add_argument("--b-tag", required=True)
+    ap.add_argument("--a-root", type=Path)
+    ap.add_argument("--a-tag")
+    ap.add_argument("--b-root", type=Path)
+    ap.add_argument("--b-tag")
+    ap.add_argument(
+        "--pair",
+        action="append",
+        default=[],
+        help='per-song pair "song|a_dir|b_dir" (repeatable; replaces the root/tag form)',
+    )
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--title", default="ブラインド聴き比べ")
     args = ap.parse_args()
@@ -72,13 +78,15 @@ def main() -> None:
     key: dict[str, dict[str, str]] = {}
     sealed: dict[str, dict] = {}
     tracks = []
-    for i, song in enumerate(SONGS, start=1):
+    if args.pair:
+        pairs = [(sp[0], Path(sp[1]), Path(sp[2])) for sp in (x.split("|") for x in args.pair)]
+    else:
+        pairs = [(song, args.a_root / song / args.a_tag, args.b_root / song / args.b_tag) for song in SONGS]
+    for i, (song, a_dir, b_dir) in enumerate(pairs, start=1):
         st = json.loads((ROOT / "data" / "v11_ab_sessions" / song / "session_state.json").read_text(encoding="utf-8"))
-        a_dir = args.a_root / song / args.a_tag
-        b_dir = args.b_root / song / args.b_tag
         swap = secrets.randbelow(2) == 1
         x_dir, y_dir = (b_dir, a_dir) if swap else (a_dir, b_dir)
-        key[song] = {"X": x_dir.name, "Y": y_dir.name}
+        key[song] = {"X": str(x_dir), "Y": str(y_dir)}
         for side, d in (("X", x_dir), ("Y", y_dir)):
             shutil.copyfile(d / f"{song}_v11_listen_-14LUFS.wav", out / f"s{i}_{side}.wav")
         lead_full, inst_full, sr, _ = load_song_audio_pair(Path(st["song_dir"]))
@@ -100,8 +108,10 @@ def main() -> None:
         print(f"[{song}] ready")
 
     html = TEMPLATE.read_text(encoding="utf-8")
-    html = html.replace("v11.0 vs v11.1 ブラインド試聴コンソール（3 曲）", f"{args.title} ブラインド試聴コンソール（3 曲）")
-    html = html.replace("MIX Automation — 旧版 vs 新版 ブラインド聴き比べ（3 曲）", f"MIX Automation — {args.title} ブラインド聴き比べ（3 曲）")
+    n_songs = len(pairs)
+    html = html.replace("v11.0 vs v11.1 ブラインド試聴コンソール（3 曲）", f"{args.title} ブラインド試聴コンソール（{n_songs} 曲）")
+    html = html.replace("MIX Automation — 旧版 vs 新版 ブラインド聴き比べ（3 曲）", f"MIX Automation — {args.title} ブラインド聴き比べ（{n_songs} 曲）")
+    html = html.replace("3 曲まとめ（このままチャットへ貼り付け可）", "まとめ（このままチャットへ貼り付け可）")
     start = html.index("const TRACKS = ")
     end = html.index(";", start)
     html = html[:start] + "const TRACKS = " + json.dumps(tracks, ensure_ascii=False) + html[end:]
