@@ -38,6 +38,7 @@ FAVOURS = {
     "gw_cvar": +1,
     "pl_median_db": +1,
     "a_cvar_db": +1,
+    "a_spread_db": -1,
     "c_cvar_db": +1,
     "o_bb_db": -1,
     "o_adapt_mu": -1,

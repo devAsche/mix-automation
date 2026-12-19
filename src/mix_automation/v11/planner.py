@@ -142,6 +142,7 @@ def build_chain_plan(
     *,
     enable_backing_ducking: bool = False,
     feature_flags: V11FeatureFlags | None = None,
+    ride_strength: float | None = None,
 ) -> ChainPlan:
     """Dynamically select plugins, stage count, order, and acoustic targets from SongDiagnosis."""
     mi = intent or V11MacroIntent()
@@ -661,6 +662,9 @@ def build_chain_plan(
         summary_lines=tuple(summary),
         planner_version=V11_2_PLANNER_VERSION if flags.is_v11_2 else PLANNER_VERSION,
         feature_flags=flags,
+        ride_strength=(
+            float(K2.RIDE_STRENGTH_DEFAULT if ride_strength is None else ride_strength) if flags.syllable_ride else 0.0
+        ),
     )
 
 

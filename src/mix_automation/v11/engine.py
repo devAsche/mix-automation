@@ -258,6 +258,8 @@ def _export_v11_studio_one_song(
     tempo_bpm: float,
     render_out: dict[str, Any],
     collector: PresetCollector,
+    *,
+    backup_wav: Path | None = None,
 ) -> tuple[Path, list[str]]:
     """Export the exact dynamically selected v11 VST3 chain to a live PreSonus Studio One 5.5 `.song`."""
     uid_vbus = v8_s1._uid()
@@ -400,6 +402,21 @@ def _export_v11_studio_one_song(
             volume_envelopex=env_bytes,
             show_automation=True,
         ),
+        *(
+            [
+                LiveTrackSpec(
+                    name="Vocal Lead (no ride, backup)",
+                    wav=backup_wav,
+                    color="FF7799AA",
+                    stereo=False,
+                    mute=True,
+                    dest_uid=uid_vbus,
+                    dest_label="Vocal Bus",
+                )
+            ]
+            if backup_wav is not None
+            else []
+        ),
         LiveTrackSpec(
             name="Inst (Off-Vocal)",
             wav=inst_raw_wav,
@@ -446,6 +463,7 @@ def run_v11_song(
     pool: PluginPool | None = None,
     precomputed_diag: SongDiagnosis | None = None,
     feature_flags: V11FeatureFlags | None = None,
+    ride_strength: float | None = None,
 ) -> V11RenderResult:
     """Run the full v11 pipeline (or fast representative slice) for a song directory."""
     t0 = time.perf_counter()
@@ -468,6 +486,7 @@ def run_v11_song(
         intent,
         enable_backing_ducking=enable_backing_ducking,
         feature_flags=feature_flags,
+        ride_strength=ride_strength,
     )
 
     if slice_mode:
@@ -516,9 +535,15 @@ def run_v11_song(
         stems_dir.mkdir(parents=True, exist_ok=True)
         lead_raw_wav = stems_dir / "Vocal_Lead_Staged.wav"
         inst_raw_wav = stems_dir / "Inst_Raw.wav"
-        # Export gain-staged lead matching the exact plugin input level so Studio One reproduces 1:1
+        # Export the exact chain input (gain-staged, plus the printed M5 ride) so Studio One reproduces 1:1
         g_lin = 10.0 ** (float(render_out["lead_in_gain_db"]) / 20.0)
-        sf.write(lead_raw_wav, (lead_in.astype(np.float64) * g_lin).astype(np.float32), sr, subtype="PCM_24")
+        staged = (lead_in.astype(np.float64) * g_lin).astype(np.float32)
+        sf.write(lead_raw_wav, render_out.get("lead_chain_input", staged), sr, subtype="PCM_24")
+        backup_wav: Path | None = None
+        if render_out.get("ride"):
+            backup_wav = stems_dir / "Vocal_Lead_NoRide_Backup.wav"
+            sf.write(backup_wav, staged, sr, subtype="PCM_24")
+            (out_dir / "ride.json").write_text(json.dumps(render_out["ride"], ensure_ascii=False, indent=1), encoding="utf-8")
         sf.write(inst_raw_wav, inst_in.T.astype(np.float32), sr, subtype="PCM_24")
         song_path, s1_issues = _export_v11_studio_one_song(
             out_dir,
@@ -529,6 +554,7 @@ def run_v11_song(
             diag.tempo_bpm,
             render_out,
             collector,
+            backup_wav=backup_wav,
         )
         song_path_str = str(song_path)
     prof.records.append(("s1_export", time.perf_counter() - t_s1))

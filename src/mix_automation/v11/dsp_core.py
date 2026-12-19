@@ -48,6 +48,7 @@ from mix_automation.v11.models import (
 )
 from mix_automation.v11_2 import constants as K2
 from mix_automation.v11_2.perceptual import hf_reduction_db, sibilance_frames
+from mix_automation.v11_2.ride import apply_ride, plan_syllable_ride
 from mix_automation.v11_2.twins import calibrate_duck_threshold, s1_compressor_twin
 
 LEAD_WORK_LEVEL_DB = -18.0
@@ -1239,6 +1240,16 @@ def execute_v11_chain(
         "lead_in_gain_db": lead_in_gain_db,
         "inst_in_gain_db": round(inst_gain_db, 2),
     })
+    ride_info: dict[str, Any] | None = None
+    if plan.ride_strength > 0.0:
+        # v11.2 M5: pre-compression syllable ride (uniform gain per syllable keeps the consonant balance)
+        t_r = time.perf_counter()
+        ride = plan_syllable_ride(x, sr, plan.ride_strength)
+        x = apply_ride(x, sr, ride)
+        ride_info = ride.to_dict()
+        stage_log.append({"stage": "syllable_ride", **ride.stats, "strength": plan.ride_strength,
+                          "elapsed_s": round(time.perf_counter() - t_r, 2)})
+    lead_chain_input = x.astype(np.float32)
 
     # ------------------------------------------------------------------
     # 1. Execute Dynamically Planned Lead Stages (exact order & count from planner)
@@ -1782,6 +1793,8 @@ def execute_v11_chain(
         "distance": final_tel,
         "stage_log": stage_log,
         "graph_first": gf,
+        "lead_chain_input": lead_chain_input,
+        "ride": ride_info,
         "lead_auto_points_s": gf_auto_points,
         "vocal_bus_fader_db": round(base_place_db, 2) if gf else None,
     }

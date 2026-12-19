@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
 import numpy as np
@@ -73,6 +73,7 @@ class V11MacroIntent:
 
 
 V11_2_FLAG_NAMES: tuple[str, ...] = (
+    "syllable_ride",
     "graph_first_parity",
     "formant_aware_resonance",
     "deesser_target_calibration",
@@ -95,6 +96,9 @@ class V11FeatureFlags:
       deesser_target_calibration: RX De-ess threshold calibrated on the take over its real range.
       mid_occupancy_v2: backing vocal-band occupancy measured above the bass region.
       hpf_jnd_rule: HPF cutoff from the singer's low F0 so the fundamental loses < 1 JND.
+    v11.2 M5 switch:
+      syllable_ride: pre-compression syllable ride toward the phrase median (strength = plan.ride_strength),
+        printed into the Lead WAV of the .song with a muted unridden backup track.
     """
 
     f0_adaptive_hpf: bool = True
@@ -107,6 +111,7 @@ class V11FeatureFlags:
     deesser_target_calibration: bool = False
     mid_occupancy_v2: bool = False
     hpf_jnd_rule: bool = False
+    syllable_ride: bool = False
 
     @classmethod
     def legacy_v11_0(cls) -> V11FeatureFlags:
@@ -131,6 +136,11 @@ class V11FeatureFlags:
             mid_occupancy_v2=False,
             hpf_jnd_rule=True,
         )
+
+    @classmethod
+    def v11_2_m5(cls) -> V11FeatureFlags:
+        """v11.2-base plus the M5 pre-compression syllable ride."""
+        return replace(cls.v11_2_base(), syllable_ride=True)
 
     @property
     def is_v11_2(self) -> bool:
@@ -335,6 +345,7 @@ class ChainPlan:
     planner_version: str = PLANNER_VERSION
     space_baseline_version: int = SPACE_BASELINE_VERSION
     feature_flags: V11FeatureFlags = field(default_factory=V11FeatureFlags)
+    ride_strength: float = 0.0          # v11.2 M5: share of syllable deviation removed before the comps
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

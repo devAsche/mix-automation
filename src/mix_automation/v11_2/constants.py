@@ -170,12 +170,22 @@ DUCK_THRESHOLD_SEARCH_DB = _reg(
     "DUCK_THRESHOLD_SEARCH_DB", (-60.0, 0.0), "E", "dBFS", "threshold bracket of the duck calibration (S1 Compressor range)"
 )
 
+ASHMAN_D_MIN = _reg(
+    "ASHMAN_D_MIN", 2.0, "P", "-",
+    "two groups are cleanly separated when Ashman's D = sqrt(2)|mu1-mu0|/sqrt(s0^2+s1^2) > 2 (Ashman et al. 1994)",
+)
+
 # ---------------------------------------------------------------------------------------------
 # A layer: aesthetic coordinates theta and ear-approved legacy choices (learned / revisited later)
 # ---------------------------------------------------------------------------------------------
 HPF_SLOPE_DB_PER_OCT = _reg(
     "HPF_SLOPE_DB_PER_OCT", 18.0, "A", "dB/oct",
     "vocal HPF slope of every render the user judged in v11.0/v11.1; derive from rumble masking in M7",
+)
+RIDE_STRENGTH_DEFAULT = _reg(
+    "RIDE_STRENGTH_DEFAULT", 0.5, "A", "-",
+    "share of each syllable's deviation from its phrase median removed by the pre-comp ride (1 - rho); "
+    "M5 tests 0 vs 1.0 first (high-contrast direction check)",
 )
 DUCK_RATIO = _reg(
     "DUCK_RATIO", 1.0 / (1.0 - 0.45), "A", "-",
