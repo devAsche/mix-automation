@@ -1,5 +1,7 @@
 # CLAUDE.md
 
+> **2026-12-19 最新引継ぎ（v11 → T3 Code）**: 現在の主力開発ラインは新エンジン **`v11`**（`src/mix_automation/v11/`）に移行しています。最新の引継ぎ資料は [`docs/HANDOVER_T3_CODE_V11.md`](./docs/HANDOVER_T3_CODE_V11.md)、設計思想は [`docs/V11_ARCHITECTURE_AND_CONTEXT.md`](./docs/V11_ARCHITECTURE_AND_CONTEXT.md)、共通入口は [`AGENTS.md`](./AGENTS.md) を最初に参照してください。
+
 このリポジトリは 2026-11-26 から Claude（Claude Code）が開発を引き継いでいます。
 
 作業を始める前に必ず次の 2 つを読んでください（内容はここに重複させません）。

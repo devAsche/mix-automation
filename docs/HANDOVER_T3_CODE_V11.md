@@ -1,0 +1,114 @@
+# MIX Automation v11 — T3 Code 引継ぎ資料（2026-12-19）
+
+本資料は、Antigravity（Gemini 4 Neon）で設計・実装・3 曲ブラインド検証まで進めた新エンジン **`v11`（Ear-Grounded Dynamic-Chain Clean Core）** を、**T3 Code** へシームレスに引き継ぐための最新エントリードキュメントです。
+
+最初に必ず以下の 3 ファイルを順に読んでください。
+1. [`GEMINI.md`](../GEMINI.md) — プロジェクト全体の不変条件・ローカル実機環境・VST3/Studio One 規約
+2. [`docs/V11_ARCHITECTURE_AND_CONTEXT.md`](./V11_ARCHITECTURE_AND_CONTEXT.md) — なぜ v9/v10 を捨てて v11 を白紙設計したかの文脈、ユーザーからの 5 つの反論と設計憲法、OSS 調査結果
+3. **本ファイル（`docs/HANDOVER_T3_CODE_V11.md`）** — 2026-12-19 時点の最新到達点・3 曲 12 ラウンドの実測データ・次に着手すべき構造改修の優先順位
+
+---
+
+## 1. リポジトリ・ブランチ・未コミット状態の注意点
+
+- **リポジトリ**: `https://github.com/devAsche/mix-automation`
+- **作業ブランチ**: `gemini/v9-perceptual-closed-loop`（origin 同期済み）
+- **最新 `v11` コミット履歴**:
+  - `9268946` — `v11` 初版（音響診断・拡散音場・4 キュー距離感・動的チェーンプランナー・実機 VST3 実行・Pairwise GP・Studio One 5.5 書き出し）
+  - `eaa255c` — 高音キーでの 460Hz こもり誤ブースト解消＋コンプ出力レンジ拡張
+  - `f2298b7` — 複数曲 Round 1 汎用化対決＋探索コントラスト拡大
+  - `0b3d801` — K-LUFS＋中域マージン合成配置基準＋アクティブ区間限定オートメーション中央値
+  - `2fb846b` — 複数曲条件付き RBF アンカー予測モデル＋2 曲確認済み空間ベースライン底上げ
+  - `bb4eabb` — サビ単独録音対応（`p99.5`＋定常ノイズ床検出）＋Web Audio API サンプル同期コンソール刷新
+- **【重要】ワーキングツリーに残っている未コミット変更について**:
+  - `src/mix_automation/v9/{chain,config,dsp,engine,macro_polish,perceptual_controller}.py` には、v11 開始前にユーザーが却下した `v9.17.0` 実験の未コミット差分がそのまま残っている。**破壊的コマンド禁止の原則により勝手に `git checkout` していない。** ユーザーの事前確認なしにこれらを巻き戻したり、`v11` コミットへ混ぜたりしないこと。
+  - `v11` は `src/mix_automation/v11/` に完全独立しており、`v9/` の未コミット状態に影響されず動作する（`v9/s1_export.py`, `v9/s1_automation.py`, `v9/plugin_slots.py` の安定した出力インフラのみ再利用）。
+
+---
+
+## 2. 現在の実装構成（`src/mix_automation/v11/`）
+
+| ファイル | 役割 |
+| :--- | :--- |
+| `src/mix_automation/v11/models.py` | 8 次元マクロ意図 `V11MacroIntent`、学習可能距離感重み `DistanceCueWeights`、診断・プラン・テレメトリのデータモデル |
+| `src/mix_automation/v11/analyzer.py` | 生ボーカル 6 曲実測中央値ベースの歌唱母音 LTASS 基準（双方向トーン目標）、`p99.5`＋定常ノイズ床検出、STFT クロススペクトル拡散音場分離＋`blind_rt60`＋`space_confidence`、4 キュー聴覚距離感メーター |
+| `src/mix_automation/v11/planner.py` | 診断結果からの動的プラグイン選定（1〜3 段コンプ、条件付きサチュレーション、Pre/Post EQ、`Soothe2`、`RX 10 De-ess`、拡散音場連動の空間選定）。オケダッキングはボーカル単体主義のためデフォルト OFF |
+| `src/mix_automation/v11/dsp_core.py` | セッション内安全キャッシュ `PluginPool`（`phoenix_verb` / `vocal_doubler` / `persistent_q` は実機バグ回避のため毎回新規ロード）、歌唱音節 100ms P90-P10 出力較正、K-LUFS＋中域合成配置、アクティブ区間限定 `±3.0 dB` / `<=1.2 dB/s` 距離感オートメーション |
+| `src/mix_automation/v11/engine.py` | フル尺／代表 36 秒スライス（サビ単独録音対応）実行、複数曲 RBF カーネル条件付きアンカー予測（`predict_intent_from_anchors`）、Studio One 5.5 ネイティブ `.song` 書き出し（`write_live_song` + `check_song_v9` 検証、既存 `.song` を上書きしない自動連番保護） |
+| `src/mix_automation/v11/preference_bo.py` | Laplace 近似 Bradley-Terry `PairwiseGP`、距離感キュー重み更新、複数曲アンカーバンク管理（`profiles/v11_user_preferences.json`）、Web Audio API メモリ展開・12ms クリックレス切替・波形クリックシーク対応ブラインド試聴コンソール |
+| `src/mix_automation/cli.py` | `v11-diagnose`, `v11-mix`, `v11-ab-start`, `v11-ab-record` コマンド |
+| `tests/test_v11_core.py` | 5 原則・複数曲条件付き予測・サビ単独録音検出を検証する単体テスト 7 件（全通過、`ruff` 0 件） |
+
+---
+
+## 3. 3 曲 × 4 ラウンド（計 12 回）のブラインド耳アンカー結果
+
+全履歴は `data/v11_ab_sessions/<曲名>/session_state.json`、統合アンカーバンクは `profiles/v11_user_preferences.json` に保存済み。
+
+| 曲名 | ジャンル／音響特徴 | 動的選定チェーン | 4R 後の耳アンカー要点 | ユーザー聴感の到達点・所見 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`snow mile`** | 暖かいバンド (`density=0.58`, `tilt=-5.32`, `BPM=143`) | 3 段 (`RComp`→`LA-2A`→`Bus VCA`), `SlickEQ`, `PhoenixVerb`+`R2`+`H-Delay` | `depth=-1.44`, `comp=1.00`, `warmth=+0.36`, `dist_lock=0.89` (`k_vi_lu ≈ -2.57 LU`, `dryness=+8.5 dB`) | 「もう一旦いいかも、**手直しできるレベルに近づいた**」。460Hz 誤ブースト修正後は良好。アタックが少し刺さる・空間がやや乾き気味。 |
+| **`エバ`** | 高密度ロック壁 (`density=0.95`, `tilt=-5.80`, `BPM=141`) | 3 段 (`CLA-76`→`LA-2A`→`Bus VCA`), `Saturation Knob`, `PhoenixVerb`+`R2`+`H-Delay` | `depth=+0.52`, `comp=0.21`, `warmth=+0.28`, `presence=+0.46`, `dist_lock=0.71` (`-1.05 LU` 僅か埋もれ / `+0.46 LU` 浮き始め → 最適 `-0.3 LU` 付近, `dryness=+8.1 dB`) | ユーザー手直し版（`+0.04 LU`）と ±0.3 dB 以内で下限・上限を正確に挟み込み。空間がやや乾き気味。 |
+| **`demon's shot`** *(サビ単独録音)* | 明るい現代エレクトロ (`density=0.96`, `tilt=-3.73`, `BPM=126`, `75.0–111.25s`) | 2 段 (`RComp`→`CLA-3A`, Bus VCA 省略), `Saturation Knob`, `Soothe2`, `PhoenixVerb`+`R2(5.9kHz)`+`kHs Dual Delay` | `depth=+0.05`, `comp=0.49`, `warmth=+0.53`, `presence=+0.35`, `sat=+0.53`, `dist_lock=0.86` (`-0.42 LU` 好み / `+0.55 LU` 浮く, `dryness=+5.54 dB`) | 初回から「思ったよりマシでびっくり」、空間馴染み良好（`+5.5〜+6.0 dB` がスイートスポット）。ただし低中域のボワっと感と、アタックで距離が近く感じられる課題が残存。 |
+
+学習済み距離感キュー重み（12 比較後）:
+`mid_margin=0.4218`, `hf_forward=0.2373`, `micro_instability=0.1859`, `spatial_dryness=0.1549`
+
+---
+
+## 4. 3 曲横断で証明された「次の構造改修（Outer Loop）」優先順位
+
+**絶対に 1 曲向けの対症療法はせず**、3 曲横断で再現した以下の構造課題から順に手を入れるのが最も効果的です。
+
+### 優先度 1：【3 曲すべてで再現】語頭アタックの飛び出しによる「近さ・浮き」の構造解消
+- **現象**: `snow mile`（アタックが刺さる）、`エバ`（アタックで浮く）、`demon's shot`（距離自体は好みだがアタック部分で近さが強調される、`hf_forward = +4.82 dB`）の **全 3 曲で独立に再現**。
+- **物理原因**: 2 段構成の `comp_1`（`RComp` アタック `5.0 ms`）や光学コンプ（`LA-2A`/`CLA-3A` 約 `10 ms`）では最初の `1〜5 ms` の子音アタックが素通りしてしまい、母音本体は奥にあるのに語頭だけ耳元へ飛び出す。
+- **改修案**:
+  - 静的 HF カットではなく、ダイナミクス側で解決する（ユーザー哲学の徹底）。
+  - `comp_1` のピークキャッチ段のアタック時間・レシオをボーカルの 10ms 語頭トランジェント比（`attack_crest`）に応じて高速側（`0.5〜2.0 ms`）へ適応制御するか、後段に透過的なピーク丸め（`kHs Limiter` 軽微 `1〜1.5 dB` または `Persistent Q` の高速 1.5ms ダイナミック・アッパーミッド帯域）を診断に応じて動的採用する。
+
+### 優先度 2：【`demon's shot`・録音差で顕在化】低中域「ボワボワ感」の動的制御
+- **現象**: `demon's shot` の生録音は `chest_prox +10.8 dB` / `box_lowmid +4.4 dB` と低中域が膨らんでおり、静的 Pre-EQ カット（上限 `-3.5 dB`）だけではボワっと感が残って「数値以上に距離が近く感じる」。一方で静的に削りすぎると声の芯が痩せて壊れる（ユーザー指摘）。
+- **改修案**: 静的カットを深くするのではなく、`Persistent Q` の **動的バンド（`dynamic=True`, 200–480 Hz 付近）** を `prox_dev` / `box_dev` が大きい録音時のみ動的に有効化し、大きく膨らむ瞬間だけ抑えて静かな語尾の温かみは守る。
+
+### 優先度 3：【3 曲比較で定量化完了】空間の明るさ（LPF）連動のウェット量補正
+- **現象**: 暖かい空間（`snow mile`/`エバ`, LPF 3.3–4.1 kHz）では `spatial_dryness = +8.0〜+8.5 dB` で「乾き気味」、明るい空間（`demon's shot`, LPF 5.9 kHz）では `+5.5〜+6.0 dB` で「自然」、`+4.0 dB` で「やや過剰」と、3 曲でスイートスポットが **`+5.5〜+6.5 dB`** にピタッと揃った。
+- **改修案**: 明るいリバーブほど同じ dB でも耳に濡れて聞こえるため、`_plan_space` で `plate_lpf_hz` に連動した明るさ補正（例：LPF が高いほど `-1.0〜-1.5 dB/oct` だけ控えめ、低いほど少し足す）を入れることで、暖色系曲も明色系曲も初回から `+5.5〜+6.5 dB` に着地させる。
+
+### 優先度 4：4 曲目の異ジャンルアンカー取得＋フル尺・ハモリ／複数レーン対応
+- **未カバー領域**: テンポが遅く余白の大きいバラード系（`data/raw/心做し`, BPM 84）と明るめポップロック（`data/raw/ラブ&デストロイ`）のアンカーを追加すると RBF 条件付き予測のカバー範囲が一気に広がる。
+- **実戦プロダクション化**: 現在の `v11/engine.py` はリード 1 トラック＋オケで Studio One 5.5 `.song` を書き出す最小構成。実戦投入に向けて、`v9/lead_stems.py`（被りフレーズの独立レーン維持）と `v9/harmony.py`（実録ハモリ・コーラス・オク上／オク下の独立バス処理）を `v11/engine.py` へ統合する。
+
+---
+
+## 5. ローカル環境・コマンド・運用上の不変ルール
+
+- **OS / シェル**: Windows / PowerShell 5.1（`&&` 不可、`;` と `$LASTEXITCODE` を使用）
+- **Python / CLI**: `C:\MIX_automation\.venv\Scripts\mix-auto.exe`（Python 3.12 / RTX 5060 Ti CUDA）
+- **実機 VST3 制約**:
+  - `mix-auto` の実機 VST3 レンダリングは**絶対に並列実行せず、1 回ずつ直列実行**すること。
+  - `phoenix_verb`・`vocal_doubler`・`persistent_q` はインスタンス再利用バグがあるためキャッシュ禁止（`dsp_core.py` の `_NO_CACHE_KEYS` 維持）。
+  - Studio One 5.5 向け `.vstpreset` は必ず JUCE `<VST3PluginState>` リーク 0 件＋`check_song_v9` issues 0 件を維持すること。
+- **テスト実行コマンド**:
+  ```powershell
+  C:\MIX_automation\.venv\Scripts\ruff.exe check src/mix_automation/v11 tests/test_v11_core.py
+  C:\MIX_automation\.venv\Scripts\pytest.exe tests/test_v11_core.py tests/test_core.py -v --basetemp C:\MIX_automation\.pytest_tmp_run
+  ```
+- **ブラインド試聴ローカルサーバー起動**（Antigravity / ブラウザ試聴用）:
+  ```powershell
+  C:\MIX_automation\.venv\Scripts\python.exe -m http.server 8765 --bind 127.0.0.1 --directory "C:\MIX_automation\data\v11_ab_sessions"
+  ```
+- **主要 `v11` CLI コマンド**:
+  - 診断と動的プラグイン選定のみ（高速・VST ロードなし）:
+    `mix-auto v11-diagnose "C:\MIX_automation\data\raw\<曲名>"`
+  - フル尺／36 秒スライス＋Studio One `.song` 書き出し:
+    `mix-auto v11-mix "C:\MIX_automation\data\raw\<曲名>" [--slice]`
+  - ブラインド A/B 開始／記録＋次ラウンド生成:
+    `mix-auto v11-ab-start "C:\MIX_automation\data\raw\<曲名>"`
+    `mix-auto v11-ab-record "C:\MIX_automation\data\v11_ab_sessions\<曲名>" --winner X|Y|tie [--reasons "..."] [--memo "..."] [--next]`
+
+---
+
+## 6. T3 Code 初回プロンプト例（そのまま貼って再開可能）
+
+> `AGENTS.md`、`GEMINI.md`、`docs/V11_ARCHITECTURE_AND_CONTEXT.md`、`docs/HANDOVER_T3_CODE_V11.md`、および `profiles/v11_user_preferences.json` を読んで現在の `v11` の開発状況と 3 曲（`snow mile`・`エバ`・`demon's shot`）12 ラウンドのブラインド結果を把握してください。把握できたら、`docs/HANDOVER_T3_CODE_V11.md` のセクション 4 にある「3 曲横断の構造改修（優先度 1〜3）」をどう設計・実装するかの計画を提示してください。なお、`src/mix_automation/v9/` にある未コミット差分には触らないでください。

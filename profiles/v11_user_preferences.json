@@ -1,0 +1,93 @@
+{
+  "updated_at": "2026-12-19T11:37:40",
+  "total_comparisons": 12,
+  "anchor_count": 3,
+  "last_song": "demon's shot",
+  "macro_intent": {
+    "depth_offset_db": 0.0452,
+    "compression_tightness": 0.4881,
+    "tonal_warmth": 0.5292,
+    "presence_clarity": 0.3525,
+    "saturation_drive": 0.5283,
+    "space_amount": 0.0072,
+    "space_brightness": 0.2878,
+    "distance_lock_strength": 0.8568
+  },
+  "distance_cue_weights": {
+    "mid_margin": 0.4218,
+    "hf_forward": 0.2373,
+    "micro_instability": 0.1859,
+    "spatial_dryness": 0.1549
+  },
+  "song_anchors": {
+    "snow mile": {
+      "song_features": {
+        "packing_density": 0.576,
+        "spectral_tilt_db_per_oct": -5.32,
+        "mid_occupancy": 0.298,
+        "diffuse_energy_ratio": 0.237,
+        "syllable_rate_hz": 5.86,
+        "tempo_bpm": 143.0,
+        "backing_archetype": "warm_band"
+      },
+      "best_intent": {
+        "depth_offset_db": -1.4433,
+        "compression_tightness": 1.0,
+        "tonal_warmth": 0.3553,
+        "presence_clarity": -0.0594,
+        "saturation_drive": -0.1812,
+        "space_amount": -0.0406,
+        "space_brightness": -0.1877,
+        "distance_lock_strength": 0.8923
+      },
+      "rounds_completed": 4,
+      "updated_at": "2026-12-16T22:15:20"
+    },
+    "エバ": {
+      "song_features": {
+        "packing_density": 0.946,
+        "spectral_tilt_db_per_oct": -5.8,
+        "mid_occupancy": 0.062,
+        "diffuse_energy_ratio": 0.23,
+        "syllable_rate_hz": 5.73,
+        "tempo_bpm": 141.0,
+        "backing_archetype": "dense_rock_wall"
+      },
+      "best_intent": {
+        "depth_offset_db": 0.515,
+        "compression_tightness": 0.2064,
+        "tonal_warmth": 0.2779,
+        "presence_clarity": 0.455,
+        "saturation_drive": 0.1093,
+        "space_amount": -0.0472,
+        "space_brightness": 0.4881,
+        "distance_lock_strength": 0.7068
+      },
+      "rounds_completed": 4,
+      "updated_at": "2026-12-18T21:17:22"
+    },
+    "demon's shot": {
+      "song_features": {
+        "packing_density": 0.963,
+        "spectral_tilt_db_per_oct": -3.73,
+        "mid_occupancy": 0.0,
+        "diffuse_energy_ratio": 0.185,
+        "syllable_rate_hz": 5.65,
+        "tempo_bpm": 126.0,
+        "backing_archetype": "dense_rock_wall"
+      },
+      "best_intent": {
+        "depth_offset_db": 0.0452,
+        "compression_tightness": 0.4881,
+        "tonal_warmth": 0.5292,
+        "presence_clarity": 0.3525,
+        "saturation_drive": 0.5283,
+        "space_amount": 0.0072,
+        "space_brightness": 0.2878,
+        "distance_lock_strength": 0.8568
+      },
+      "rounds_completed": 4,
+      "updated_at": "2026-12-19T11:37:40"
+    }
+  }
+}
