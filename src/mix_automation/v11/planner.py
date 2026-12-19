@@ -7,11 +7,15 @@ hardcoded EQ/space bans.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
 
+from mix_automation.v11.analyzer import compute_bidirectional_tonal_targets
 from mix_automation.v11.models import (
+    PLANNER_VERSION,
+    V11_2_PLANNER_VERSION,
     ChainPlan,
     PluginStageSpec,
     SongDiagnosis,
@@ -19,6 +23,7 @@ from mix_automation.v11.models import (
     V11FeatureFlags,
     V11MacroIntent,
 )
+from mix_automation.v11_2 import constants as K2
 
 CH_LEAD = "Vocal_Lead"
 CH_VOCAL_BUS = "Vocal_Bus"
@@ -140,6 +145,10 @@ def build_chain_plan(
     """Dynamically select plugins, stage count, order, and acoustic targets from SongDiagnosis."""
     mi = intent or V11MacroIntent()
     flags = feature_flags or V11FeatureFlags()
+    if flags.mid_occupancy_v2 and diag.backing.mid_occupancy_v2 >= 0.0:
+        # v11.2 M4: corrected vocal-band occupancy drives tonal targets and the plate HPF (anchors untouched)
+        b_eff = replace(diag.backing, mid_occupancy=diag.backing.mid_occupancy_v2)
+        diag = replace(diag, backing=b_eff, tonal_target_delta_db=compute_bidirectional_tonal_targets(diag.vocal, b_eff))
     v = diag.vocal
     b = diag.backing
 
@@ -153,7 +162,12 @@ def build_chain_plan(
     # ------------------------------------------------------------------
     pre_cuts: list[dict[str, float]] = []
     # HPF always needed if sub_rumble exists or low-end mic prox is heavy
-    if flags.f0_adaptive_hpf and v.f0_p5_hz > 0.0:
+    if flags.hpf_jnd_rule and v.hpf_jnd_hz > 0.0:
+        # v11.2 M4: highest cutoff that keeps the lowest sung notes within 1 JND (no clamps)
+        hpf_hz = round(float(v.hpf_jnd_hz), 1)
+        hpf_slope = float(K2.HPF_SLOPE_DB_PER_OCT)
+        hpf_note = f", HPF=JND(F0_p10={v.f0_p10_hz:.0f}Hz)"
+    elif flags.f0_adaptive_hpf and v.f0_p5_hz > 0.0:
         # Track the singer's lowest sung fundamental; steepen to 24 dB/oct only for heavy rumble
         hpf_hz = round(float(np.clip(0.75 * v.f0_p5_hz, 70.0, 160.0)), 1)
         hpf_slope = 24.0 if v.ltass_dev_db.get("sub_rumble", -26.0) > 10.0 else 18.0
@@ -164,7 +178,15 @@ def build_chain_plan(
         hpf_note = ""
     needs_box_cut = v.ltass_dev_db.get("box_lowmid", 0.0) >= 1.6
     needs_prox_cut = v.ltass_dev_db.get("chest_prox", 0.0) >= 1.8
-    needs_res_cuts = v.resonance_severity_db >= 2.8 and len(v.resonance_peaks_hz) > 0
+    if flags.formant_aware_resonance:
+        # v11.2 M4: only resonances also present in unvoiced fricatives (fixed mic / room colour)
+        res_peaks = tuple(v.fixed_resonance_peaks_hz)
+        res_sev = float(v.fixed_resonance_severity_db)
+        needs_res_cuts = len(res_peaks) > 0
+    else:
+        res_peaks = tuple(v.resonance_peaks_hz)
+        res_sev = float(v.resonance_severity_db)
+        needs_res_cuts = v.resonance_severity_db >= 2.8 and len(v.resonance_peaks_hz) > 0
 
     if needs_prox_cut:
         cut_db = round(float(np.clip(-0.55 * v.ltass_dev_db["chest_prox"], -3.5, -1.0)), 2)
@@ -173,8 +195,12 @@ def build_chain_plan(
         cut_db = round(float(np.clip(-0.55 * v.ltass_dev_db["box_lowmid"], -3.5, -1.0)), 2)
         pre_cuts.append({"freq_hz": 440.0, "gain_db": cut_db, "q": 1.6})
     if needs_res_cuts:
-        for f_hz, prom_db in v.resonance_peaks_hz[:3]:
-            cut_db = round(float(np.clip(-0.55 * prom_db, -4.5, -1.2)), 2)
+        for f_hz, prom_db in res_peaks[:3]:
+            if flags.formant_aware_resonance:
+                # prom_db is the fixed-resonance gain seen in fricatives; same partial-correction share as v11
+                cut_db = round(float(np.clip(-0.55 * prom_db, -4.5, 0.0)), 2)
+            else:
+                cut_db = round(float(np.clip(-0.55 * prom_db, -4.5, -1.2)), 2)
             pre_cuts.append({"freq_hz": f_hz, "gain_db": cut_db, "q": 4.8})
 
     pre_surgical_enabled = bool(pre_cuts) or v.ltass_dev_db.get("sub_rumble", -26.0) > -18.0
@@ -235,17 +261,20 @@ def build_chain_plan(
     needs_dyn_onset = flags.dynamic_onset_tamer and (est_comp_gr >= 6.0 or v.onset_ratio_hf_p80_db >= 2.5)
 
     # Conditional Soothe2: ONLY when harsh/boxy resonance severity actually demands dynamic taming
+    mic_eff = v.mic_character
+    if flags.formant_aware_resonance and mic_eff == "boxy_roomy" and v.ltass_dev_db.get("box_lowmid", 0.0) < 2.5 and res_sev < 5.5:
+        mic_eff = "neutral"  # v11 labelled it boxy only because sung formants read as resonances
     soothe_enabled = (
-        v.resonance_severity_db >= 4.0
-        or v.mic_character in ("bright_harsh", "boxy_roomy")
+        res_sev >= 4.0
+        or mic_eff in ("bright_harsh", "boxy_roomy")
         or v.ltass_dev_db.get("sibilance_harsh", 0.0) >= 2.2
     )
     if soothe_enabled:
         soothe_depth = round(
-            float(np.clip(1.6 + 0.25 * max(0.0, v.resonance_severity_db - 3.0) + 0.3 * max(0.0, v.ltass_dev_db.get("sibilance_harsh", 0.0)), 1.5, 3.8)),
+            float(np.clip(1.6 + 0.25 * max(0.0, res_sev - 3.0) + 0.3 * max(0.0, v.ltass_dev_db.get("sibilance_harsh", 0.0)), 1.5, 3.8)),
             2,
         )
-        soothe_focus_lo = 1800.0 if v.mic_character == "bright_harsh" else 450.0
+        soothe_focus_lo = 1800.0 if mic_eff == "bright_harsh" else 450.0
         soothe_note = ""
         if needs_dyn_lowmid and soothe_focus_lo < 600.0:
             # The post-EQ dynamic low-mid band owns ~240-420 Hz; keep Soothe2 off it (no double control)
@@ -256,7 +285,7 @@ def build_chain_plan(
             soothe_depth = round(soothe_depth * 0.80, 2)
             soothe_note += ", depth×0.80 (動的上中域と分担)"
         reason = (
-            f"動的共振抑制が必要 (mic={v.mic_character}, res={v.resonance_severity_db:.1f}dB, "
+            f"動的共振抑制が必要 (mic={mic_eff}, res={res_sev:.1f}dB, "
             f"harsh_dev={v.ltass_dev_db.get('sibilance_harsh', 0):+.1f}dB) → Soothe2 depth={soothe_depth}{soothe_note}"
         )
         lead_stages.append(
@@ -560,7 +589,11 @@ def build_chain_plan(
                 plugin_key="rx10_deess",
                 channel=CH_LEAD,
                 reason=reason,
-                params={"threshold_db": deess_thr, "cutoff_hz": 5400.0},
+                params={
+                    "threshold_db": deess_thr,
+                    "cutoff_hz": 5400.0,
+                    "calibrate_to_excess": bool(flags.deesser_target_calibration),
+                },
             )
         )
         summary.append(f"[De-Esser] RX 10 De-ess 採用: {reason}")
@@ -625,6 +658,7 @@ def build_chain_plan(
         space=space,
         macro_intent=mi,
         summary_lines=tuple(summary),
+        planner_version=V11_2_PLANNER_VERSION if flags.is_v11_2 else PLANNER_VERSION,
         feature_flags=flags,
     )
 

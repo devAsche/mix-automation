@@ -100,6 +100,9 @@ LOUDNESS_EXPONENT = _reg(
     "LOUDNESS_EXPONENT", 0.2, "P", "-",
     "compressive exponent of specific loudness vs excitation (Moore, Glasberg & Baer 1997, JAES 45)",
 )
+BUTTERWORTH_DB_PER_OCT_PER_ORDER = _reg(
+    "BUTTERWORTH_DB_PER_OCT_PER_ORDER", 6.0, "P", "dB/oct", "asymptotic slope per filter order"
+)
 SECOND_HARMONIC = _reg("SECOND_HARMONIC", 2.0, "P", "-", "2nd harmonic of the sung fundamental")
 
 # YIN F0 estimator (de Cheveigne & Kawahara 2002) as already validated in v11 (estimate_vocal_f0_p5).
@@ -150,10 +153,32 @@ MIN_SPREAD_FRAMES = _reg(
 REPORT_DECIMALS = _reg("REPORT_DECIMALS", 3, "E", "-", "rounding of reported metric values")
 EPS_POWER = _reg("EPS_POWER", 1e-20, "E", "-", "power floor inside log10 (far below 24-bit quantisation)")
 
+# M4 (v11.2-base) resolution constants
+RESONANCE_FFT_S = _reg("RESONANCE_FFT_S", 0.0464, "E", "s", "2048 @ 44.1 kHz, as the v11 resonance detector")
+RESONANCE_GRID_PER_OCT = _reg("RESONANCE_GRID_PER_OCT", 12.0, "E", "1/oct", "log-frequency grid of the LTAS peak search")
+RESONANCE_BASELINE_OCT = _reg(
+    "RESONANCE_BASELINE_OCT", 0.58, "E", "oct", "rolling-median baseline width of the LTAS peak search (v11: 7 bins)"
+)
+BISECTION_ITERS = _reg("BISECTION_ITERS", 40.0, "E", "-", "bisection steps for monotone 1-D solves (2^-40 bracket)")
+DUCK_CALIB_ITERS = _reg("DUCK_CALIB_ITERS", 14.0, "E", "-", "bisection steps of the duck-threshold calibration")
+DUCK_THRESHOLD_SEARCH_DB = _reg(
+    "DUCK_THRESHOLD_SEARCH_DB", (-60.0, 0.0), "E", "dBFS", "threshold bracket of the duck calibration (S1 Compressor range)"
+)
+
 # ---------------------------------------------------------------------------------------------
-# A layer: aesthetic coordinates theta (defaults only; learned per user, see M9)
+# A layer: aesthetic coordinates theta and ear-approved legacy choices (learned / revisited later)
 # ---------------------------------------------------------------------------------------------
-# Kept empty in M0: theta enters at M5+. Listed in DERIVATIONS-style docs in the design document.
+HPF_SLOPE_DB_PER_OCT = _reg(
+    "HPF_SLOPE_DB_PER_OCT", 18.0, "A", "dB/oct",
+    "vocal HPF slope of every render the user judged in v11.0/v11.1; derive from rumble masking in M7",
+)
+DUCK_RATIO = _reg(
+    "DUCK_RATIO", 1.0 / (1.0 - 0.45), "A", "-",
+    "reverb-return duck slope of the v11 renders the user approved (0.45 dB GR per dB over threshold)",
+)
+DUCK_ATTACK_S = _reg("DUCK_ATTACK_S", 0.012, "A", "s", "reverb duck attack of the approved v11 renders")
+DUCK_RELEASE_S = _reg("DUCK_RELEASE_S", 0.160, "A", "s", "reverb duck release of the approved v11 renders")
+DUCK_KNEE_DB = _reg("DUCK_KNEE_DB", 6.0, "A", "dB", "soft knee of the reverb duck (Studio One Compressor default)")
 
 # ---------------------------------------------------------------------------------------------
 # D layer: derivation rules (values are computed at run time; documented here for the audit)
@@ -169,6 +194,12 @@ DERIVATIONS: dict[str, str] = {
     "(auditory.sii_core_edges_hz)",
     "f_sib_lo_hz": "P10 of the ERB-number centroid of sibilant frames minus 1 ERB; falls back to f_core_hi_hz "
     "(perceptual.sibilant_low_edge_hz)",
+    "hpf_cutoff_hz": "highest cutoff whose mean attenuation over the lowest ROBUST_LOW_PERCENTILE of sung F0 "
+    "frames stays below JND_LEVEL_DB (derive.hpf_cutoff_jnd)",
+    "fixed_resonances": "LTAS peaks of voiced frames that also stand out by >= JND_SPECTRAL_RIPPLE_DB in fricative "
+    "frames (excited in front of the vocal tract, so formants cannot appear there) (resonance.verify_fixed_resonances)",
+    "duck_threshold_db": "Studio One Compressor threshold whose twin reproduces the mean reverb duck of the approved "
+    "v11 renders on singing samples (twins.calibrate_duck_threshold)",
     "syllable spans": "onset (v11 detector) to the next onset or to the activity gate; nucleus = contiguous "
     "frames within PLATEAU_DROP_DB of the syllable maximum (syllables.segment_syllables)",
 }

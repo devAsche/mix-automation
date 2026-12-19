@@ -10,6 +10,7 @@ import numpy as np
 # Version tags for planner logic and the space-send baseline calibration.
 # space baseline v1 = before 2fb846b (Room/Plate send baseline raised by +2.0/+1.8 dB), v2 = after.
 PLANNER_VERSION = "v11.1"
+V11_2_PLANNER_VERSION = "v11.2-base"
 SPACE_BASELINE_VERSION = 2
 LEGACY_SPACE_BUMP_CUTOFF_ISO = "2026-12-18T21:24:00"
 
@@ -71,19 +72,69 @@ class V11MacroIntent:
         return cls(**kwargs)
 
 
+V11_2_FLAG_NAMES: tuple[str, ...] = (
+    "graph_first_parity",
+    "formant_aware_resonance",
+    "deesser_target_calibration",
+    "mid_occupancy_v2",
+    "hpf_jnd_rule",
+)
+
+
 @dataclass(frozen=True)
 class V11FeatureFlags:
-    """Reversible switches for v11.1 behaviors; `legacy_v11_0()` turns all of them off."""
+    """Reversible switches. Defaults = v11.1; `legacy_v11_0()` = v11.0; `v11_2_base()` = v11.2 M4.
+
+    v11.2 M4 switches (all off by default, see docs/V11_2_M4_BASE.md):
+      graph_first_parity: the Python render executes exactly the Studio One mixer graph it exports
+        (no Python-only gains, full-band inline saturation, Persistent Q on FX returns, Studio One
+        native sidechain-compressor ducking, automation pre-bus / placement on the Vocal Bus fader,
+        master push through Wave Breaker drive).
+      formant_aware_resonance: only resonances that also appear in fricative frames (fixed mic /
+        room colour) are cut; sung formants are never notched; Soothe2 follows the verified severity.
+      deesser_target_calibration: RX De-ess threshold calibrated on the take over its real range.
+      mid_occupancy_v2: backing vocal-band occupancy measured above the bass region.
+      hpf_jnd_rule: HPF cutoff from the singer's low F0 so the fundamental loses < 1 JND.
+    """
 
     f0_adaptive_hpf: bool = True
     dynamic_onset_tamer: bool = True
     dynamic_lowmid_tamer: bool = True
     onset_based_comp1_attack: bool = True
     space_anchor_version_align: bool = True
+    graph_first_parity: bool = False
+    formant_aware_resonance: bool = False
+    deesser_target_calibration: bool = False
+    mid_occupancy_v2: bool = False
+    hpf_jnd_rule: bool = False
 
     @classmethod
     def legacy_v11_0(cls) -> V11FeatureFlags:
         return cls(**{f.name: False for f in fields(cls)})
+
+    @classmethod
+    def v11_2_base(cls) -> V11FeatureFlags:
+        """v11.2 M4: v11.1 minus the HF onset tamer and F0 HPF clamp, plus the M4 switches.
+
+        ``mid_occupancy_v2`` stays off: the corrected occupancy saturates the v11 0..1 mapping (measured
+        and reported only until the low-mid logic moves to the X percept in M7).
+        """
+        return cls(
+            f0_adaptive_hpf=False,
+            dynamic_onset_tamer=False,
+            dynamic_lowmid_tamer=True,
+            onset_based_comp1_attack=True,
+            space_anchor_version_align=True,
+            graph_first_parity=True,
+            formant_aware_resonance=True,
+            deesser_target_calibration=True,
+            mid_occupancy_v2=False,
+            hpf_jnd_rule=True,
+        )
+
+    @property
+    def is_v11_2(self) -> bool:
+        return any(getattr(self, name) for name in V11_2_FLAG_NAMES)
 
     def to_dict(self) -> dict[str, bool]:
         return {f.name: bool(getattr(self, f.name)) for f in fields(self)}
@@ -165,6 +216,11 @@ class VocalDiagnosis:
     onset_ratio_bb_p80_db: float = 0.0   # P80 of the same broadband onset ratio (dB)
     # VOCAL_BANDS relative dB vs vowel-frame 300-3000 Hz summed power (= 0 dB)
     broadband_ref_band_rel_db: dict[str, float] = field(default_factory=dict)
+    # --- v11.2 M4 extensions (optional; defaults keep old JSON compatible) ---
+    f0_p10_hz: float = 0.0               # P10 F0 of voiced frames (0 = not measured)
+    hpf_jnd_hz: float = 0.0              # HPF cutoff keeping the lowest notes within 1 JND (0 = not measured)
+    fixed_resonance_peaks_hz: tuple[tuple[float, float], ...] = ()  # resonances also present in fricatives
+    fixed_resonance_severity_db: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -189,6 +245,7 @@ class BackingDiagnosis:
     gap_ratio: float                     # Fraction of frames with rhythmic/pause decay openings
     space_confidence: float              # 0..1 trust in backing space measurement
     backing_archetype: str               # "sparse_acoustic" | "warm_band" | "dense_rock_wall" | "bright_pop_electronic"
+    mid_occupancy_v2: float = -1.0       # v11.2: 400-3500 Hz share of 110 Hz+ power (-1 = not measured)
 
 
 @dataclass(frozen=True)

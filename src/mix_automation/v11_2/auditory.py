@@ -139,6 +139,28 @@ def to_db(p: np.ndarray | float) -> np.ndarray:
     return 10.0 * np.log10(np.maximum(np.asarray(p, dtype=np.float64), K.EPS_POWER))
 
 
+def activity_threshold_db(level_db: np.ndarray) -> float:
+    """Exact Otsu split of frame levels (dB) into a quiet class and a singing class.
+
+    Frames at the digital-silence floor are excluded so they cannot pull the split down.
+    """
+    v = np.asarray(level_db, dtype=np.float64).ravel()
+    floor_db = float(to_db(0.0))
+    v = np.sort(v[np.isfinite(v) & (v > floor_db)])
+    if v.size < 2:
+        return floor_db
+    n = v.size
+    csum = np.cumsum(v)
+    k = np.arange(1, n)
+    w0 = k / float(n)
+    w1 = 1.0 - w0
+    mu0 = csum[:-1] / k
+    mu1 = (csum[-1] - csum[:-1]) / (n - k)
+    between = w0 * w1 * (mu0 - mu1) ** 2
+    best = int(np.argmax(between))
+    return float(0.5 * (v[best] + v[best + 1]))
+
+
 # ---------------------------------------------------------------------------------------------
 # Dau et al. (1996) envelope + adaptation loops
 # ---------------------------------------------------------------------------------------------

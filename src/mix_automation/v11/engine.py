@@ -275,6 +275,35 @@ def _export_v11_studio_one_song(
     fx_meta = render_out["fx_meta"]
     fx_channels: list[BusChannelSpec] = []
     lead_sends: list[SendSpec] = []
+    gf = bool(render_out.get("graph_first"))
+    presets = dict(collector.presets)
+    sc_sends: list[SendSpec] = []
+
+    def _sc_comp_for(name: str, label: str, channel: str) -> tuple[str, str, str] | None:
+        """Graph-First: Studio One native Compressor keyed by the Lead (post-fader send to its SC input)."""
+        sc = (fx_meta.get(name) or {}).get("sc_duck") if gf else None
+        if not isinstance(sc, dict):
+            return None
+        slot = len(_inserts_for(channel)) + 1
+        fx_uid, dev_uid = v8_s1._uid(), v8_s1._uid()
+        preset_path = f"Presets/Channels/{label}/{slot} - Compressor.fxpreset"
+        presets[preset_path] = s1_auto.render_s1_native_compressor_fxpreset(
+            threshold_db=float(sc["threshold_db"]),
+            ratio=float(sc["ratio"]),
+            attack_ms=float(sc["attack_ms"]),
+            release_ms=float(sc["release_ms"]),
+            knee_db=float(sc["knee_db"]),
+            lookahead=bool(sc.get("lookahead", False)),
+        )
+        sc_sends.append(
+            SendSpec(
+                dest_uid=dev_uid,
+                dest_label=f"{label} · インサート · {slot} - Compressor/SC",
+                level_db=0.0,
+                dest_port="AudioInput01",
+            )
+        )
+        return fx_uid, dev_uid, preset_path
 
     if "room" in fx_meta:
         fx_channels.append(
@@ -304,6 +333,7 @@ def _export_v11_studio_one_song(
                 dest_label="Vocal Bus",
                 solo_safe=True,
                 inserts=_inserts_for(CH_FX_PLATE),
+                sc_comp=_sc_comp_for("plate", "FX Plate", CH_FX_PLATE),
             )
         )
         lead_sends.append(SendSpec(dest_uid=uid_plate, dest_label="FX Plate", level_db=0.0))
@@ -320,6 +350,7 @@ def _export_v11_studio_one_song(
                 dest_label="Vocal Bus",
                 solo_safe=True,
                 inserts=_inserts_for(CH_FX_DELAY),
+                sc_comp=_sc_comp_for("delay", "FX Delay", CH_FX_DELAY),
             )
         )
         lead_sends.append(SendSpec(dest_uid=uid_delay, dest_label="FX Delay", level_db=0.0))
@@ -328,7 +359,16 @@ def _export_v11_studio_one_song(
     auto_t = np.asarray(render_out["auto_times_s"], dtype=np.float64)
     auto_db = np.asarray(render_out["auto_values_db"], dtype=np.float64)
     base_db = float(render_out["base_place_db"])
-    pts_s = s1_auto.simplify_automation_points(auto_t, auto_db + base_db, tol_db=0.12)
+    if gf:
+        # Graph-First: the Lead volume lane carries only the distance automation the render used;
+        # the placement sits on the Vocal Bus fader (after the bus glue), exactly as rendered.
+        pts_s = [(float(t), float(g)) for t, g in render_out["lead_auto_points_s"]]
+        lead_fader_db = 0.0
+        vbus_fader_db = float(render_out["vocal_bus_fader_db"])
+    else:
+        pts_s = s1_auto.simplify_automation_points(auto_t, auto_db + base_db, tol_db=0.12)
+        lead_fader_db = base_db
+        vbus_fader_db = 0.0
     pts_beats = [(t_s * tempo_bpm / 60.0, g_db) for t_s, g_db in pts_s]
     env_bytes = s1_auto.encode_envelopex(pts_beats)
 
@@ -338,7 +378,7 @@ def _export_v11_studio_one_song(
             uid=uid_vbus,
             label="Vocal Bus",
             color="FF4499FF",
-            gain_db=0.0,
+            gain_db=vbus_fader_db,
             dest_uid=v8_s1.MASTER_UID,
             dest_label=v8_s1.MASTER_LABEL,
             inserts=_inserts_for(CH_VOCAL_BUS),
@@ -351,11 +391,11 @@ def _export_v11_studio_one_song(
             wav=lead_raw_wav,
             color="FF33AAFF",
             stereo=False,
-            gain_db=float(render_out["base_place_db"]),
+            gain_db=lead_fader_db,
             dest_uid=uid_vbus,
             dest_label="Vocal Bus",
             inserts=_inserts_for(CH_LEAD),
-            sends=tuple(lead_sends),
+            sends=(*lead_sends, *sc_sends),
             automation_read=True,
             volume_envelopex=env_bytes,
             show_automation=True,
@@ -382,7 +422,7 @@ def _export_v11_studio_one_song(
         tracks=tracks,
         group_buses=group_buses,
         fx_channels=fx_channels,
-        presets=collector.presets,
+        presets=presets,
         sr=sr,
         tempo_bpm=tempo_bpm,
         title=f"{song_name} (v11 Dynamic Clean Core)",

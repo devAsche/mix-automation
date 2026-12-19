@@ -413,11 +413,19 @@ def test_stage1_direct_fx_wet_active_and_gap_separation() -> None:
 
 
 def test_stage2_feature_flags_legacy_preset_and_roundtrip() -> None:
-    from mix_automation.v11.models import PLANNER_VERSION, SPACE_BASELINE_VERSION, V11FeatureFlags
+    from mix_automation.v11.models import (
+        PLANNER_VERSION,
+        SPACE_BASELINE_VERSION,
+        V11_2_FLAG_NAMES,
+        V11FeatureFlags,
+    )
 
     legacy = V11FeatureFlags.legacy_v11_0()
     assert not any(legacy.to_dict().values())
-    assert all(V11FeatureFlags().to_dict().values())
+    # Default = v11.1: every v11.1 switch on, every v11.2 (M4) switch off
+    default_d = V11FeatureFlags().to_dict()
+    assert all(v for k, v in default_d.items() if k not in V11_2_FLAG_NAMES)
+    assert not any(default_d[k] for k in V11_2_FLAG_NAMES)
     assert V11FeatureFlags.from_dict(legacy.to_dict()) == legacy
     custom = V11FeatureFlags(dynamic_onset_tamer=False)
     assert V11FeatureFlags.from_dict(custom.to_dict()) == custom

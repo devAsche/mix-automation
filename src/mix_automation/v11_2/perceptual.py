@@ -31,6 +31,7 @@ from mix_automation.v11.analyzer import align_signal_lag, estimate_vocal_f0_trac
 from mix_automation.v11_2 import constants as K
 from mix_automation.v11_2.auditory import (
     ErbBank,
+    activity_threshold_db,
     adapted_envelopes,
     band_excitation,
     build_erb_bank,
@@ -397,3 +398,46 @@ def measure_perceptual(
     return measure_perceptual_detailed(
         vocal, backing, sr, raw_vocal=raw_vocal, syl_map=syl_map, with_adaptation=with_adaptation
     )[0]
+
+
+def sibilance_frames(vocal: np.ndarray, backing: np.ndarray, sr: int) -> dict[str, Any]:
+    """Frames and bands that define the sibilant excess S of ``vocal`` against ``backing``.
+
+    Returns S (dB, NaN when not measurable) plus the masks needed to measure a de-esser's action on
+    exactly those frames (``hf_reduction_db``).
+    """
+    v = _mono(vocal)
+    b = _mono(backing)
+    n = min(v.size, b.size)
+    freqs, _times, pv = stft_power(v[:n], sr)
+    pb = stft_power(b[:n], sr)[2]
+    bank = build_erb_bank(freqs, sr)
+    ev = band_excitation(pv, bank)
+    eb = band_excitation(pb, bank)
+    lvl = to_db(bank.importance @ ev)
+    active = lvl > activity_threshold_db(lvl)
+    _f_cross, f_core_hi = sii_core_edges_hz()
+    sib = _sibilant_mask(ev, bank, active, f_core_hi)
+    voiced = active & ~sib
+    f_sib_lo = sibilant_low_edge_hz(ev, bank, sib, f_core_hi)
+    hf = bank.center_hz >= f_sib_lo
+    s_db = NAN
+    if int(np.count_nonzero(sib)) >= K.SIBILANT_MIN_FRAMES and int(np.count_nonzero(voiced)) >= K.SIBILANT_MIN_FRAMES:
+        hv = to_db(np.sum(ev[hf], axis=0))
+        hb = to_db(np.sum(eb[hf], axis=0))
+        own_p90 = float(np.percentile(hv[voiced], K.PERCENT_SCALE - K.ROBUST_LOW_PERCENTILE))
+        s_db = float(np.median(np.maximum(np.minimum(hv[sib] - own_p90, hv[sib] - hb[sib]), 0.0)))
+    return {"s_db": s_db, "sib": sib, "voiced": voiced, "hf_bands": hf, "bank": bank, "f_sib_lo_hz": f_sib_lo}
+
+
+def hf_reduction_db(x_in: np.ndarray, x_out: np.ndarray, sr: int, frames: dict[str, Any]) -> tuple[float, float]:
+    """Mean HF (>= f_sib_lo) level drop on sibilant frames and on voiced frames, ``x_in`` -> ``x_out``."""
+    bank: ErbBank = frames["bank"]
+    hf = frames["hf_bands"]
+    e_in = band_excitation(stft_power(_mono(x_in), sr)[2], bank)
+    e_out = band_excitation(stft_power(_mono(x_out), sr)[2], bank)
+    m = min(e_in.shape[1], e_out.shape[1], frames["sib"].size)
+    d = to_db(np.sum(e_in[hf][:, :m], axis=0)) - to_db(np.sum(e_out[hf][:, :m], axis=0))
+    sib = frames["sib"][:m]
+    voi = frames["voiced"][:m]
+    return (float(np.mean(d[sib])) if np.any(sib) else NAN, float(np.mean(d[voi])) if np.any(voi) else NAN)

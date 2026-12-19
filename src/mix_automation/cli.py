@@ -619,13 +619,20 @@ def list_v9_plugins() -> None:
     console.print(rtbl)
 
 
-def _v11_feature_flags(legacy_v11: bool, no_f0_hpf: bool, no_dyn_onset: bool, no_dyn_lowmid: bool):
+def _v11_feature_flags(
+    legacy_v11: bool, no_f0_hpf: bool, no_dyn_onset: bool, no_dyn_lowmid: bool, v11_2_base: bool = False
+):
     """Build V11FeatureFlags from reversible CLI switches (defaults = all v11.1 features ON)."""
     from dataclasses import replace
 
     from mix_automation.v11.models import V11FeatureFlags
 
-    flags = V11FeatureFlags.legacy_v11_0() if legacy_v11 else V11FeatureFlags()
+    if v11_2_base and legacy_v11:
+        raise typer.BadParameter("--v11-2-base and --legacy-v11 are mutually exclusive")
+    if v11_2_base:
+        flags = V11FeatureFlags.v11_2_base()
+    else:
+        flags = V11FeatureFlags.legacy_v11_0() if legacy_v11 else V11FeatureFlags()
     overrides: dict[str, bool] = {}
     if no_f0_hpf:
         overrides["f0_adaptive_hpf"] = False
@@ -644,6 +651,7 @@ def v11_diagnose(
     no_f0_hpf: bool = typer.Option(False, "--no-f0-hpf", help="Disable F0-adaptive HPF."),
     no_dyn_onset: bool = typer.Option(False, "--no-dyn-onset", help="Disable dynamic onset tamer."),
     no_dyn_lowmid: bool = typer.Option(False, "--no-dyn-lowmid", help="Disable dynamic low-mid tamer."),
+    v11_2_base: bool = typer.Option(False, "--v11-2-base", help="v11.2 M4 base preset (Graph-First parity, formant-aware cuts, ...)."),
 ) -> None:
     """Run v11 acoustic + diffuse-field diagnosis and display dynamic plugin selection plan (no VST load)."""
     from mix_automation.v11.analyzer import diagnose_song
@@ -652,7 +660,7 @@ def v11_diagnose(
 
     lead, inst, sr, name = load_song_audio_pair(song_dir)
     diag = diagnose_song(lead, inst, sr, song_name=name)
-    flags = _v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid)
+    flags = _v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base)
     intent, _w = load_user_preferences(diag=diag, feature_flags=flags)
     plan = build_chain_plan(diag, intent, feature_flags=flags)
     md = format_plan_markdown(diag, plan)
@@ -676,6 +684,7 @@ def v11_mix(
     no_f0_hpf: bool = typer.Option(False, "--no-f0-hpf", help="Disable F0-adaptive HPF."),
     no_dyn_onset: bool = typer.Option(False, "--no-dyn-onset", help="Disable dynamic onset tamer."),
     no_dyn_lowmid: bool = typer.Option(False, "--no-dyn-lowmid", help="Disable dynamic low-mid tamer."),
+    v11_2_base: bool = typer.Option(False, "--v11-2-base", help="v11.2 M4 base preset (Graph-First parity, formant-aware cuts, ...)."),
 ) -> None:
     """Run MIX Automation v11 Dynamic Clean Core render + Studio One 5.5 live export."""
     from mix_automation.v11.engine import run_v11_song
@@ -689,7 +698,7 @@ def v11_mix(
         slice_start_s=slice_start,
         slice_dur_s=slice_dur,
         export_s1=not no_s1,
-        feature_flags=_v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid),
+        feature_flags=_v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base),
     )
     console.print(f"[bold green]v11 complete in {res.elapsed_s:.1f}s -> {res.out_dir}[/bold green]")
     console.print(f"  Comp stages: {res.plan.comp_stage_count} | Saturation: {res.plan.saturation_enabled} | S1 issues: {len(res.s1_issues)}")

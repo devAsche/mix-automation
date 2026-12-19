@@ -15,11 +15,14 @@ from mix_automation.v11.analyzer import detect_vocal_onsets
 from mix_automation.v11_2 import constants as K
 from mix_automation.v11_2.auditory import (
     ErbBank,
+    activity_threshold_db,
     band_excitation,
     build_erb_bank,
     stft_power,
     to_db,
 )
+
+__all__ = ["Syllable", "SyllableMap", "activity_threshold_db", "segment_syllables", "weighted_level_db"]
 
 
 @dataclass(frozen=True)
@@ -44,28 +47,6 @@ class SyllableMap:
         """Indices of STFT frames whose centre lies in [t0, t1) shifted by ``lag_s``."""
         ft = self.frame_times_s
         return np.flatnonzero((ft >= t0 + lag_s) & (ft < t1 + lag_s))
-
-
-def activity_threshold_db(level_db: np.ndarray) -> float:
-    """Exact Otsu split of frame levels (dB) into a quiet class and a singing class.
-
-    Frames at the digital-silence floor are excluded so they cannot pull the split down.
-    """
-    v = np.asarray(level_db, dtype=np.float64).ravel()
-    floor_db = float(to_db(0.0))
-    v = np.sort(v[np.isfinite(v) & (v > floor_db)])
-    if v.size < 2:
-        return floor_db
-    n = v.size
-    csum = np.cumsum(v)
-    k = np.arange(1, n)
-    w0 = k / float(n)
-    w1 = 1.0 - w0
-    mu0 = csum[:-1] / k
-    mu1 = (csum[-1] - csum[:-1]) / (n - k)
-    between = w0 * w1 * (mu0 - mu1) ** 2
-    best = int(np.argmax(between))
-    return float(0.5 * (v[best] + v[best + 1]))
 
 
 def weighted_level_db(excitation: np.ndarray, bank: ErbBank) -> np.ndarray:

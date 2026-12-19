@@ -15,6 +15,8 @@ from mix_automation.v11.models import (
     SongDiagnosis,
     VocalDiagnosis,
 )
+from mix_automation.v11_2.derive import hpf_cutoff_jnd
+from mix_automation.v11_2.resonance import verify_fixed_resonances
 
 # 6-band vocal physiological spectrum (relative to core_mid 750-2000 Hz = 0 dB).
 # Grounded in singing/speech LTASS (Byrne et al. / Sundberg singing formant corridor)
@@ -586,7 +588,12 @@ def diagnose_vocal(vocal_mono: np.ndarray, sr: int) -> VocalDiagnosis:
     # Stage 1 measurement extensions (diagnostic only; do not feed the planner yet)
     onset_times_s = _refine_onset_times(x, sr, _onset_frame_times_s(onsets, hop, n_fft, sr))
     onset_r = measure_onset_ratios(x, sr, onset_times_s)
-    f0_p5 = estimate_vocal_f0_p5(x, sr)
+    f0_track = estimate_vocal_f0_track(x, sr)
+    f0_p5 = round(float(np.percentile(f0_track, 5)), 1) if f0_track.size >= 4 else 0.0
+    f0_p10 = round(float(np.percentile(f0_track, 10)), 1) if f0_track.size >= 4 else 0.0
+    hpf_jnd = round(hpf_cutoff_jnd(f0_track), 1) if f0_track.size >= 4 else 0.0
+    fixed_peaks, _res_info = verify_fixed_resonances(x, sr, res_peaks)
+    fixed_sev = round(max((p for _f, p in fixed_peaks), default=0.0), 2)
     bb_sel = (freqs >= 300.0) & (freqs < 3000.0)
     bb_ref = max(float(np.sum(mean_vowel_spec[bb_sel])), 1e-12) if np.any(bb_sel) else 1e-12
     bb_rel_db: dict[str, float] = {}
@@ -634,6 +641,10 @@ def diagnose_vocal(vocal_mono: np.ndarray, sr: int) -> VocalDiagnosis:
         onset_ratio_bb_db=onset_r["bb_med_db"],
         onset_ratio_bb_p80_db=onset_r["bb_p80_db"],
         broadband_ref_band_rel_db=bb_rel_db,
+        f0_p10_hz=f0_p10,
+        hpf_jnd_hz=hpf_jnd,
+        fixed_resonance_peaks_hz=fixed_peaks,
+        fixed_resonance_severity_db=fixed_sev,
     )
 
 
@@ -789,6 +800,10 @@ def diagnose_backing(inst_stereo: np.ndarray, sr: int) -> BackingDiagnosis:
     tot_p = np.sum(power[:, energetic], axis=0) + 1e-12
     mid_share = float(np.mean(mid_p / tot_p))
     mid_occ = float(np.clip((mid_share - 0.12) / 0.45, 0.0, 1.0))
+    # v11.2: the legacy share divides by power including the sub/bass region, so bass-heavy backings read
+    # ~0 occupancy; v2 divides by the power above the bass region (same mapping to 0..1).
+    above_bass = np.sum(power[freqs >= 110.0, :][:, energetic], axis=0) + 1e-12
+    mid_occ_v2 = float(np.clip((float(np.mean(mid_p / above_bass)) - 0.12) / 0.45, 0.0, 1.0))
 
     # Packing density: combination of tight crest, tight 100ms spread, and few gaps
     dens_crest = float(np.clip((14.0 - crest_db) / 7.5, 0.0, 1.0))
@@ -841,6 +856,7 @@ def diagnose_backing(inst_stereo: np.ndarray, sr: int) -> BackingDiagnosis:
         gap_ratio=round(gap_ratio, 3),
         space_confidence=round(space_confidence, 3),
         backing_archetype=arch,
+        mid_occupancy_v2=round(mid_occ_v2, 3),
     )
 
 
