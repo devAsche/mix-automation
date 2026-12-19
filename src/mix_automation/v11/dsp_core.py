@@ -28,11 +28,16 @@ from mix_automation.v9.plugin_slots import (
     lead_mono_plugin_key,
 )
 from mix_automation.v11.analyzer import (
+    VOCAL_LTASS_REF_DB,
     _frame_rms_db,
     _noise_floor_gate_db,
     _to_mono,
     _to_stereo_2xn,
+    align_signal_lag,
+    detect_vocal_onsets,
+    measure_onset_ratios,
     measure_perceived_distance,
+    shift_aligned,
 )
 from mix_automation.v11.models import (
     ChainPlan,
@@ -102,22 +107,22 @@ def _active_mask_samples(mono: np.ndarray, sr: int) -> np.ndarray:
     return sm
 
 
-def _extract_calib_slice(mono: np.ndarray, sr: int, max_s: float = 24.0) -> np.ndarray:
-    """Extract a fast contiguous/concatenated active calibration buffer (<= 24s) for speed."""
+def _calib_slice_ranges(mono: np.ndarray, sr: int, max_s: float) -> list[tuple[int, int]] | None:
+    """Sample ranges of the calibration slice (None = use the whole signal)."""
     max_n = round(sr * max_s)
     if mono.size <= max_n:
-        return mono.astype(np.float32)
-    # Pick 3 x 8s high-activity windows from early/mid/late song so calibration sees verse + chorus
+        return None
+    # Pick 3 high-activity windows (max_s / 3 each) from early/mid/late song so calibration sees verse + chorus
     chunk = max_n // 3
     seg_len = mono.size // 3
-    parts: list[np.ndarray] = []
+    ranges: list[tuple[int, int]] = []
     win = max(16, round(sr * 0.25))
     for i in range(3):
         lo = i * seg_len
         hi = min(mono.size, (i + 1) * seg_len)
         sub = mono[lo:hi]
         if sub.size <= chunk:
-            parts.append(sub)
+            ranges.append((lo, hi))
             continue
         sq = sub.astype(np.float64) ** 2
         csum = np.concatenate([[0.0], np.cumsum(sq)])
@@ -125,8 +130,36 @@ def _extract_calib_slice(mono: np.ndarray, sr: int, max_s: float = 24.0) -> np.n
         starts = np.arange(0, sub.size - chunk + 1, win)
         energies = csum[starts + chunk] - csum[starts]
         best = int(starts[int(np.argmax(energies))])
-        parts.append(sub[best : best + chunk])
-    return np.concatenate(parts).astype(np.float32)
+        ranges.append((lo + best, lo + best + chunk))
+    return ranges
+
+
+def _extract_calib_slice(mono: np.ndarray, sr: int, max_s: float = 24.0) -> np.ndarray:
+    """Extract a fast contiguous/concatenated active calibration buffer (<= 24s) for speed."""
+    ranges = _calib_slice_ranges(mono, sr, max_s)
+    if ranges is None:
+        return mono.astype(np.float32)
+    return np.concatenate([mono[lo:hi] for lo, hi in ranges]).astype(np.float32)
+
+
+def _extract_calib_slice_pair(
+    x: np.ndarray,
+    ref: np.ndarray,
+    sr: int,
+    max_s: float = 20.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cut the SAME sample ranges (chosen on ``x`` activity) from ``x`` and ``ref``."""
+    xm = _to_mono(x)
+    rm = _to_mono(ref)
+    n = min(xm.size, rm.size)
+    xm, rm = xm[:n], rm[:n]
+    ranges = _calib_slice_ranges(xm, sr, max_s)
+    if ranges is None:
+        return xm.astype(np.float32), rm.astype(np.float32)
+    return (
+        np.concatenate([xm[lo:hi] for lo, hi in ranges]).astype(np.float32),
+        np.concatenate([rm[lo:hi] for lo, hi in ranges]).astype(np.float32),
+    )
 
 
 def _measure_micro_dyn_db(mono: np.ndarray, sr: int) -> float:
@@ -166,8 +199,13 @@ def _configure_persistent_q_bands(
     hpf_hz: float | None,
     bands: list[dict[str, float]],
     hpf_slope: float = 18.0,
+    dynamic_bands: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Configure Persistent Q cleanly with ONLY the planned bands (no leftover defaults)."""
+    """Configure Persistent Q cleanly with ONLY the planned bands (no leftover defaults).
+
+    ``dynamic_bands`` (resolved specs with ``threshold_db`` / ``dynamic_range_db``) go into the
+    free slots after the static bands as gain-0 band-selective downward dynamic peaks.
+    """
     set_vst3_param_strict(plug, "bypass", False)
     set_vst3_param_strict(plug, "mix", 100.0)
     for b_idx in range(1, 19):
@@ -199,6 +237,328 @@ def _configure_persistent_q_bands(
         set_vst3_param_strict(plug, f"band_{slot}_gain", g)
         set_vst3_param_strict(plug, f"band_{slot}_q", q)
         slot += 1
+
+    for d in dynamic_bands or []:
+        if slot > 16:
+            break
+        rng = float(np.clip(d.get("dynamic_range_db", d.get("max_range_db", 0.0)), 0.0, 30.0))
+        if rng < 0.2:
+            continue
+        p = f"band_{slot}_"
+        set_vst3_param_strict(plug, p + "enabled", True)
+        set_vst3_param_strict(plug, p + "type", "Peaking")
+        set_vst3_param_strict(plug, p + "frequency", float(np.clip(d.get("freq_hz", 1000.0), 60.0, 16000.0)))
+        set_vst3_param_strict(plug, p + "gain", 0.0)
+        set_vst3_param_strict(plug, p + "q", float(np.clip(d.get("q", 1.35), 0.5, 8.0)))
+        set_vst3_param_strict(plug, p + "dynamic", True)
+        set_vst3_param_strict(plug, p + "threshold", float(np.clip(d.get("threshold_db", -30.0), -80.0, 0.0)))
+        set_vst3_param_strict(plug, p + "dynamic_range", rng)
+        set_vst3_param_strict(plug, p + "ratio", float(np.clip(d.get("ratio", 2.5), 1.0, 10.0)))
+        set_vst3_param_strict(plug, p + "knee", float(np.clip(d.get("knee_db", 6.0), 0.0, 12.0)))
+        set_vst3_param_strict(plug, p + "attack", float(np.clip(d.get("attack_ms", 10.0), 0.1, 500.0)))
+        set_vst3_param_strict(plug, p + "release", float(np.clip(d.get("release_ms", 100.0), 5.0, 2000.0)))
+        slot += 1
+
+
+def _band_frame_db(mono: np.ndarray, sr: int, lo_hz: float, hi_hz: float, win_ms: float = 20.0) -> np.ndarray:
+    """20 ms (10 ms hop) frame RMS dB of a zero-phase 4th-order Butterworth band."""
+    hi = min(float(hi_hz), 0.45 * sr)
+    lo = max(20.0, min(float(lo_hz), 0.9 * hi))
+    sos = signal.butter(4, [lo, hi], btype="bandpass", fs=sr, output="sos")
+    return _frame_rms_db(signal.sosfiltfilt(sos, mono.astype(np.float64)), sr, win_ms=win_ms, hop_ms=win_ms / 2.0)
+
+
+def _mask_atten_db(ref_db: np.ndarray, out_db: np.ndarray, mask: np.ndarray) -> float:
+    """Power-mean attenuation (dB, + = quieter) of ``out_db`` vs ``ref_db`` over ``mask`` frames."""
+    m = min(ref_db.size, out_db.size, mask.size)
+    sel = mask[:m]
+    if int(np.count_nonzero(sel)) == 0:
+        return 0.0
+    p_ref = float(np.mean(10.0 ** (ref_db[:m][sel] / 10.0)))
+    p_out = float(np.mean(10.0 ** (out_db[:m][sel] / 10.0)))
+    return 10.0 * float(np.log10(max(p_ref, 1e-20) / max(p_out, 1e-20)))
+
+
+def _calibrate_post_eq_dynamic_bands(
+    plug: Any,
+    x_full: np.ndarray,
+    v_raw: np.ndarray,
+    sr: int,
+    static_bands: list[dict[str, Any]],
+    dyn_specs: list[dict[str, Any]],
+    *,
+    fallback_lowmid_static: list[dict[str, Any]] | None = None,
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Calibrate Persistent Q dynamic-band thresholds on a paired slice, then render the full take.
+
+    Order: ``lowmid_boom`` first (boom frames vs quiet frames), then ``hf_onset`` against the
+    static + resolved low-mid output (chain HF onset gain vs the raw vocal, vowel-frame guard).
+    Never adopts a dynamic setting worse than doing nothing, and restores handed-over low-mid
+    static cuts if the dynamic low-mid band is dropped at calibration time.
+    """
+    xm_len = min(_to_mono(x_full).size, _to_mono(v_raw).size)
+    slice_ranges = _calib_slice_ranges(_to_mono(x_full)[:xm_len], sr, 20.0)
+    cal_x, cal_raw = _extract_calib_slice_pair(x_full, v_raw, sr, max_s=20.0)
+    on_t_cal = detect_vocal_onsets(cal_raw, sr)
+    # Drop onsets within +/-200 ms of concatenation splices so splice steps never pollute onset ratios
+    if slice_ranges is not None and len(slice_ranges) > 1 and on_t_cal.size > 0:
+        splice_s: list[float] = []
+        acc = 0
+        for lo_r, hi_r in slice_ranges[:-1]:
+            acc += hi_r - lo_r
+            splice_s.append(acc / float(sr))
+        keep = np.ones(on_t_cal.size, dtype=bool)
+        for sp_t in splice_s:
+            keep &= np.abs(on_t_cal - sp_t) >= 0.20
+        on_t_cal = on_t_cal[keep]
+    raw_onset = measure_onset_ratios(cal_raw, sr, on_t_cal)
+
+    eff_static_bands: list[dict[str, Any]] = list(static_bands)
+
+    def _render(dyn: list[dict[str, Any]], sig: np.ndarray, bands_use: list[dict[str, Any]] | None = None) -> np.ndarray:
+        _configure_persistent_q_bands(
+            plug,
+            hpf_hz=None,
+            bands=eff_static_bands if bands_use is None else bands_use,
+            dynamic_bands=dyn,
+        )
+        return _to_mono(_run_plug(plug, sig, sr, mono_only=False)).astype(np.float64)
+
+    y_static = _render([], cal_x)
+    # Latency of the whole chain so far (comp / Soothe2 / this EQ) vs the raw vocal, measured once
+    lag = align_signal_lag(cal_raw, y_static, sr)
+
+    full_db = _frame_rms_db(y_static, sr, win_ms=20.0, hop_ms=10.0)
+    active = full_db > _noise_floor_gate_db(full_db, rel_drop_db=24.0, floor_margin_db=6.0)
+    if int(np.count_nonzero(active)) < 10:
+        active = np.ones(full_db.size, dtype=bool)
+    core_static = _band_frame_db(y_static, sr, 750.0, 2000.0)
+    # Shared voiced vowel mask (active & non-sibilant) for core-protection guard
+    sib_static = _band_frame_db(y_static, sr, 4500.0, 9000.0)
+    body_static = _band_frame_db(y_static, sr, 110.0, 2000.0)
+    mv_st = min(active.size, sib_static.size, body_static.size, core_static.size)
+    vowel_static = active[:mv_st] & ((sib_static[:mv_st] - body_static[:mv_st]) <= -6.5)
+    if int(np.count_nonzero(vowel_static)) < 5:
+        vowel_static = active[:mv_st].copy()
+
+    resolved_dyn: list[dict[str, Any]] = []
+    dyn_log: list[dict[str, Any]] = []
+
+    # --- 1. Priority 2: dynamic low-mid boom ---
+    lowmid_dropped = False
+    for spec in (s for s in dyn_specs if s.get("kind") == "lowmid_boom"):
+        fc = float(spec["freq_hz"])
+        q = float(spec.get("q", 1.35))
+        b_lo = float(np.clip(fc / 2.0 ** (0.5 / q), 120.0, 900.0))
+        b_hi = float(np.clip(fc * 2.0 ** (0.5 / q), 120.0, 900.0))
+        rng = float(spec.get("max_range_db", 2.0))
+        tgt_top = float(spec.get("target_top20_atten_db", 1.8))
+        max_quiet = float(spec.get("max_bottom50_atten_db", 0.5))
+        band_static = _band_frame_db(y_static, sr, b_lo, b_hi)
+        m = min(band_static.size, core_static.size, active.size)
+        act = active[:m]
+        d_t = band_static[:m] - core_static[:m]
+        boom_mask = act & (d_t >= float(np.percentile(d_t[act], 80)))
+        quiet_mask = act & (d_t <= float(np.percentile(d_t[act], 50)))
+
+        thr_init = float(np.percentile(band_static[:m][act], 70))
+        lo_t = float(np.clip(thr_init - 14.0, -55.0, -10.0))
+        hi_t = float(np.clip(thr_init + 12.0, -50.0, -4.0))
+        if hi_t <= lo_t:
+            hi_t = lo_t + 6.0
+
+        def _eval(  # type: ignore[no-untyped-def]
+            thr: float, rng_db: float, *, _s=spec, _lo=b_lo, _hi=b_hi, _bs=band_static, _bm=boom_mask, _qm=quiet_mask
+        ):
+            cand = {**_s, "threshold_db": thr, "dynamic_range_db": rng_db}
+            y_c = _render([*resolved_dyn, cand], cal_x)
+            band_c = _band_frame_db(y_c, sr, _lo, _hi)
+            return y_c, _mask_atten_db(_bs, band_c, _bm), _mask_atten_db(_bs, band_c, _qm)
+
+        best = (0.5 * (lo_t + hi_t), 1e9, 0.0, 0.0)
+        for _ in range(5):
+            mid = 0.5 * (lo_t + hi_t)
+            _y, att_boom, att_quiet = _eval(mid, rng)
+            err = abs(att_boom - tgt_top) + 10.0 * max(0.0, att_quiet - max_quiet)
+            if err < best[1]:
+                best = (mid, err, att_boom, att_quiet)
+            # Lower threshold -> more attenuation; back off when over target or quiet frames suffer
+            if att_quiet > max_quiet or att_boom > tgt_top:
+                lo_t = mid
+            else:
+                hi_t = mid
+        thr_best, best_err, att_boom, att_quiet = best
+        dropped_reason: str | None = None
+        guard_steps = 0
+        rel_static: dict[str, float] = {}
+
+        # Never adopt a dynamic setting worse than doing nothing (no-op error = tgt_top)
+        if best_err >= tgt_top:
+            rng = 0.0
+            att_boom = 0.0
+            att_quiet = 0.0
+            dropped_reason = "no_safe_improvement"
+        else:
+            # Core-protection guard: vowel-frame P25 relative chest/box must not drop below LTASS - 1.5 dB
+            def _vowel_p25_rel(y_: np.ndarray, lo_hz: float, hi_hz: float, _vm: np.ndarray = vowel_static) -> float:
+                b_db = _band_frame_db(y_, sr, lo_hz, hi_hz)
+                c_db = _band_frame_db(y_, sr, 750.0, 2000.0)
+                mm = min(b_db.size, c_db.size, _vm.size)
+                sel = _vm[:mm]
+                if int(np.count_nonzero(sel)) == 0:
+                    return 0.0
+                return float(np.percentile(b_db[:mm][sel] - c_db[:mm][sel], 25))
+
+            guard_bands = (("chest_prox", 110.0, 280.0), ("box_lowmid", 280.0, 750.0))
+            rel_static = {name: _vowel_p25_rel(y_static, lo_hz, hi_hz) for name, lo_hz, hi_hz in guard_bands}
+            while rng >= 0.2:
+                y_c, att_boom, att_quiet = _eval(thr_best, rng)
+                rel_now = {name: _vowel_p25_rel(y_c, lo_hz, hi_hz) for name, lo_hz, hi_hz in guard_bands}
+                thin = any(
+                    rel_now[name] < VOCAL_LTASS_REF_DB[name] - 1.5 and (rel_static[name] - rel_now[name]) > 0.3
+                    for name, _lo_hz, _hi_hz in guard_bands
+                )
+                if not thin or guard_steps >= 3:
+                    break
+                rng = round(rng - 1.0, 2)
+                guard_steps += 1
+            rng = max(0.0, rng)
+            if rng < 0.2:
+                rng = 0.0
+                att_boom = 0.0
+                att_quiet = 0.0
+                dropped_reason = "core_protection_guard"
+
+        applied = rng >= 0.2
+        if applied:
+            resolved_dyn.append({**spec, "threshold_db": round(thr_best, 2), "dynamic_range_db": round(rng, 2)})
+        else:
+            lowmid_dropped = True
+        log_entry: dict[str, Any] = {
+            "kind": "lowmid_boom",
+            "freq_hz": fc,
+            "applied": applied,
+            "threshold_db": round(thr_best, 2),
+            "dynamic_range_db": round(rng, 2),
+            "top20_atten_db": round(att_boom, 2),
+            "bottom50_atten_db": round(att_quiet, 2),
+            "target_top20_atten_db": tgt_top,
+            "guard_range_steps": guard_steps,
+            "vowel_p25_rel_static_db": {k: round(v_, 2) for k, v_ in rel_static.items()},
+        }
+        if dropped_reason is not None:
+            log_entry["dropped_reason"] = dropped_reason
+        dyn_log.append(log_entry)
+
+    # If the dynamic low-mid band was dropped, restore any static low-mid cuts handed over by planner
+    if lowmid_dropped and fallback_lowmid_static:
+        existing_names = {b.get("band") for b in eff_static_bands}
+        restored = [b for b in fallback_lowmid_static if b.get("band") not in existing_names]
+        if restored:
+            eff_static_bands.extend(restored)
+            y_static = _render([], cal_x)
+            for item in dyn_log:
+                if item.get("kind") == "lowmid_boom" and not item.get("applied"):
+                    item["restored_fallback_static"] = True
+
+    # --- 2. Priority 1: dynamic HF onset tamer ---
+    for spec in (s for s in dyn_specs if s.get("kind") == "hf_onset"):
+        fc = float(spec["freq_hz"])
+        rng = float(spec.get("max_range_db", 4.0))
+        tgt_gain = float(spec.get("target_chain_onset_gain_hf_db", 0.5))
+        max_vowel = float(spec.get("max_vowel_atten_db", 0.6))
+        log: dict[str, Any] = {
+            "kind": "hf_onset",
+            "freq_hz": fc,
+            "applied": False,
+            "threshold_db": None,
+            "dynamic_range_db": 0.0,
+        }
+        y_base = _render(list(resolved_dyn), cal_x) if resolved_dyn else y_static
+        cur_hf = measure_onset_ratios(shift_aligned(y_base, lag), sr, on_t_cal)
+        if cur_hf["n_valid_hf"] < 2 or raw_onset["n_valid_hf"] < 2:
+            log["skipped_insufficient_onsets"] = True
+            dyn_log.append(log)
+            continue
+        gain_before = float(cur_hf["hf_med_db"] - raw_onset["hf_med_db"])
+        log["chain_onset_gain_hf_before_db"] = round(gain_before, 2)
+        if gain_before <= tgt_gain:
+            log["skipped_already_within_target"] = True
+            dyn_log.append(log)
+            continue
+
+        b_lo = max(1800.0, fc / 1.4)
+        b_hi = min(7500.0, fc * 1.4)
+        band_base = _band_frame_db(y_base, sr, b_lo, b_hi)
+        m = min(band_base.size, active.size)
+        thr_c = float(np.percentile(band_base[:m][active[:m]], 75))
+        lo_t = float(np.clip(thr_c - 15.0, -70.0, -6.0))
+        hi_t = float(np.clip(thr_c + 9.0, -64.0, -2.0))
+        if hi_t <= lo_t:
+            hi_t = lo_t + 6.0
+
+        # Vowel frames: active, non-sibilant, outside latency-aligned onset attack windows
+        pres_base = _band_frame_db(y_base, sr, 2000.0, 5000.0)
+        sib_db = _band_frame_db(y_base, sr, 4500.0, 9000.0)
+        body_db = _band_frame_db(y_base, sr, 110.0, 2000.0)
+        mv = min(pres_base.size, sib_db.size, body_db.size, active.size)
+        vowel = active[:mv] & ((sib_db[:mv] - body_db[:mv]) <= -6.5)
+        hop_s = 0.010
+        fr_t = np.arange(mv) * hop_s + 0.010
+        lag_s = float(lag) / float(sr)
+        for t0 in np.asarray(on_t_cal, dtype=np.float64).ravel():
+            t0_y = t0 + lag_s
+            vowel &= ~((fr_t >= t0_y - 0.002 - 0.010) & (fr_t <= t0_y + 0.030 + 0.010))
+        if int(np.count_nonzero(vowel)) < 5:
+            vowel = active[:mv].copy()
+
+        noop_err = max(0.0, gain_before - tgt_gain)
+        best = (0.5 * (lo_t + hi_t), 1e9, gain_before, 0.0)
+        for _ in range(5):
+            mid = 0.5 * (lo_t + hi_t)
+            cand = {**spec, "threshold_db": mid, "dynamic_range_db": rng}
+            y_c = _render([*resolved_dyn, cand], cal_x)
+            r_c = measure_onset_ratios(shift_aligned(y_c, lag), sr, on_t_cal)
+            if r_c["n_valid_hf"] < 2:
+                # Indeterminate onset measurement -> back off safely (raise threshold)
+                lo_t = mid
+                continue
+            gain_c = float(r_c["hf_med_db"] - raw_onset["hf_med_db"])
+            v_att = _mask_atten_db(pres_base, _band_frame_db(y_c, sr, 2000.0, 5000.0), vowel)
+            err = max(0.0, gain_c - tgt_gain) + 0.2 * max(0.0, tgt_gain - gain_c) + 8.0 * max(0.0, v_att - max_vowel)
+            if err < best[1]:
+                best = (mid, err, gain_c, v_att)
+            # Lower threshold -> more onset taming; back off when vowels suffer or target is met
+            if v_att > max_vowel or gain_c <= tgt_gain:
+                lo_t = mid
+            else:
+                hi_t = mid
+        thr_best, best_err, gain_after, v_att = best
+        if best_err >= noop_err:
+            log.update({
+                "applied": False,
+                "dropped_reason": "no_safe_improvement",
+                "threshold_db": round(thr_best, 2),
+                "dynamic_range_db": 0.0,
+                "chain_onset_gain_hf_after_db": round(gain_before, 2),
+                "vowel_atten_db": 0.0,
+                "target_chain_onset_gain_hf_db": tgt_gain,
+            })
+        else:
+            resolved_dyn.append({**spec, "threshold_db": round(thr_best, 2), "dynamic_range_db": round(rng, 2)})
+            log.update({
+                "applied": True,
+                "threshold_db": round(thr_best, 2),
+                "dynamic_range_db": round(rng, 2),
+                "chain_onset_gain_hf_after_db": round(gain_after, 2),
+                "vowel_atten_db": round(v_att, 2),
+                "target_chain_onset_gain_hf_db": tgt_gain,
+            })
+        dyn_log.append(log)
+
+    _configure_persistent_q_bands(plug, hpf_hz=None, bands=eff_static_bands, dynamic_bands=resolved_dyn)
+    y_full = _to_mono(_run_plug(plug, x_full, sr, mono_only=False)).astype(np.float32)
+    return y_full, dyn_log
 
 
 def _configure_fx_post_eq_pq(plug: Any, hpf_hz: float, lpf_hz: float) -> None:
@@ -675,6 +1035,7 @@ def execute_v11_chain(
 
         elif st.role == "post_tonal_eq":
             bands = list(st.params.get("bands", []))
+            dyn_log: list[dict[str, Any]] = []
             if st.plugin_key == "slick_eq":
                 low_g = next((b["gain_db"] for b in bands if b["band"] == "chest_prox"), 0.0)
                 mid_g = next((b["gain_db"] for b in bands if b["band"] == "presence"), 0.0)
@@ -695,10 +1056,24 @@ def execute_v11_chain(
                             set_vst3_param_strict(plug, k, v)
                 x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
             else:
-                _configure_persistent_q_bands(plug, hpf_hz=None, bands=bands)
-                x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+                dyn_specs = list(st.params.get("dynamic_bands") or [])
+                if dyn_specs:
+                    x, dyn_log = _calibrate_post_eq_dynamic_bands(
+                        plug,
+                        x,
+                        v_raw,
+                        sr,
+                        bands,
+                        dyn_specs,
+                        fallback_lowmid_static=list(st.params.get("fallback_lowmid_static") or []),
+                    )
+                else:
+                    _configure_persistent_q_bands(plug, hpf_hz=None, bands=bands)
+                    x = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
             x, _ = _level_mono_to_work(x, sr, LEAD_WORK_LEVEL_DB)
             measured = {"bands": bands}
+            if dyn_log:
+                measured["dynamic_bands"] = dyn_log
 
         elif st.role == "post_comp_deesser":
             thr = float(np.clip(st.params.get("threshold_db", -12.0), -18.0, -2.0))

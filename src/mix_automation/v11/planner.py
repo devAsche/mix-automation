@@ -7,6 +7,8 @@ hardcoded EQ/space bans.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from mix_automation.v11.models import (
@@ -197,39 +199,8 @@ def build_chain_plan(
     else:
         summary.append("[Pre-EQ] 省略: 生ボーカルの低域・共振が十分クリーンなため不要")
 
-    # Conditional Soothe2: ONLY when harsh/boxy resonance severity actually demands dynamic taming
-    soothe_enabled = (
-        v.resonance_severity_db >= 4.0
-        or v.mic_character in ("bright_harsh", "boxy_roomy")
-        or v.ltass_dev_db.get("sibilance_harsh", 0.0) >= 2.2
-    )
-    if soothe_enabled:
-        soothe_depth = round(
-            float(np.clip(1.6 + 0.25 * max(0.0, v.resonance_severity_db - 3.0) + 0.3 * max(0.0, v.ltass_dev_db.get("sibilance_harsh", 0.0)), 1.5, 3.8)),
-            2,
-        )
-        soothe_focus_lo = 1800.0 if v.mic_character == "bright_harsh" else 450.0
-        reason = (
-            f"動的共振抑制が必要 (mic={v.mic_character}, res={v.resonance_severity_db:.1f}dB, "
-            f"harsh_dev={v.ltass_dev_db.get('sibilance_harsh', 0):+.1f}dB) → Soothe2 depth={soothe_depth}"
-        )
-        lead_stages.append(
-            PluginStageSpec(
-                slot_id="pre_soothe",
-                role="resonance_suppressor",
-                plugin_key="soothe2",
-                channel=CH_LEAD,
-                reason=reason,
-                params={"depth": soothe_depth, "focus_lo_hz": soothe_focus_lo, "focus_hi_hz": 8500.0},
-            )
-        )
-        summary.append(f"[Resonance] Soothe2 採用: {reason}")
-    else:
-        summary.append("[Resonance] Soothe2 省略: 動的共振抑制が必要なレベルの刺さり・箱鳴りなし")
-
-    # ------------------------------------------------------------------
-    # 2. Dynamic Compressor Topology (1, 2, or 3 stages — calibrated to OUTPUT micro-dynamics!)
-    # ------------------------------------------------------------------
+    # Compressor topology is decided here (pure computation, identical values to before) so the
+    # Stage 4 post-EQ dynamic-band decisions can shape Soothe2 before it is planned.
     # Compute target output 100ms P90-P10 (smaller = tighter internal pressure, locked distance)
     # Dense rock wall needs tighter vocal (~4.5 dB); sparse acoustic allows natural breath (~6.8 dB)
     base_target_micro = float(np.clip(7.0 - 2.4 * b.packing_density, 4.4, 7.2))
@@ -248,7 +219,64 @@ def build_chain_plan(
         comp_stages = 3
     else:
         comp_stages = 2
+    peak_gr_2 = round(float(np.clip(2.4 + 0.25 * max(0.0, v.crest_db - 12.0) + 0.6 * mi.compression_tightness, 1.8, 4.8)), 2)
+    peak_gr_3 = round(float(np.clip(3.2 + 0.25 * max(0.0, v.crest_db - 12.5) + 1.4 * mi.compression_tightness, 2.5, 6.2)), 2)
 
+    # Stage 4: post-EQ dynamic band needs (Persistent Q band-selective detection)
+    prox_dev = float(v.ltass_dev_db.get("chest_prox", 0.0))
+    box_dev = float(v.ltass_dev_db.get("box_lowmid", 0.0))
+    needs_dyn_lowmid = flags.dynamic_lowmid_tamer and max(prox_dev, box_dev) >= 3.0
+    if comp_stages == 1:
+        est_comp_gr = 5.5 if mi.compression_tightness >= 0.3 else 3.5
+    elif comp_stages == 2:
+        est_comp_gr = peak_gr_2 + 5.5
+    else:
+        est_comp_gr = peak_gr_3 + 6.5
+    needs_dyn_onset = flags.dynamic_onset_tamer and (est_comp_gr >= 6.0 or v.onset_ratio_hf_p80_db >= 2.5)
+
+    # Conditional Soothe2: ONLY when harsh/boxy resonance severity actually demands dynamic taming
+    soothe_enabled = (
+        v.resonance_severity_db >= 4.0
+        or v.mic_character in ("bright_harsh", "boxy_roomy")
+        or v.ltass_dev_db.get("sibilance_harsh", 0.0) >= 2.2
+    )
+    if soothe_enabled:
+        soothe_depth = round(
+            float(np.clip(1.6 + 0.25 * max(0.0, v.resonance_severity_db - 3.0) + 0.3 * max(0.0, v.ltass_dev_db.get("sibilance_harsh", 0.0)), 1.5, 3.8)),
+            2,
+        )
+        soothe_focus_lo = 1800.0 if v.mic_character == "bright_harsh" else 450.0
+        soothe_note = ""
+        if needs_dyn_lowmid and soothe_focus_lo < 600.0:
+            # The post-EQ dynamic low-mid band owns ~240-420 Hz; keep Soothe2 off it (no double control)
+            soothe_focus_lo = 600.0
+            soothe_note += ", focus_lo→600Hz (動的低中域と分担)"
+        if needs_dyn_onset and soothe_focus_lo >= 1200.0:
+            # The post-EQ dynamic HF-onset band already tames 3-4.4 kHz attacks; relax Soothe2 depth
+            soothe_depth = round(soothe_depth * 0.80, 2)
+            soothe_note += ", depth×0.80 (動的上中域と分担)"
+        reason = (
+            f"動的共振抑制が必要 (mic={v.mic_character}, res={v.resonance_severity_db:.1f}dB, "
+            f"harsh_dev={v.ltass_dev_db.get('sibilance_harsh', 0):+.1f}dB) → Soothe2 depth={soothe_depth}{soothe_note}"
+        )
+        lead_stages.append(
+            PluginStageSpec(
+                slot_id="pre_soothe",
+                role="resonance_suppressor",
+                plugin_key="soothe2",
+                channel=CH_LEAD,
+                reason=reason,
+                params={"depth": soothe_depth, "focus_lo_hz": soothe_focus_lo, "focus_hi_hz": 8500.0},
+            )
+        )
+        summary.append(f"[Resonance] Soothe2 採用: {reason}")
+    else:
+        summary.append("[Resonance] Soothe2 省略: 動的共振抑制が必要なレベルの刺さり・箱鳴りなし")
+
+    # ------------------------------------------------------------------
+    # 2. Dynamic Compressor Topology (1, 2, or 3 stages — calibrated to OUTPUT micro-dynamics!)
+    # ------------------------------------------------------------------
+    # (target_micro_dyn / comp_stages / peak_gr_* are computed above, before Soothe2.)
     if comp_stages == 1:
         # 1-stage gentle cohesive leveling
         plug_k = "uad_la2a" if b.spectral_tilt_db_per_oct <= -4.9 else "waves_c1"
@@ -271,10 +299,14 @@ def build_chain_plan(
 
     elif comp_stages == 2:
         # 2-stage: Fast peak catcher + Output-dynamics-calibrated optical body leveler
-        fast_atk = round(float(np.clip(5.0 - 0.35 * max(0.0, v.crest_db - 11.0), 1.0, 5.0)), 1)
+        if flags.onset_based_comp1_attack:
+            # Faster attack only when broadband syllable onsets actually spike above the vowel body
+            fast_atk = round(float(np.clip(4.5 - 0.65 * max(0.0, v.onset_ratio_bb_p80_db - 1.0), 1.2, 4.5)), 1)
+        else:
+            fast_atk = round(float(np.clip(5.0 - 0.35 * max(0.0, v.crest_db - 11.0), 1.0, 5.0)), 1)
         stage1_plug = "waves_c1" if b.backing_archetype == "bright_pop_electronic" else "waves_rcomp"
         stage2_plug = "waves_cla3a" if (b.backing_archetype == "dense_rock_wall" and b.spectral_tilt_db_per_oct > -5.2) else "uad_la2a"
-        peak_gr = round(float(np.clip(2.4 + 0.25 * max(0.0, v.crest_db - 12.0) + 0.6 * mi.compression_tightness, 1.8, 4.8)), 2)
+        peak_gr = peak_gr_2
 
         r1 = f"2 段コンプ [1/2] ピーク制御 ({stage1_plug}, atk={fast_atk}ms, ratio=3.2, peak_gr={peak_gr}dB): 語頭の飛び出しのみ抑制"
         r2 = f"2 段コンプ [2/2] 内圧・母音維持 ({stage2_plug}): 出力 micro_dyn={target_micro_dyn:.1f}dB 目標で実測較正"
@@ -305,7 +337,7 @@ def build_chain_plan(
         use_76 = v.crest_db >= 14.5 or b.backing_archetype == "dense_rock_wall"
         stage1_plug = "waves_cla76" if use_76 else "waves_rcomp"
         stage2_plug = "uad_la2a"
-        peak_gr = round(float(np.clip(3.2 + 0.25 * max(0.0, v.crest_db - 12.5) + 1.4 * mi.compression_tightness, 2.5, 6.2)), 2)
+        peak_gr = peak_gr_3
         bus_glue_gr = round(float(np.clip(1.6 + 1.1 * mi.compression_tightness, 1.0, 3.2)), 2)
         opto_max_gr = round(float(np.clip(7.5 + 2.0 * max(0.0, mi.compression_tightness), 6.5, 9.5)), 2)
 
@@ -408,7 +440,6 @@ def build_chain_plan(
     if needs_box_cut and post_bands_map["box_lowmid"] < 0.0:
         post_bands_map["box_lowmid"] = round(post_bands_map["box_lowmid"] * 0.35, 2)
 
-    active_post_bands: list[dict[str, float]] = []
     band_centers = {
         "chest_prox": (190.0, 1.1),
         "box_lowmid": (460.0, 1.3),
@@ -416,21 +447,88 @@ def build_chain_plan(
         "sibilance_harsh": (6200.0, 1.4),
         "air": (10500.0, 0.8),
     }
+
+    dynamic_bands: list[dict[str, Any]] = []
+    fallback_lowmid_static: list[dict[str, Any]] = []
+    # Priority 2: dynamic low-mid boom (cuts only loud boomy moments, keeps quiet phrase tails full)
+    if needs_dyn_lowmid:
+        lm_dev = max(prox_dev, box_dev)
+        w_box = float(np.clip((box_dev - 1.5) / max(prox_dev + box_dev - 2.0, 1.0), 0.0, 1.0))
+        dyn_fc = round(float(np.clip(240.0 + 180.0 * w_box, 240.0, 420.0)), 0)
+        # Total-cut cap: pre-EQ static cut of the corresponding band + dynamic range
+        pre_fc = 185.0 if dyn_fc < 320.0 else 440.0
+        pre_static = max((abs(float(c["gain_db"])) for c in pre_cuts if abs(float(c["freq_hz"]) - pre_fc) < 1.0), default=0.0)
+        total_cap = 7.5 if dyn_fc < 320.0 else 6.5
+        dyn_range = float(np.clip(2.0 + 0.25 * (lm_dev - 3.0), 2.0, 4.5))
+        dyn_range = min(dyn_range, total_cap - pre_static)
+        if dyn_range >= 0.8:
+            # Hand any extra static post-EQ low-mid cut over to the dynamic band ONLY after it is confirmed;
+            # keep a fallback copy so runtime can restore static cuts if dynamic calibration drops the band.
+            for bname in ("chest_prox", "box_lowmid"):
+                g_prev = post_bands_map[bname]
+                if g_prev < 0.0:
+                    if abs(g_prev) >= 0.55:
+                        fc_s, q_s = band_centers[bname]
+                        fallback_lowmid_static.append({"band": bname, "freq_hz": fc_s, "gain_db": g_prev, "q": q_s})
+                    post_bands_map[bname] = 0.0
+            dynamic_bands.append({
+                "kind": "lowmid_boom",
+                "freq_hz": dyn_fc,
+                "q": 1.35,
+                "attack_ms": 14.0,
+                "release_ms": 120.0,
+                "ratio": 2.8,
+                "knee_db": 8.0,
+                "max_range_db": round(dyn_range, 2),
+                "target_top20_atten_db": round(float(np.clip(1.8 + 0.15 * (lm_dev - 3.0), 1.8, 3.0)), 2),
+                "max_bottom50_atten_db": 0.5,
+            })
+    # Priority 1: dynamic upper-mid onset tamer (catches consonant attacks the compressors exaggerate)
+    if needs_dyn_onset:
+        bk_bright_idx = float(np.clip((b.spectral_tilt_db_per_oct - (-5.1)) / 1.5, -1.0, 1.0))
+        onset_fc = round(float(np.clip(3600.0 + 400.0 * bk_bright_idx, 3000.0, 4400.0)), 0)
+        dynamic_bands.append({
+            "kind": "hf_onset",
+            "freq_hz": onset_fc,
+            "q": 1.35,
+            "attack_ms": 1.5,
+            "release_ms": 50.0,
+            "ratio": 3.5,
+            "knee_db": 4.0,
+            "max_range_db": 4.0,
+            "target_chain_onset_gain_hf_db": 0.5,
+            "max_vowel_atten_db": 0.6,
+        })
+
+    active_post_bands: list[dict[str, float]] = []
     for bname, g_db in post_bands_map.items():
         if abs(g_db) >= 0.55:
             fc, q = band_centers[bname]
             active_post_bands.append({"band": bname, "freq_hz": fc, "gain_db": g_db, "q": q})
 
-    if active_post_bands:
+    if active_post_bands or dynamic_bands:
         # Use musical broad SlickEQ if simple <=2-band tilt (and SlickEQ isn't already used as saturator),
-        # otherwise precise multi-band Persistent Q
+        # otherwise precise multi-band Persistent Q (always Persistent Q when a dynamic band is planned)
         has_slick = any(s.plugin_key == "slick_eq" for s in lead_stages)
-        if len(active_post_bands) <= 2 and not has_slick and all(b_["band"] in ("chest_prox", "presence", "air") for b_ in active_post_bands):
+        if (
+            not dynamic_bands
+            and len(active_post_bands) <= 2
+            and not has_slick
+            and all(b_["band"] in ("chest_prox", "presence", "air") for b_ in active_post_bands)
+        ):
             eq_plug = "slick_eq"
         else:
             eq_plug = "persistent_q"
         desc = ", ".join(f"{b_['band']}({b_['freq_hz']:.0f}Hz)={b_['gain_db']:+.1f}dB" for b_ in active_post_bands)
+        if dynamic_bands:
+            dyn_desc = "dyn[" + ", ".join(f"{d['kind']}@{d['freq_hz']:.0f}Hz" for d in dynamic_bands) + "]"
+            desc = f"{desc}, {dyn_desc}" if desc else dyn_desc
         reason = f"双方向トーン整合 (mic={v.mic_character}, オケ傾斜={b.spectral_tilt_db_per_oct:+.1f}dB/oct): {desc}"
+        post_params: dict[str, Any] = {"bands": active_post_bands}
+        if dynamic_bands:
+            post_params["dynamic_bands"] = dynamic_bands
+        if fallback_lowmid_static:
+            post_params["fallback_lowmid_static"] = fallback_lowmid_static
         lead_stages.append(
             PluginStageSpec(
                 slot_id="post_eq",
@@ -438,7 +536,7 @@ def build_chain_plan(
                 plugin_key=eq_plug,
                 channel=CH_LEAD,
                 reason=reason,
-                params={"bands": active_post_bands},
+                params=post_params,
             )
         )
         summary.append(f"[Post-EQ] {eq_plug} 採用: {desc}")

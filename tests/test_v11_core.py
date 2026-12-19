@@ -534,3 +534,280 @@ def test_stage3_f0_adaptive_hpf_and_legacy_reversibility() -> None:
         assert st.params["hpf_hz"] in (85.0, 100.0)
         assert st.params["hpf_slope"] == 18.0
         assert "F0_p5=" not in st.reason
+
+
+_STAGE4_BASE: list = []
+
+
+def _stage4_diag(
+    *,
+    prox_dev: float = 0.0,
+    box_dev: float = 0.0,
+    onset_hf_p80: float = 0.0,
+    onset_bb_p80: float = 0.0,
+    mic: str = "boxy_roomy",
+    packing: float = 0.50,
+    tilt: float = -5.1,
+    crest: float = 13.0,
+):  # type: ignore[no-untyped-def]
+    from dataclasses import replace
+
+    if not _STAGE4_BASE:
+        sr = 44100
+        _STAGE4_BASE.append(diagnose_song(_synth_voice(sr, seed=4), _synth_backing(sr), sr, song_name="stage4", tempo_bpm=100.0))
+    base = _STAGE4_BASE[0]
+    ltass = dict(base.vocal.ltass_dev_db)
+    ltass.update({"chest_prox": prox_dev, "box_lowmid": box_dev, "sibilance_harsh": 0.0, "sub_rumble": -26.0})
+    vocal = replace(
+        base.vocal,
+        ltass_dev_db=ltass,
+        onset_ratio_hf_p80_db=onset_hf_p80,
+        onset_ratio_bb_p80_db=onset_bb_p80,
+        mic_character=mic,
+        resonance_severity_db=2.0,
+        resonance_peaks_hz=(),
+        crest_db=crest,
+        micro_dyn_p90_p10_db=5.0,
+        macro_swing_p95_p15_db=9.0,
+        f0_p5_hz=0.0,
+    )
+    backing = replace(base.backing, packing_density=packing, spectral_tilt_db_per_oct=tilt, backing_archetype="warm_band")
+    deltas = dict(base.tonal_target_delta_db)
+    deltas.update({"chest_prox": -2.0, "box_lowmid": -2.0, "presence": 0.0, "sibilance_harsh": 0.0, "air": 0.0})
+    return replace(base, vocal=vocal, backing=backing, tonal_target_delta_db=deltas)
+
+
+def _stage(plan, slot_id: str):  # type: ignore[no-untyped-def]
+    found = [s for s in plan.lead_stages if s.slot_id == slot_id]
+    return found[0] if found else None
+
+
+def test_stage4_planner_dynamic_bands_selection_caps_and_soothe_guard() -> None:
+    from mix_automation.v11.models import V11FeatureFlags
+
+    # Chest-dominant boom + strong HF onsets -> lowmid_boom (~262 Hz) then hf_onset (3600 Hz)
+    d = _stage4_diag(prox_dev=4.0, box_dev=2.0, onset_hf_p80=3.0)
+    plan = build_chain_plan(d, V11MacroIntent(), feature_flags=V11FeatureFlags())
+    post = _stage(plan, "post_eq")
+    assert post is not None and post.plugin_key == "persistent_q"
+    dyn = post.params["dynamic_bands"]
+    assert [b["kind"] for b in dyn] == ["lowmid_boom", "hf_onset"]
+    lm, hf = dyn
+    assert lm["freq_hz"] == 262.0 and lm["attack_ms"] == 14.0 and lm["release_ms"] == 120.0
+    assert lm["max_range_db"] == 2.25 and lm["target_top20_atten_db"] == 1.95
+    assert hf["freq_hz"] == 3600.0 and hf["attack_ms"] == 1.5 and hf["target_chain_onset_gain_hf_db"] == 0.5
+    # Static post-EQ low-mid cuts are handed over to the dynamic band
+    assert all(b["band"] not in ("chest_prox", "box_lowmid") for b in post.params["bands"])
+    assert "dyn[lowmid_boom@262Hz, hf_onset@3600Hz]" in post.reason
+    assert any("dyn[lowmid_boom@262Hz" in s for s in plan.summary_lines)
+    # Soothe2 keeps off the dynamic low-mid band
+    soothe = _stage(plan, "pre_soothe")
+    assert soothe is not None and soothe.params["focus_lo_hz"] == 600.0
+
+    # Box-dominant boom -> 420 Hz, total cut capped at 6.5 dB including the 3.5 dB pre-EQ cut
+    d_box = _stage4_diag(prox_dev=0.0, box_dev=9.0)
+    flags_lm = V11FeatureFlags(dynamic_onset_tamer=False)
+    post_box = _stage(build_chain_plan(d_box, V11MacroIntent(), feature_flags=flags_lm), "post_eq")
+    assert post_box is not None
+    (lm_box,) = post_box.params["dynamic_bands"]
+    assert lm_box["freq_hz"] == 420.0
+    assert lm_box["max_range_db"] == 3.0
+    assert lm_box["target_top20_atten_db"] == 2.7
+
+    # Upper-mid Soothe2 overlap -> depth relaxed to 80%
+    d_bright = _stage4_diag(onset_hf_p80=3.0, mic="bright_harsh")
+    s_on = _stage(build_chain_plan(d_bright, V11MacroIntent(), feature_flags=V11FeatureFlags()), "pre_soothe")
+    s_off = _stage(
+        build_chain_plan(d_bright, V11MacroIntent(), feature_flags=V11FeatureFlags(dynamic_onset_tamer=False)),
+        "pre_soothe",
+    )
+    assert s_on is not None and s_off is not None
+    assert s_on.params["focus_lo_hz"] == 1800.0
+    assert s_on.params["depth"] == round(s_off.params["depth"] * 0.80, 2)
+
+    # No low-mid excess and onset tamer off -> no dynamic bands, no dynamic_bands key
+    d_clean = _stage4_diag(prox_dev=1.0, box_dev=1.0, onset_hf_p80=3.0)
+    plan_clean = build_chain_plan(d_clean, V11MacroIntent(), feature_flags=V11FeatureFlags(dynamic_onset_tamer=False))
+    post_clean = _stage(plan_clean, "post_eq")
+    assert post_clean is None or "dynamic_bands" not in post_clean.params
+
+
+def test_stage4_comp1_attack_uses_bb_onset_ratio_when_enabled() -> None:
+    from mix_automation.v11.models import V11FeatureFlags
+
+    for bb, crest in ((0.5, 13.0), (4.0, 13.0), (9.0, 16.0)):
+        d = _stage4_diag(onset_bb_p80=bb, crest=crest, packing=0.50)
+        plan_new = build_chain_plan(d, V11MacroIntent(), feature_flags=V11FeatureFlags())
+        plan_old = build_chain_plan(d, V11MacroIntent(), feature_flags=V11FeatureFlags(onset_based_comp1_attack=False))
+        assert plan_new.comp_stage_count == 2 and plan_old.comp_stage_count == 2
+        c_new = _stage(plan_new, "comp_1")
+        c_old = _stage(plan_old, "comp_1")
+        assert c_new is not None and c_old is not None
+        exp_new = round(float(np.clip(4.5 - 0.65 * max(0.0, bb - 1.0), 1.2, 4.5)), 1)
+        exp_old = round(float(np.clip(5.0 - 0.35 * max(0.0, crest - 11.0), 1.0, 5.0)), 1)
+        assert c_new.params["attack_ms"] == exp_new
+        assert c_old.params["attack_ms"] == exp_old
+        assert 1.2 <= c_new.params["attack_ms"] <= 4.5
+    assert _stage(build_chain_plan(_stage4_diag(onset_bb_p80=9.0), V11MacroIntent()), "comp_1").params["attack_ms"] == 1.2
+
+
+def test_stage4_legacy_flags_disable_all_stage4_changes() -> None:
+    from mix_automation.v11.models import V11FeatureFlags
+
+    legacy = V11FeatureFlags.legacy_v11_0()
+    stage4_off = V11FeatureFlags(dynamic_onset_tamer=False, dynamic_lowmid_tamer=False, onset_based_comp1_attack=False)
+    for mic in ("boxy_roomy", "bright_harsh"):
+        d = _stage4_diag(prox_dev=4.0, box_dev=4.0, onset_hf_p80=3.5, onset_bb_p80=6.0, mic=mic)
+        p_leg = build_chain_plan(d, V11MacroIntent(), feature_flags=legacy)
+        p_off = build_chain_plan(d, V11MacroIntent(), feature_flags=stage4_off)
+        p_new = build_chain_plan(d, V11MacroIntent(), feature_flags=V11FeatureFlags())
+
+        post_leg = _stage(p_leg, "post_eq")
+        assert post_leg is not None
+        assert "dynamic_bands" not in post_leg.params and "dyn[" not in post_leg.reason
+        # Old double-cut subtraction (x0.35) is kept: static low-mid cuts stay on the post-EQ
+        g = {b["band"]: b["gain_db"] for b in post_leg.params["bands"]}
+        assert g.get("chest_prox", 0.0) < 0.0 and g.get("box_lowmid", 0.0) < 0.0
+        soothe_leg = _stage(p_leg, "pre_soothe")
+        assert soothe_leg is not None
+        assert soothe_leg.params["focus_lo_hz"] == (1800.0 if mic == "bright_harsh" else 450.0)
+        assert "分担" not in soothe_leg.reason
+        exp_atk = round(float(np.clip(5.0 - 0.35 * max(0.0, d.vocal.crest_db - 11.0), 1.0, 5.0)), 1)
+        assert _stage(p_leg, "comp_1").params["attack_ms"] == exp_atk
+
+        # The Stage-4 flags alone fully restore every Stage-4-affected stage
+        for slot in ("pre_soothe", "comp_1", "comp_2", "saturation", "post_eq", "post_deess"):
+            a, b_ = _stage(p_off, slot), _stage(p_leg, slot)
+            assert (a is None) == (b_ is None)
+            if a is not None:
+                assert (a.plugin_key, a.params, a.reason) == (b_.plugin_key, b_.params, b_.reason)
+        # ...while the default flags actually change them
+        assert "dynamic_bands" in _stage(p_new, "post_eq").params
+
+
+def test_stage4_dynamic_calibration_and_slot_reset_with_mock_pq() -> None:
+    """Verify _configure_persistent_q_bands slot reset and _calibrate_post_eq_dynamic_bands guards."""
+    from mix_automation.v11.dsp_core import (
+        _calibrate_post_eq_dynamic_bands,
+        _configure_persistent_q_bands,
+    )
+
+    class _FakeParam:
+        def __init__(self, vv=None):  # type: ignore[no-untyped-def]
+            self.valid_values = vv
+
+    class _MockPQ:
+        def __init__(self, *, noop_mode: bool = False) -> None:
+            self._noop = noop_mode
+            self.parameters: dict[str, _FakeParam] = {"bypass": _FakeParam([False, True]), "mix": _FakeParam()}
+            self._vals: dict[str, object] = {"bypass": False, "mix": 100.0}
+            for i in range(1, 19):
+                for suf, default in (
+                    ("enabled", False),
+                    ("dynamic", False),
+                    ("spectral", False),
+                    ("type", "Peaking"),
+                    ("frequency", 1000.0),
+                    ("gain", 0.0),
+                    ("q", 1.0),
+                    ("slope", 18.0),
+                    ("threshold", -20.0),
+                    ("dynamic_range", 0.0),
+                    ("ratio", 2.0),
+                    ("knee", 6.0),
+                    ("attack", 10.0),
+                    ("release", 100.0),
+                ):
+                    k = f"band_{i}_{suf}"
+                    self.parameters[k] = _FakeParam([False, True] if isinstance(default, bool) else None)
+                    self._vals[k] = default
+
+        def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
+            if name in self._vals:
+                return self._vals[name]
+            raise AttributeError(name)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name.startswith("_") or name == "parameters":
+                super().__setattr__(name, value)
+            else:
+                self._vals[name] = value
+
+        def __call__(self, audio: np.ndarray, sr: int, reset: bool = True) -> np.ndarray:
+            arr = np.asarray(audio, dtype=np.float32)
+            if self._noop:
+                return arr.copy()
+            # Simple band-selective downward dynamic attenuation simulation for active dynamic bands
+            out = arr.astype(np.float64).copy()
+            for i in range(1, 17):
+                if not (self._vals[f"band_{i}_enabled"] and self._vals[f"band_{i}_dynamic"]):
+                    continue
+                fc = float(self._vals[f"band_{i}_frequency"])
+                rng_db = float(self._vals[f"band_{i}_dynamic_range"])
+                thr_db = float(self._vals[f"band_{i}_threshold"])
+                if rng_db < 0.2:
+                    continue
+                lo = max(60.0, fc / 1.45)
+                hi = min(0.45 * sr, fc * 1.45)
+                sos = signal.butter(2, [lo, hi], btype="bandpass", fs=sr, output="sos")
+                for ch in range(out.shape[0]):
+                    band_sig = signal.sosfiltfilt(sos, out[ch])
+                    win = max(16, round(sr * 0.02))
+                    sq = np.convolve(band_sig**2, np.ones(win) / win, mode="same")
+                    lvl_db = 10.0 * np.log10(np.maximum(sq, 1e-12))
+                    over = np.maximum(lvl_db - thr_db, 0.0)
+                    gr = np.minimum(over * 0.7, rng_db)
+                    out[ch] = (out[ch] - band_sig) + band_sig * (10.0 ** (-gr / 20.0))
+            return out.astype(np.float32)
+
+    # 1. Slot assignment & stale state reset
+    plug = _MockPQ()
+    plug.band_5_enabled = True
+    plug.band_5_dynamic = True
+    _configure_persistent_q_bands(
+        plug,
+        hpf_hz=None,
+        bands=[{"band": "presence", "freq_hz": 2600.0, "gain_db": 1.2, "q": 1.0}],
+        dynamic_bands=[
+            {"freq_hz": 280.0, "q": 1.35, "threshold_db": -28.0, "dynamic_range_db": 3.0, "attack_ms": 14.0, "release_ms": 120.0}
+        ],
+    )
+    assert plug.band_1_enabled is True and plug.band_1_dynamic is False and plug.band_1_frequency == 2600.0
+    assert plug.band_2_enabled is True and plug.band_2_dynamic is True and plug.band_2_frequency == 280.0
+    assert plug.band_5_enabled is False and plug.band_5_dynamic is False
+
+    # 2. When plugin provides zero improvement (noop), dynamic low-mid is dropped AND fallback static is restored
+    sr = 44100
+    v = _synth_voice(sr, dur_s=4.0, dynamic_swing_db=4.0)
+    plug_noop = _MockPQ(noop_mode=True)
+    fallback = [{"band": "chest_prox", "freq_hz": 190.0, "gain_db": -1.2, "q": 1.1}]
+    _y, dyn_log = _calibrate_post_eq_dynamic_bands(
+        plug_noop,
+        v,
+        v,
+        sr,
+        static_bands=[],
+        dyn_specs=[
+            {
+                "kind": "lowmid_boom",
+                "freq_hz": 260.0,
+                "q": 1.35,
+                "attack_ms": 14.0,
+                "release_ms": 120.0,
+                "ratio": 2.8,
+                "knee_db": 8.0,
+                "max_range_db": 3.0,
+                "target_top20_atten_db": 2.0,
+                "max_bottom50_atten_db": 0.5,
+            }
+        ],
+        fallback_lowmid_static=fallback,
+    )
+    assert len(dyn_log) == 1
+    assert dyn_log[0]["applied"] is False
+    assert dyn_log[0]["dropped_reason"] == "no_safe_improvement"
+    assert dyn_log[0].get("restored_fallback_static") is True
+    # Restored static cut is configured onto band_1, and no dynamic band remains active
+    assert plug_noop.band_1_enabled is True and plug_noop.band_1_dynamic is False
+    assert plug_noop.band_1_frequency == 190.0 and plug_noop.band_1_gain == -1.2
+    assert plug_noop.band_2_enabled is False
