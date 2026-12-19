@@ -869,6 +869,7 @@ def execute_v11_chain(
         target_mid_margin_db=plan.target_mid_margin_db,
         target_micro_dyn_db=plan.target_output_micro_dyn_db,
         backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
+        compute_extensions=False,
     )
     # Place base bus gain using joint perceptual K-LUFS + mid-band masking anchor
     # so bass-heavy dense tracks (e.g. rock walls) and mid-balanced tracks land at the
@@ -889,6 +890,7 @@ def execute_v11_chain(
         target_mid_margin_db=plan.target_mid_margin_db,
         target_micro_dyn_db=plan.target_output_micro_dyn_db,
         backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
+        compute_extensions=False,
     )
     hop_s = 0.050
     # Compute 50ms vocal-active mask so silent/breakdown gaps NEVER drag automation median down!
@@ -930,7 +932,11 @@ def execute_v11_chain(
 
     mix_sum = (inst_final.astype(np.float64) + vocal_final.astype(np.float64)).astype(np.float32)
 
-    # Final distance telemetry on the real rendered mix
+    # Final distance telemetry on the real rendered mix.
+    # The 2nd positional dry arg stays as before (legacy spatial_dryness_db compatibility); Stage 1
+    # direct dry/wet measurements use the placed + automated dry and the pre-bus FX return.
+    n_meas = min(lead_dry.size, fx_sum.shape[1], auto_samp_db.size)
+    meas_gain = 10.0 ** ((base_place_db + auto_samp_db[:n_meas]) / 20.0)
     final_tel, _ = measure_perceived_distance(
         vocal_final,
         lead_dry * (10.0 ** (base_place_db / 20.0)),
@@ -941,6 +947,9 @@ def execute_v11_chain(
         target_micro_dyn_db=plan.target_output_micro_dyn_db,
         backing_diffuse_ratio=diag.backing.diffuse_energy_ratio,
         automation_curve_db=auto_frames_db,
+        fx_wet_stereo=fx_sum[:, :n_meas] * meas_gain[None, :],
+        raw_vocal_mono=v_raw,
+        direct_dry_mono=lead_dry[:n_meas].astype(np.float64) * meas_gain,
     )
 
     # Transparent Master Glue & True Peak Limiter

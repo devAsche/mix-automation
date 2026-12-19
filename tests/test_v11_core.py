@@ -269,3 +269,144 @@ def test_chorus_only_partial_recording_selects_sung_span_and_rejects_noise_floor
     s0, s1 = select_representative_slice(vocal, inst, sr, slice_dur_s=36.0)
     assert 46.0 <= s0 <= 51.0, f"Slice must start right before chorus at 50s, got {s0}..{s1}"
     assert 69.0 <= s1 <= 75.0, f"Slice must cover entire chorus ending at 70s, got {s0}..{s1}"
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: measurement-foundation extensions (no audio-processing changes)
+# ---------------------------------------------------------------------------
+
+
+def _synth_onset_notes(
+    sr: int = 44100,
+    *,
+    burst_amp: float = 0.3,
+    n_notes: int = 8,
+    period_s: float = 0.5,
+    f0: float = 220.0,
+    seed: int = 3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Decaying harmonic notes, each with a short HF-rich noise burst at its onset."""
+    rng = np.random.default_rng(seed)
+    n = int(sr * (n_notes * period_s + 0.5))
+    x = np.zeros(n, dtype=np.float64)
+    onsets = 0.25 + period_s * np.arange(n_notes)
+    burst_n = int(0.015 * sr)
+    burst = rng.standard_normal(burst_n) * np.hanning(2 * burst_n)[burst_n:]
+    tn = np.arange(int(period_s * sr), dtype=np.float64) / sr
+    note = np.zeros_like(tn)
+    for k in range(1, 21):
+        note += np.sin(2.0 * np.pi * f0 * k * tn) / k
+    note *= np.exp(-tn / 0.35)
+    for t0 in onsets:
+        i0 = round(t0 * sr)
+        x[i0 : i0 + tn.size] += 0.2 * note
+        x[i0 : i0 + burst_n] += burst_amp * burst
+    x += 1e-4 * rng.standard_normal(n)
+    return x, onsets
+
+
+def test_stage1_onset_ratios_monotonic_and_scale_invariant() -> None:
+    from mix_automation.v11.analyzer import measure_onset_ratios
+
+    sr = 44100
+    hf_vals, bb_vals = [], []
+    for amp in (0.05, 0.2, 0.8):
+        x, onsets = _synth_onset_notes(sr, burst_amp=amp)
+        r = measure_onset_ratios(x, sr, onsets)
+        hf_vals.append(r["hf_med_db"])
+        bb_vals.append(r["bb_med_db"])
+        for g_db in (-12.0, 12.0):
+            r_g = measure_onset_ratios(x * 10.0 ** (g_db / 20.0), sr, onsets)
+            for key in ("hf_med_db", "hf_p80_db", "bb_med_db", "bb_p80_db"):
+                assert abs(r_g[key] - r[key]) <= 0.02, (amp, g_db, key)
+    assert hf_vals[0] < hf_vals[1] < hf_vals[2], hf_vals
+    assert bb_vals[0] < bb_vals[1] < bb_vals[2], bb_vals
+
+    # Too few onsets / out-of-range windows -> safe zeros
+    x, onsets = _synth_onset_notes(sr)
+    z = measure_onset_ratios(x, sr, onsets[:1])
+    assert z["hf_med_db"] == 0.0 and z["bb_med_db"] == 0.0
+    z2 = measure_onset_ratios(x, sr, np.array([-1.0, x.size / sr + 1.0]))
+    assert z2["hf_med_db"] == 0.0 and z2["bb_med_db"] == 0.0
+
+
+def test_stage1_latency_alignment_and_chain_onset_gain() -> None:
+    from mix_automation.v11.analyzer import (
+        align_signal_lag,
+        detect_vocal_onsets,
+        measure_onset_ratios,
+        shift_aligned,
+    )
+
+    sr = 44100
+    raw, _ = _synth_onset_notes(sr, burst_amp=0.05)
+    lat = round(0.012 * sr)
+    proc = 1.7 * np.concatenate([np.zeros(lat), raw[:-lat]])
+
+    assert align_signal_lag(raw, proc, sr) == lat
+    assert align_signal_lag(proc, raw, sr) == -lat
+    assert np.allclose(shift_aligned(proc, lat)[: raw.size - lat], 1.7 * raw[: raw.size - lat])
+
+    onsets = detect_vocal_onsets(raw, sr)
+    assert onsets.size >= 4
+
+    # Unaligned measurement would be clearly biased by the latency ...
+    naive_gap = abs(measure_onset_ratios(proc, sr, onsets)["hf_med_db"] - measure_onset_ratios(raw, sr, onsets)["hf_med_db"])
+    assert naive_gap > 1.0
+
+    # ... but the chain onset gain of a pure (gain + latency) chain is ~0 after alignment
+    inst = 0.01 * np.random.default_rng(5).standard_normal((2, raw.size))
+    vw = np.stack([proc, proc], axis=0)
+    tel, _ = measure_perceived_distance(vw, proc, inst, sr, raw_vocal_mono=raw)
+    assert abs(tel.chain_onset_gain_hf_db) <= 0.3
+    assert abs(tel.chain_onset_gain_bb_db) <= 0.3
+    assert tel.onset_ratio_hf_db != 0.0
+
+
+def test_stage1_f0_p5_estimation_accuracy() -> None:
+    from mix_automation.v11.analyzer import estimate_vocal_f0_p5
+
+    sr = 44100
+    t = np.arange(int(sr * 3.0), dtype=np.float64) / sr
+    for f0 in (130.0, 260.0):
+        sig = np.zeros_like(t)
+        for k in range(1, 40):
+            if f0 * k > 5000.0:
+                break
+            sig += np.sin(2.0 * np.pi * f0 * k * t + 0.3 * k) / k**1.2
+        sig *= 0.55 + 0.45 * np.maximum(0.0, np.sin(2.0 * np.pi * 2.5 * t))
+        sig = 0.2 * sig / np.max(np.abs(sig))
+        est = estimate_vocal_f0_p5(sig, sr)
+        assert abs(est - f0) / f0 <= 0.06, (f0, est)
+
+    assert estimate_vocal_f0_p5(np.zeros(sr), sr) == 0.0
+
+
+def test_stage1_direct_fx_wet_active_and_gap_separation() -> None:
+    sr = 44100
+    rng = np.random.default_rng(11)
+    n = int(sr * 5.0)
+    t = np.arange(n, dtype=np.float64) / sr
+    sung = ((t >= 0.0) & (t < 1.0)) | ((t >= 2.0) & (t < 3.0)) | ((t >= 4.0) & (t < 5.0))
+    dry = np.where(sung, 0.2 * np.sin(2.0 * np.pi * 220.0 * t), 0.0)
+    p_dry_act = float(np.mean(dry[sung] ** 2))
+
+    act_db, gap_db = -10.0, -25.0
+    wet_lvl = np.where(sung, 10.0 ** (act_db / 20.0), 10.0 ** (gap_db / 20.0)) * np.sqrt(p_dry_act)
+    wet = rng.standard_normal((2, n)) * wet_lvl[None, :]
+    vw = np.stack([dry, dry], axis=0) + wet
+    inst = 0.01 * rng.standard_normal((2, n))
+
+    tel_legacy, fwd_legacy = measure_perceived_distance(vw, dry, inst, sr, backing_diffuse_ratio=0.25)
+    tel, fwd = measure_perceived_distance(vw, dry, inst, sr, backing_diffuse_ratio=0.25, fx_wet_stereo=wet)
+
+    assert abs(tel.wet_ratio_active_db - act_db) <= 0.5, tel.wet_ratio_active_db
+    assert abs(tel.wet_ratio_gap_db - gap_db) <= 0.5, tel.wet_ratio_gap_db
+    target = 0.08 + 0.45 * 0.25
+    expected_dry = 10.0 * np.log10(target / (10.0 ** (act_db / 10.0) / (1.0 + 10.0 ** (act_db / 10.0))))
+    assert abs(tel.spatial_dryness_direct_db - expected_dry) <= 0.5
+
+    # Legacy cues and the forwardness trajectory are untouched by the new optional inputs
+    for key in ("mid_margin_db", "hf_forward_db", "micro_instability_db", "spatial_dryness_db", "composite_distance_score"):
+        assert getattr(tel, key) == getattr(tel_legacy, key), key
+    assert np.array_equal(fwd, fwd_legacy)

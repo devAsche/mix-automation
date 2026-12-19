@@ -128,6 +128,14 @@ class VocalDiagnosis:
     resonance_peaks_hz: tuple[tuple[float, float], ...]  # (freq_hz, prominence_db)
     mic_character: str                   # "dark_muffled" | "neutral" | "bright_harsh" | "boxy_roomy"
     harmonic_density: float              # 0..1 spectral richness / natural grit of the voice
+    # --- Stage 1 measurement extensions (optional; defaults keep old construction / JSON compatible) ---
+    f0_p5_hz: float = 0.0                # Lower 5th-percentile F0 on voiced vowel frames (0 = not measured)
+    onset_ratio_hf_db: float = 0.0       # Median 2-8 kHz onset/vowel-body energy ratio (dB)
+    onset_ratio_hf_p80_db: float = 0.0   # P80 of the same HF onset ratio (dB)
+    onset_ratio_bb_db: float = 0.0       # Median K-weighted broadband onset/vowel-body ratio (dB)
+    onset_ratio_bb_p80_db: float = 0.0   # P80 of the same broadband onset ratio (dB)
+    # VOCAL_BANDS relative dB vs vowel-frame 300-3000 Hz summed power (= 0 dB)
+    broadband_ref_band_rel_db: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -249,6 +257,14 @@ class DistanceTelemetry:
     automation_min_db: float
     automation_max_db: float
     cue_weights: DistanceCueWeights
+    # --- Stage 1 measurement extensions (optional; diagnostic only, not used by the score) ---
+    onset_ratio_hf_db: float = 0.0       # Processed-dry median HF onset/body ratio (dB)
+    onset_ratio_bb_db: float = 0.0       # Processed-dry median broadband onset/body ratio (dB)
+    chain_onset_gain_hf_db: float = 0.0  # Processed - raw HF onset ratio (latency-aligned)
+    chain_onset_gain_bb_db: float = 0.0  # Processed - raw broadband onset ratio (latency-aligned)
+    wet_ratio_active_db: float = 0.0     # 10log10(E_wet / E_dry) on singing-active samples
+    wet_ratio_gap_db: float = 0.0        # 10log10(E_wet_gap / E_dry_active) on rests / gaps
+    spatial_dryness_direct_db: float = 0.0  # Direct-measured counterpart of spatial_dryness_db
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
