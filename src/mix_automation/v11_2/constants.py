@@ -171,6 +171,10 @@ DUCK_THRESHOLD_SEARCH_DB = _reg(
     "DUCK_THRESHOLD_SEARCH_DB", (-60.0, 0.0), "E", "dBFS", "threshold bracket of the duck calibration (S1 Compressor range)"
 )
 
+WIDTH_CALIB_ITERS = _reg(
+    "WIDTH_CALIB_ITERS", 12.0, "E", "-", "bisection steps of the harmony widener level (48 dB range -> 0.01 dB)"
+)
+
 ASHMAN_D_MIN = _reg(
     "ASHMAN_D_MIN", 2.0, "P", "-",
     "two groups are cleanly separated when Ashman's D = sqrt(2)|mu1-mu0|/sqrt(s0^2+s1^2) > 2 (Ashman et al. 1994)",
@@ -231,6 +235,9 @@ DERIVATIONS: dict[str, str] = {
     "harmony_lane_fader_db": "Lead active loudness as heard (Lead channel x automation x Vocal Bus fader) + "
     "HARMONY_REL_LEAD_DB / OCTAVE_REL_LEAD_DB - the lane's own active loudness after the pan law, capped at "
     "S1_FADER_MAX_DB (harmony.lane_fader_db)",
+    "harmony_width_level_db": "widest doubler voice level on the Harmony Wide bus whose mono fold-down loses at "
+    "most JND_LEVEL_DB (harmony.solve_mono_safe_width); octave-below lanes stay on the centre bus",
+    "harmony_lane_hpf_hz": "hpf_cutoff_jnd on each lane's own F0 track (harmony.lane_hpf_hz)",
 }
 
 TRIVIAL_LITERALS: frozenset[float] = frozenset({0.0, 1.0, 2.0, 0.5, 10.0, 20.0, -1.0})

@@ -15,6 +15,8 @@ Sign conventions (pre-registered in docs/V11_2_M0_METRICS.md):
   K  consonant-attack HF (>= f_sib_lo) relative to the vowel nuclei,
      processed - raw. Registered after the M4 / M4.1 blind tests, where the
      version with more K won all 5 decisive comparisons                   higher = clearer, nearer
+     k_raw_db: the same ratio on the unprocessed take (a property of the performance: low for a
+     murmured take), so k_raw_db + k_att_hf_db is the consonant prominence as heard
   H  envelope hold from the nucleus peak into the syllable tail (P50-P10)   lower  = denser
   X  low-mid SNR minus intelligibility-core SNR                             lower  = less boomy
   S  sibilant excess over the singer's own HF and the backing HF            lower  = less harsh
@@ -72,6 +74,7 @@ class PerceptualMetrics:
     o_hf_db: float
     o_adapt_mu: float
     k_att_hf_db: float
+    k_raw_db: float
     h_db: float
     h_delta_db: float
     x_db: float
@@ -281,6 +284,7 @@ def measure_perceptual_detailed(
 
     # --- K: consonant-attack HF relative to vowel nuclei, processed vs raw ---
     k_att = NAN
+    k_raw = NAN
     if er is not None and nuc_all and att_all:
         fr_n = np.unique(np.concatenate(nuc_all))
         fr_a = np.unique(np.concatenate(att_all))
@@ -289,7 +293,8 @@ def measure_perceptual_detailed(
         def _k(e: np.ndarray) -> float:
             return float(to_db(np.mean(np.sum(e[hfk][:, fr_a], axis=0))) - to_db(np.mean(np.sum(e[:, fr_n], axis=0))))
 
-        k_att = _k(ev) - _k(er)
+        k_raw = _k(er)
+        k_att = _k(ev) - k_raw
 
     # --- S: sibilant excess over own voiced HF (P90) and over the backing HF at that moment ---
     s_db = NAN
@@ -378,6 +383,7 @@ def measure_perceptual_detailed(
         o_hf_db=_med(o_hf),
         o_adapt_mu=o_adapt,
         k_att_hf_db=k_att,
+        k_raw_db=k_raw,
         h_db=_med(h_s),
         h_delta_db=(_med(h_s) - _med(h_r)) if h_r else NAN,
         x_db=x_db,

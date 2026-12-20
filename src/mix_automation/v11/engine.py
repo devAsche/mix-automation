@@ -261,7 +261,7 @@ def _export_v11_studio_one_song(
     collector: PresetCollector,
     *,
     backup_wav: Path | None = None,
-    harmony_wavs: list[tuple[HarmonyLane, Path, float]] | None = None,
+    harmony_wavs: list[tuple[HarmonyLane, Path, dict[str, Any]]] | None = None,
 ) -> tuple[Path, list[str]]:
     """Export the exact dynamically selected v11 VST3 chain to a live PreSonus Studio One 5.5 `.song`."""
     uid_vbus = v8_s1._uid()
@@ -390,29 +390,33 @@ def _export_v11_studio_one_song(
     ]
     harmony_tracks: list[LiveTrackSpec] = []
     if harmony_wavs:
-        # Harmony lanes: fader-only tracks (centre pan, no inserts) -> Harmony Bus -> Main, as rendered
-        uid_hbus = v8_s1._uid()
-        group_buses.append(
-            BusChannelSpec(
-                kind="AudioGroupChannel",
-                uid=uid_hbus,
-                label="Harmony Bus",
-                color="FF9966CC",
-                dest_uid=v8_s1.MASTER_UID,
-                dest_label=v8_s1.MASTER_LABEL,
+        # Harmony lanes -> their group bus (Harmony Bus, or Harmony Center / Harmony Wide) -> Main, as rendered
+        bus_uid: dict[str, str] = {}
+        for bus_label in dict.fromkeys(str(h["bus"]) for _l, _w, h in harmony_wavs):
+            bus_uid[bus_label] = v8_s1._uid()
+            group_buses.append(
+                BusChannelSpec(
+                    kind="AudioGroupChannel",
+                    uid=bus_uid[bus_label],
+                    label=bus_label,
+                    color="FF9966CC",
+                    dest_uid=v8_s1.MASTER_UID,
+                    dest_label=v8_s1.MASTER_LABEL,
+                    inserts=_inserts_for(bus_label),
+                )
             )
-        )
         harmony_tracks = [
             LiveTrackSpec(
-                name=f"Harm {lane.name}",
+                name=lane.track_name,
                 wav=wav,
                 color="FFBB88DD",
                 stereo=lane.stereo,
-                gain_db=fader_db,
-                dest_uid=uid_hbus,
-                dest_label="Harmony Bus",
+                gain_db=float(h["fader_db"]),
+                dest_uid=bus_uid[str(h["bus"])],
+                dest_label=str(h["bus"]),
+                inserts=_inserts_for(lane.track_name),
             )
-            for lane, wav, fader_db in harmony_wavs
+            for lane, wav, h in harmony_wavs
         ]
 
     tracks = [
@@ -493,6 +497,7 @@ def run_v11_song(
     precomputed_diag: SongDiagnosis | None = None,
     feature_flags: V11FeatureFlags | None = None,
     ride_strength: float | None = None,
+    harmony_level_offset_db: float = 0.0,
 ) -> V11RenderResult:
     """Run the full v11 pipeline (or fast representative slice) for a song directory."""
     t0 = time.perf_counter()
@@ -549,6 +554,7 @@ def run_v11_song(
         pool=pool,
         collector=collector,
         harmony_lanes=lanes,
+        harmony_level_offset_db=harmony_level_offset_db,
     )
     prof.records.append(("execute_chain", time.perf_counter() - t_exec))
 
@@ -558,6 +564,8 @@ def run_v11_song(
     sf.write(mix_wav, render_out["master"].T, sr, subtype="PCM_24")
     sf.write(mix14_wav, render_out["master_14lufs"].T, sr, subtype="PCM_24")
     sf.write(vbus_wav, render_out["vocal_bus"].T, sr, subtype="PCM_24")
+    if render_out.get("harmony_bus") is not None:
+        sf.write(out_dir / f"{song_name}_v11_harmony_bus.wav", render_out["harmony_bus"].T, sr, subtype="PCM_24")
 
     # Save readable Japanese diagnosis & chain selection rationale
     plan_md_path = out_dir / "diagnosis_and_chain.md"
@@ -581,12 +589,12 @@ def run_v11_song(
             sf.write(backup_wav, staged, sr, subtype="PCM_24")
             (out_dir / "ride.json").write_text(json.dumps(render_out["ride"], ensure_ascii=False, indent=1), encoding="utf-8")
         sf.write(inst_raw_wav, inst_in.T.astype(np.float32), sr, subtype="PCM_24")
-        fader_by_name = {h["name"]: float(h["fader_db"]) for h in render_out.get("harmony") or []}
-        harmony_wavs: list[tuple[HarmonyLane, Path, float]] = []
-        for i, lane in enumerate(ln for ln in lanes if ln.name in fader_by_name):
+        meta_by_name = {h["name"]: h for h in render_out.get("harmony") or []}
+        harmony_wavs: list[tuple[HarmonyLane, Path, dict[str, Any]]] = []
+        for i, lane in enumerate(ln for ln in lanes if ln.name in meta_by_name):
             h_wav = stems_dir / f"Harmony_{i + 1:02d}.wav"
             sf.write(h_wav, lane.audio.T.astype(np.float32), sr, subtype="PCM_24")
-            harmony_wavs.append((lane, h_wav, fader_by_name[lane.name]))
+            harmony_wavs.append((lane, h_wav, meta_by_name[lane.name]))
         song_path, s1_issues = _export_v11_studio_one_song(
             out_dir,
             song_name,

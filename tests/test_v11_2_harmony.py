@@ -9,7 +9,16 @@ import soundfile as sf
 
 from mix_automation.v11.models import V11FeatureFlags
 from mix_automation.v11_2 import constants as K
-from mix_automation.v11_2.harmony import discover_harmony_lanes, lane_display_name, lane_fader_db
+from mix_automation.v11_2.harmony import (
+    GROUP_CENTER,
+    GROUP_WIDE,
+    discover_harmony_lanes,
+    lane_display_name,
+    lane_fader_db,
+    lane_group,
+    mono_sum_loss_db,
+    solve_mono_safe_width,
+)
 
 SR = 44100
 
@@ -65,3 +74,42 @@ def test_discover_lanes_roles_and_alignment(tmp_path: Path) -> None:
     assert all(ln.audio.shape[-1] == lead.size - 100 for ln in lanes)
     sl = by_name["choir"].sliced(10, 110)
     assert sl.audio.shape == (2, 100)
+
+
+def test_v11_2_harm_preset_adds_only_role_staging() -> None:
+    base = V11FeatureFlags.v11_2_base().to_dict()
+    harm = V11FeatureFlags.v11_2_harm().to_dict()
+    assert harm["harmony_role_staging"] and not base["harmony_role_staging"]
+    assert {k: v for k, v in harm.items() if k != "harmony_role_staging"} == {
+        k: v for k, v in base.items() if k != "harmony_role_staging"
+    }
+
+
+def test_octave_below_stays_centre_others_spread() -> None:
+    assert lane_group("sub_octave") == GROUP_CENTER
+    for role in ("super_octave", "upper_harm", "lower_harm", "harmony", "double", "choir"):
+        assert lane_group(role) == GROUP_WIDE
+
+
+def test_mono_sum_loss() -> None:
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal(SR)
+    assert abs(mono_sum_loss_db(np.stack([x, x]))) < 1e-9
+    assert abs(mono_sum_loss_db(np.stack([x, rng.standard_normal(SR)])) + 3.0) < 0.1
+    assert mono_sum_loss_db(np.stack([x, -0.9 * x])) < -10.0
+
+
+def test_width_is_widest_mono_safe_level() -> None:
+    rng = np.random.default_rng(1)
+    x, n1, n2 = (rng.standard_normal(SR // 2) for _ in range(3))
+
+    def render(level_db: float) -> np.ndarray:
+        g = 10 ** (level_db / 20)
+        return np.stack([x + g * n1, x + g * n2])
+
+    level, loss = solve_mono_safe_width(render, -48.0, 0.0)
+    assert -48.0 < level < 0.0
+    assert -K.JND_LEVEL_DB - 0.02 <= loss <= -K.JND_LEVEL_DB + 0.02
+    assert mono_sum_loss_db(render(level + 1.0)) < -K.JND_LEVEL_DB  # any wider fails the fold-down
+    level_hi, _ = solve_mono_safe_width(lambda _l: np.stack([x, x]), -48.0, 0.0)
+    assert level_hi == 0.0

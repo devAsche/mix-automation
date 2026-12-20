@@ -35,6 +35,11 @@ class HarmonyLane:
     def rel_lead_db(self) -> float:
         return float(K.OCTAVE_REL_LEAD_DB if self.role in OCTAVE_ROLES else K.HARMONY_REL_LEAD_DB)
 
+    @property
+    def track_name(self) -> str:
+        """Studio One track / preset-channel name of the lane."""
+        return f"Harm {self.name}"
+
     def sliced(self, i0: int, i1: int) -> HarmonyLane:
         return HarmonyLane(self.name, self.source, self.role, self.audio[..., i0:i1])
 
@@ -89,3 +94,71 @@ def lane_fader_db(lead_heard_lufs: float, lane_lufs: float, rel_lead_db: float) 
     """Fader that puts the lane ``rel_lead_db`` under the Lead; (gain, limited by the S1 fader maximum)."""
     want = lead_heard_lufs + rel_lead_db - lane_lufs
     return float(min(want, K.S1_FADER_MAX_DB)), bool(want > K.S1_FADER_MAX_DB)
+
+
+# ---------------------------------------------------------------------------------------------
+# Role staging (switch harmony_role_staging)
+# ---------------------------------------------------------------------------------------------
+# An octave below fuses with the lead's body: it stays at the centre with the lead. Every other
+# voice (interval harmonies, octave above, doubles, choirs) is spread so the lead keeps the centre.
+CENTER_ROLES = frozenset({"sub_octave"})
+GROUP_CENTER = "center"
+GROUP_WIDE = "wide"
+
+
+def lane_group(role: str) -> str:
+    return GROUP_CENTER if role in CENTER_ROLES else GROUP_WIDE
+
+
+def lane_hpf_hz(mono: np.ndarray, sr: int) -> float:
+    """HPF cutoff from the lane's own lowest notes (same JND rule as the lead); 0.0 = no F0 found."""
+    from mix_automation.v11.analyzer import estimate_vocal_f0_track
+    from mix_automation.v11_2.derive import hpf_cutoff_jnd
+
+    f0 = estimate_vocal_f0_track(
+        np.asarray(mono, dtype=np.float64),
+        sr,
+        fmin_hz=K.SINGING_F0_MIN_HZ,
+        fmax_hz=K.SINGING_F0_MAX_HZ,
+        yin_threshold=K.YIN_THRESHOLD,
+        min_periodicity=K.YIN_MIN_PERIODICITY,
+        win_s=K.YIN_WIN_S,
+        hop_s=K.YIN_HOP_S,
+    )
+    return float(hpf_cutoff_jnd(np.asarray(f0, dtype=np.float64)))
+
+
+def mono_sum_loss_db(st: np.ndarray) -> float:
+    """Level change of a stereo image folded to mono: 10 log10(E[(L+R)^2] / (2 (E[L^2] + E[R^2]))).
+
+    0 dB for a centred (fully correlated) image, -3 dB for fully decorrelated channels, < -3 dB for
+    anti-phase content.
+    """
+    a = np.asarray(st, dtype=np.float64)
+    num = float(np.mean((a[0] + a[1]) ** 2))
+    den = 2.0 * float(np.mean(a[0] ** 2) + np.mean(a[1] ** 2))
+    return 10.0 * float(np.log10(max(num, K.EPS_POWER) / max(den, K.EPS_POWER)))
+
+
+def solve_mono_safe_width(render, lo_db: float, hi_db: float) -> tuple[float, float]:  # type: ignore[no-untyped-def]
+    """Widest widener level (dB, in [lo_db, hi_db]) whose mono fold-down loses at most 1 JND.
+
+    ``render(level_db)`` returns the widened stereo calibration signal; its mono loss must fall
+    monotonically with the level. Returns (level_db, mono loss at that level).
+    """
+    floor = -K.JND_LEVEL_DB
+    loss_hi = mono_sum_loss_db(render(hi_db))
+    if loss_hi >= floor:
+        return hi_db, loss_hi
+    loss_lo = mono_sum_loss_db(render(lo_db))
+    if loss_lo < floor:
+        return lo_db, loss_lo
+    a, b, best = lo_db, hi_db, loss_lo
+    for _ in range(int(K.WIDTH_CALIB_ITERS)):
+        mid = 0.5 * (a + b)
+        loss = mono_sum_loss_db(render(mid))
+        if loss >= floor:
+            a, best = mid, loss
+        else:
+            b = mid
+    return a, best

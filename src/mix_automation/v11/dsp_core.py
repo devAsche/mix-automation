@@ -47,7 +47,15 @@ from mix_automation.v11.models import (
     SongDiagnosis,
 )
 from mix_automation.v11_2 import constants as K2
-from mix_automation.v11_2.harmony import HarmonyLane, lane_fader_db
+from mix_automation.v11_2.harmony import (
+    GROUP_WIDE,
+    HarmonyLane,
+    lane_fader_db,
+    lane_group,
+    lane_hpf_hz,
+    mono_sum_loss_db,
+    solve_mono_safe_width,
+)
 from mix_automation.v11_2.perceptual import hf_reduction_db, sibilance_frames
 from mix_automation.v11_2.ride import apply_ride, plan_syllable_ride
 from mix_automation.v11_2.twins import calibrate_duck_threshold, s1_compressor_twin
@@ -972,6 +980,140 @@ _MAKEUP_PARAM = {"waves_rcomp": "gain", "waves_c1": "makeup"}
 _S1_PAN_GAIN = float(10.0 ** (K2.S1_MONO_TO_STEREO_PAN_DB / 20.0))
 
 
+CH_HARMONY_BUS = "Harmony Bus"
+CH_HARMONY_CENTER = "Harmony Center"
+CH_HARMONY_WIDE = "Harmony Wide"
+HARMONY_BUS_FOR_GROUP = {"bus": CH_HARMONY_BUS, "center": CH_HARMONY_CENTER, GROUP_WIDE: CH_HARMONY_WIDE}
+_WIDENER_KEY = "waves_doubler2"
+_WIDENER_VOICE_RANGE_DB = (-48.0, 0.0)  # Doubler2 voice gain parameter range
+
+
+def _configure_widener(plug: Any, voice_db: float) -> None:
+    """Doubler2 as a pure widener: dry at the centre, two detuned / delayed voices at +-45 deg (factory
+    layout), no EQ colour, no feedback, no modulation (deterministic, so Studio One renders the same)."""
+    for k, v in (
+        ("bypass", False),
+        ("master_gain", 0.0),
+        ("direct_gain", 0.0),
+        ("eqlowgain", 0.0),
+        ("eqhighgain", 0.0),
+        ("voice1_feedback", 0.0),
+        ("voice2_feedback", 0.0),
+        ("voice1_gain", round(float(voice_db), 1)),
+        ("voice2_gain", round(float(voice_db), 1)),
+    ):
+        if k in plug.parameters:
+            set_vst3_param_strict(plug, k, v)
+
+
+def _active_lufs_st(st: np.ndarray, sr: int) -> float:
+    act = _active_mask_samples(np.mean(st, axis=0), sr)
+    kx = v8_dsp.k_weight(np.asarray(st, dtype=np.float64), sr)
+    return float(v8_dsp.lufs_ungated(float(np.sum(np.mean(kx[:, act] ** 2, axis=1)))))
+
+
+def _render_harmony(
+    pp: PluginPool,
+    lanes: list[HarmonyLane],
+    sr: int,
+    n: int,
+    pan_g: float,
+    lead_heard_lufs: float,
+    *,
+    staged: bool,
+    level_offset_db: float,
+    collector: PresetCollector | None,
+) -> tuple[np.ndarray, list[dict[str, Any]], dict[str, Any]]:
+    """Harmony lanes -> group buses -> Main, executed as the exported .song graph.
+
+    Unstaged: fader-only tracks (centre pan) on one Harmony Bus. Staged (harmony_role_staging): each
+    lane gets an HPF from its own lowest notes, octave-below lanes go to a centre bus, all others to a
+    Harmony Wide bus whose widener is as wide as a mono fold-down allows (<= 1 JND loss).
+    """
+    log: dict[str, Any] = {"staged": staged, "level_offset_db": level_offset_db}
+    prepared: list[tuple[HarmonyLane, np.ndarray, str, float]] = []
+    for lane in lanes:
+        a = lane.audio[..., :n].astype(np.float32)
+        hpf_eff = 0.0
+        if staged:
+            hpf = lane_hpf_hz(a if a.ndim == 1 else np.mean(a, axis=0), sr)
+            if hpf > 0.0:
+                plug_q, _rq = pp.acquire("persistent_q")
+                _configure_persistent_q_bands(plug_q, hpf_hz=hpf, bands=[], hpf_slope=K2.HPF_SLOPE_DB_PER_OCT)
+                y = _run_plug(plug_q, a, sr, mono_only=False)
+                a = _to_mono(y) if a.ndim == 1 else np.asarray(y, dtype=np.float32)[:, :n]
+                hpf_eff = float(np.clip(hpf, 40.0, 200.0))  # Persistent Q HPF range used by the lead chain
+                if collector is not None:
+                    collector.capture_plugin(lane.track_name, "harmony_hpf", "persistent_q", plug_q, meta={"hpf_hz": round(hpf_eff, 1)})
+        a64 = a.astype(np.float64)
+        st = a64 if lane.stereo else np.stack([a64 * pan_g, a64 * pan_g], axis=0)
+        prepared.append((lane, st, lane_group(lane.role) if staged else "bus", hpf_eff))
+
+    widener = None
+    wide = [p for p in prepared if p[2] == GROUP_WIDE]
+    if wide:
+        widener, _rw = pp.acquire(_WIDENER_KEY)
+        if widener is None:
+            log["width"] = {"error": "widener not loadable: wide lanes stay at the centre"}
+    if widener is not None:
+        # Calibrate on the wide group as it will be balanced (pre-width faders), active windows only.
+        cal = np.zeros((2, n), dtype=np.float64)
+        for lane, st, _g, _h in wide:
+            g0, _lim = lane_fader_db(lead_heard_lufs, _active_lufs_st(st, sr), lane.rel_lead_db + level_offset_db)
+            cal += st * (10.0 ** (g0 / 20.0))
+        ranges = _calib_slice_ranges(np.mean(cal, axis=0), sr, 20.0)
+        cal_st = cal if ranges is None else np.concatenate([cal[:, lo:hi] for lo, hi in ranges], axis=1)
+        cal_st = cal_st.astype(np.float32)
+
+        def _render_width(level_db: float) -> np.ndarray:
+            _configure_widener(widener, level_db)
+            return v8_chain.run_plugin(widener, cal_st, sr)
+
+        voice_db, loss = solve_mono_safe_width(_render_width, *_WIDENER_VOICE_RANGE_DB)
+        _configure_widener(widener, voice_db)
+        log["width"] = {
+            "plugin": _WIDENER_KEY,
+            "voice_gain_db": round(voice_db, 2),
+            "mono_loss_db": round(loss, 3),
+            "mono_loss_unwidened_db": round(mono_sum_loss_db(cal_st), 3),
+        }
+
+    def _through_group(st: np.ndarray, group: str) -> np.ndarray:
+        if group == GROUP_WIDE and widener is not None:
+            return np.asarray(v8_chain.run_plugin(widener, st.astype(np.float32), sr), dtype=np.float64)[:, :n]
+        return st
+
+    meta: list[dict[str, Any]] = []
+    bus_in: dict[str, np.ndarray] = {}
+    for lane, st, group, hpf_eff in prepared:
+        lane_lufs = _active_lufs_st(_through_group(st, group), sr)
+        if not (np.isfinite(lane_lufs) and np.isfinite(lead_heard_lufs)):
+            continue
+        rel = lane.rel_lead_db + level_offset_db
+        g_db, limited = lane_fader_db(lead_heard_lufs, lane_lufs, rel)
+        bus_in[group] = bus_in.get(group, np.zeros((2, n))) + st * (10.0 ** (g_db / 20.0))
+        meta.append({
+            "name": lane.name,
+            "track": lane.track_name,
+            "role": lane.role,
+            "group": group,
+            "bus": HARMONY_BUS_FOR_GROUP[group],
+            "stereo": lane.stereo,
+            "hpf_hz": round(hpf_eff, 1),
+            "rel_lead_db": rel,
+            "fader_db": round(g_db, 2),
+            "fader_limited": limited,
+            "lane_lufs": round(lane_lufs, 2),
+        })
+
+    harm = np.zeros((2, n), dtype=np.float64)
+    for group, x in bus_in.items():
+        harm += _through_group(x, group)
+    if widener is not None and collector is not None:
+        collector.capture_plugin(CH_HARMONY_WIDE, "harmony_width", _WIDENER_KEY, widener, meta=log.get("width"))
+    return harm, meta, log
+
+
 def _fold_residual_makeup(
     plug: Any, plugin_key: str, x_in: np.ndarray, y: np.ndarray, sr: int, *, mono_only: bool
 ) -> tuple[np.ndarray, float]:
@@ -1217,6 +1359,7 @@ def execute_v11_chain(
     pool: PluginPool | None = None,
     collector: PresetCollector | None = None,
     harmony_lanes: list[HarmonyLane] | None = None,
+    harmony_level_offset_db: float = 0.0,
 ) -> dict[str, Any]:
     """Execute the dynamically planned VST3 chain and return rendered stems, telemetry, and presets."""
     pp = pool or PluginPool(enabled=True)
@@ -1702,32 +1845,23 @@ def execute_v11_chain(
 
     mix_sum = (inst_final.astype(np.float64) + vocal_final.astype(np.float64)).astype(np.float32)
     harmony_meta: list[dict[str, Any]] = []
+    harm_bus = None
     if harmony_lanes:
-        # Harmony lanes: fader-only tracks (centre pan) -> Harmony Bus -> Main, same graph as the .song
         n_h = min(n, auto_samp_db.size)
         heard = lead_ch[:n_h].astype(np.float64) * (10.0 ** ((base_place_db + auto_samp_db[:n_h]) / 20.0))
         lead_heard_lufs = _measure_active_lufs_mono(heard, sr)
-        harm_bus = np.zeros((2, n), dtype=np.float64)
-        for lane in harmony_lanes:
-            a = lane.audio[..., :n].astype(np.float64)
-            st = a if lane.stereo else np.stack([a * pan_g, a * pan_g], axis=0)
-            act = _active_mask_samples(np.mean(st, axis=0), sr)
-            kx = v8_dsp.k_weight(st, sr)
-            lane_lufs = float(v8_dsp.lufs_ungated(float(np.sum(np.mean(kx[:, act] ** 2, axis=1)))))
-            if not (np.isfinite(lane_lufs) and np.isfinite(lead_heard_lufs)):
-                continue
-            g_db, limited = lane_fader_db(lead_heard_lufs, lane_lufs, lane.rel_lead_db)
-            harm_bus[:, : st.shape[1]] += st * (10.0 ** (g_db / 20.0))
-            harmony_meta.append({
-                "name": lane.name,
-                "role": lane.role,
-                "stereo": lane.stereo,
-                "rel_lead_db": lane.rel_lead_db,
-                "fader_db": round(g_db, 2),
-                "fader_limited": limited,
-                "lane_lufs": round(lane_lufs, 2),
-            })
-        stage_log.append({"stage": "harmony_lanes", "lead_heard_lufs": round(lead_heard_lufs, 2), "lanes": harmony_meta})
+        harm_bus, harmony_meta, harm_log = _render_harmony(
+            pp,
+            harmony_lanes,
+            sr,
+            n,
+            pan_g,
+            lead_heard_lufs,
+            staged=bool(plan.feature_flags.harmony_role_staging),
+            level_offset_db=harmony_level_offset_db,
+            collector=collector,
+        )
+        stage_log.append({"stage": "harmony_lanes", "lead_heard_lufs": round(lead_heard_lufs, 2), **harm_log, "lanes": harmony_meta})
         mix_sum = (mix_sum.astype(np.float64) + harm_bus).astype(np.float32)
 
     # Final distance telemetry on the real rendered mix.
@@ -1826,6 +1960,7 @@ def execute_v11_chain(
         "lead_chain_input": lead_chain_input,
         "ride": ride_info,
         "harmony": harmony_meta,
+        "harmony_bus": None if harm_bus is None else harm_bus.astype(np.float32),
         "lead_auto_points_s": gf_auto_points,
         "vocal_bus_fader_db": round(base_place_db, 2) if gf else None,
     }
