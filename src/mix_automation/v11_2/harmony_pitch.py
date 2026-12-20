@@ -6,10 +6,21 @@ segment, judged on its steady centre so scoops and glides do not count) the lead
 moment is snapped to the song's scale, the intended harmony note is that many scale steps away,
 and the sung note is judged:
 
-  wrong_note    more than half a semitone from the intended note
-  out_of_tune   right note, but further than INTERVAL_TOL_CENTS from it
-  out_of_scale  no lead under the note, and the note is not in the scale
-  ok / no_lead  otherwise
+  off_scale       the sung note is not in the scale (with or without a lead under it)
+  wrong_interval  in the scale, but not the named interval (e.g. a 4th where "+5" asks for a 5th)
+  out_of_tune     right note, but further than INTERVAL_TOL_CENTS from it
+  lead_unclear    the lead under it is itself nearer an out-of-scale semitone (or the gap exceeds half
+                  an octave): the intended note is undefined, so it is listed but never auto-fixed
+  ok / no_lead    otherwise
+
+Strict by default: the declared key's scale. Optionally (``chroma_at``, CLI --follow-backing-chords)
+"the scale" is local: where the off-vocal plays a borrowed chord (e.g. E major in F# major), a scale
+degree whose chromatic neighbour is one of the backing's TRIAD_SIZE strongest pitch classes (and the
+degree itself is not) is replaced by that neighbour for the notes under that chord (E# -> E).
+
+``fuse_lead_pitch`` builds the lead reference from a corrected lead export (e.g. Melodyne applied,
+possibly with reverb in it) and the raw take: the export's pitch wherever it is found, folded to
+the raw take's octave, the raw take's pitch where the export has none, raw voicing only.
 
 ``correct_lane`` moves only the flagged notes onto their intended pitch with Praat's PSOLA
 (formants kept) and leaves every other sample of the take untouched.
@@ -27,7 +38,7 @@ from mix_automation.v11_2 import constants as K
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _FLAT_TO_SHARP = {"DB": "C#", "EB": "D#", "GB": "F#", "AB": "G#", "BB": "A#", "CB": "B", "FB": "E"}
-FLAGGED = ("wrong_note", "out_of_tune", "out_of_scale")
+FLAGGED = ("off_scale", "wrong_interval", "out_of_tune")
 OCTAVE_ROLES_STEPS = {"super_octave": 1, "sub_octave": -1}
 
 
@@ -35,11 +46,13 @@ OCTAVE_ROLES_STEPS = {"super_octave": 1, "sub_octave": -1}
 class Key:
     tonic: int  # pitch class 0..11
     mode: str  # "major" | "minor"
+    alter: tuple[int, ...] = ()  # per-degree semitone change of a local (borrowed-chord) scale
 
     @property
     def scale(self) -> tuple[int, ...]:
         steps = K.MAJOR_SCALE_ST if self.mode == "major" else K.MINOR_SCALE_ST
-        return tuple(int(s) for s in steps)
+        alt = self.alter or (0,) * len(steps)
+        return tuple(int(s) + int(a) for s, a in zip(steps, alt, strict=True))
 
     @property
     def pcs(self) -> tuple[int, ...]:
@@ -48,6 +61,13 @@ class Key:
     @property
     def name(self) -> str:
         return f"{NOTE_NAMES[self.tonic]} {self.mode}"
+
+    @property
+    def borrowed(self) -> tuple[str, ...]:
+        """Altered degrees as 'E#->E' strings (empty for the plain key)."""
+        base = Key(self.tonic, self.mode)
+        return tuple(f"{NOTE_NAMES[a]}->{NOTE_NAMES[b]}" for a, b in zip(base.pcs, self.pcs, strict=True) if a != b)
+
 
     @classmethod
     def parse(cls, text: str) -> Key:
@@ -60,6 +80,29 @@ class Key:
         root = _FLAT_TO_SHARP.get(root, root).replace("B#", "C").replace("E#", "F")
         mode_s = (m.group("mode") or "major").lower()
         return cls(NOTE_NAMES.index(root), "minor" if mode_s in ("minor", "min", "m") else "major")
+
+
+def local_key(key: Key, chroma12: np.ndarray) -> Key:
+    """The key with degrees swapped to the backing chord's tones (see module docstring)."""
+    octv = int(K.SEMITONES_PER_OCTAVE)
+    c = np.asarray(chroma12, dtype=np.float64)
+    if c.size != octv or not np.any(c > 0.0):
+        return key
+    strong = {int(i) for i in np.argsort(c)[::-1][: int(K.TRIAD_SIZE)]}
+    plain = Key(key.tonic, key.mode)
+    base_pcs, base = plain.pcs, plain.scale
+    pcs = list(base_pcs)
+    alter = [0] * len(pcs)
+    # Mixture lowers degrees in major (bIII, bVI, bVII); minor keys raise them (harmonic / melodic minor)
+    for step in ((-1, 1) if key.mode == "major" else (1, -1)):
+        for d, p in enumerate(base_pcs):
+            if alter[d] or p in strong:
+                continue
+            q = (p + step) % octv
+            if q in strong and q not in pcs and 0 < base[d] + step < octv:
+                pcs[d] = q
+                alter[d] = step
+    return Key(key.tonic, key.mode, tuple(alter)) if any(alter) else plain
 
 
 def note_name(midi: float) -> str:
@@ -185,6 +228,7 @@ class NoteCheck:
     target: int
     correction_st: float
     verdict: str
+    borrowed: tuple[str, ...] = ()
 
     @property
     def lead_dev_cents(self) -> float:
@@ -204,9 +248,11 @@ def check_lane(
     lead_midi: np.ndarray,
     key: Key,
     syllable_onsets_s: np.ndarray,
+    chroma_at=None,  # type: ignore[no-untyped-def]  # (t0, t1) -> 12-bin backing chroma, for local scales
 ) -> tuple[list[NoteCheck], int]:
     """Judge every note of one harmony lane. ``lead_midi`` is on the same frame grid as ``harm_midi``.
     ``steps`` None = infer from the lane's most common scale-step interval. Returns (checks, steps used)."""
+    base_key = key
     notes = segment_notes(harm_t, harm_midi)
     pairs: list[tuple[Note, float]] = []
     for nt in notes:
@@ -225,13 +271,19 @@ def check_lane(
         steps = max(set(obs), key=obs.count) if obs else 0
     out: list[NoteCheck] = []
     for nt, lm in pairs:
+        key = local_key(base_key, chroma_at(nt.start_s, nt.end_s)) if chroma_at is not None else base_key
         syl = int(np.searchsorted(syllable_onsets_s, nt.start_s + K.ONSET_PRE_S))
+        in_scale = round(nt.midi) % int(K.SEMITONES_PER_OCTAVE) in key.pcs
         if np.isfinite(lm):
             ln = snap_to_scale(lm, key)
             target = scale_step(ln, steps, key)
             dev = nt.midi - target
-            if abs(dev) >= 0.5:  # half a semitone or more: nearer to another note
-                verdict = "wrong_note"
+            if abs(lm - ln) >= 0.5 or abs(dev) > K.SEMITONES_PER_OCTAVE / 2.0:
+                # the lead itself sits nearer an out-of-scale semitone, or the gap exceeds half an octave
+                # (a reference error): the intended harmony note is not defined -> listed, never auto-fixed
+                verdict = "lead_unclear"
+            elif abs(dev) >= 0.5:  # half a semitone or more: nearer to another note
+                verdict = "wrong_interval" if in_scale else "off_scale"
             elif abs(dev) * K.CENTS_PER_SEMITONE > K.INTERVAL_TOL_CENTS:
                 verdict = "out_of_tune"
             else:
@@ -240,10 +292,22 @@ def check_lane(
             ln = -1
             target = snap_to_scale(nt.midi, key)
             dev = nt.midi - target
-            in_scale = round(nt.midi) % int(K.SEMITONES_PER_OCTAVE) in key.pcs
-            verdict = "no_lead" if in_scale else "out_of_scale"
-        out.append(NoteCheck(lane, nt.start_s, nt.end_s, syl, lm, ln, nt.midi, target, -dev, verdict))
+            verdict = "no_lead" if in_scale else "off_scale"
+        out.append(NoteCheck(lane, nt.start_s, nt.end_s, syl, lm, ln, nt.midi, target, -dev, verdict, key.borrowed))
     return out, steps
+
+
+def fuse_lead_pitch(raw_midi: np.ndarray, export_midi: np.ndarray) -> tuple[np.ndarray, float]:
+    """Lead reference on the raw take's frame grid: export pitch (octave-folded to the raw take) where
+    found, raw pitch elsewhere, unvoiced where the raw take is unvoiced. Returns (pitch, export share)."""
+    octv = K.SEMITONES_PER_OCTAVE
+    k = min(raw_midi.size, export_midi.size)
+    raw, ex = raw_midi[:k], export_midi[:k]
+    both = np.isfinite(raw) & np.isfinite(ex)
+    out = raw.copy()
+    out[both] = ex[both] - octv * np.round((ex[both] - raw[both]) / octv)
+    voiced = int(np.count_nonzero(np.isfinite(raw)))
+    return out, (float(np.count_nonzero(both)) / voiced if voiced else 0.0)
 
 
 def _steps_between(low: int, high: int, key: Key) -> int:

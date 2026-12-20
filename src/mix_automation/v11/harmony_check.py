@@ -19,6 +19,7 @@ import numpy as np
 import soundfile as sf
 
 from mix_automation.v11.engine import load_song_audio_pair
+from mix_automation.v11_2 import constants as K2
 from mix_automation.v11_2.harmony import discover_harmony_lanes
 from mix_automation.v11_2.harmony_pitch import (
     FLAGGED,
@@ -27,6 +28,7 @@ from mix_automation.v11_2.harmony_pitch import (
     check_lane,
     correct_lane,
     detect_key,
+    fuse_lead_pitch,
     lane_scale_steps,
     note_name,
     pitch_track_midi,
@@ -34,9 +36,10 @@ from mix_automation.v11_2.harmony_pitch import (
 from mix_automation.v11_2.syllables import segment_syllables
 
 VERDICT_JA = {
-    "wrong_note": "音違い",
+    "off_scale": "スケール外",
+    "wrong_interval": "音程違い",
     "out_of_tune": "ピッチずれ",
-    "out_of_scale": "スケール外（リードなし）",
+    "lead_unclear": "リード不明確",
     "ok": "OK",
     "no_lead": "OK（リードなし）",
 }
@@ -138,17 +141,19 @@ def run_harmony_check(
     bpm: float | None = None,
     fix: bool = False,
     lead_path: Path | None = None,
+    follow_backing_chords: bool = False,
 ) -> HarmonyCheckResult:
     out_dir.mkdir(parents=True, exist_ok=True)
     lead, inst, sr, song_name = load_song_audio_pair(song_dir)
     n = lead.size
+    alt_lead: np.ndarray | None = None
     if lead_path is not None:
         # e.g. the Melodyne-corrected lead exported from Studio One (from the song start)
         from mix_automation.io.audio_loader import load_audio
 
         alt, _ = load_audio(lead_path, target_sr=sr, mono=False)
         alt = np.mean(np.atleast_2d(alt), axis=0)
-        lead = np.pad(alt, (0, max(0, n - alt.size)))[:n].astype(np.float32)
+        alt_lead = np.pad(alt, (0, max(0, n - alt.size)))[:n].astype(np.float32)
     lanes = discover_harmony_lanes(song_dir, sr, n, lead)
     if not lanes:
         raise SystemExit(f"no harmony stems found in {song_dir}")
@@ -161,7 +166,24 @@ def run_harmony_check(
     else:
         spb, per_bar = 60.0 / float(bpm or 120.0), 4
 
+    import librosa
+
+    hop_c = round(sr * K2.ENV_HOP_S * 2.0)
+    chroma = librosa.feature.chroma_cqt(y=inst_m.astype(np.float32), sr=sr, tuning=tuning, hop_length=hop_c)
+    chroma_t = np.arange(chroma.shape[1]) * hop_c / sr
+
+    def chroma_at(t0: float, t1: float) -> np.ndarray:
+        # at least one beat around the note, so the chord, not a passing bass note, decides
+        mid, half = 0.5 * (t0 + t1), max(0.5 * (t1 - t0), 0.5 * spb)
+        sel = (chroma_t >= mid - half) & (chroma_t <= mid + half)
+        return chroma[:, sel].mean(axis=1) if np.any(sel) else np.zeros(chroma.shape[0])
+
     lead_t, lead_m = pitch_track_midi(lead, sr, tuning)
+    export_share = None
+    if alt_lead is not None:
+        _t_alt, alt_m = pitch_track_midi(alt_lead, sr, tuning)
+        lead_m, export_share = fuse_lead_pitch(lead_m, alt_m)
+        lead_t = lead_t[: lead_m.size]
     onsets = np.asarray([s.onset_s for s in segment_syllables(lead.astype(np.float64), sr).syllables])
     checks: list[NoteCheck] = []
     lane_info: dict[str, dict] = {}
@@ -172,7 +194,9 @@ def run_harmony_check(
         idx = np.clip(np.searchsorted(lead_t, t), 0, lead_t.size - 1)
         lm = lead_m[idx]
         steps_named = lane_scale_steps(lane.name, lane.role)
-        lc, steps = check_lane(lane.name, steps_named, t, m, lm, key, onsets)
+        lc, steps = check_lane(
+            lane.name, steps_named, t, m, lm, key, onsets, chroma_at=chroma_at if follow_backing_chords else None
+        )
         checks += lc
         counts = {v: sum(c.verdict == v for c in lc) for v in VERDICT_JA}
         lane_info[lane.name] = {
@@ -187,27 +211,40 @@ def run_harmony_check(
     # notes.csv + report.md
     with (out_dir / "notes.csv").open("w", encoding="utf-8-sig", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["lane", "start_s", "end_s", "bar:beat", "syllable", "lead", "lead_dev_c", "harm", "target", "correction_st", "verdict"])
+        w.writerow(["lane", "start_s", "end_s", "bar:beat", "syllable", "lead", "lead_dev_c", "harm", "target", "correction_st", "verdict", "borrowed"])
         for c in checks:
             w.writerow([c.lane, f"{c.start_s:.3f}", f"{c.end_s:.3f}", _bar_beat(c.start_s, spb, per_bar), c.syllable,
                         note_name(c.lead_midi) if np.isfinite(c.lead_midi) else "", f"{c.lead_dev_cents:.0f}" if np.isfinite(c.lead_dev_cents) else "",
-                        f"{note_name(c.harm_midi)} ({(c.harm_midi - round(c.harm_midi)) * 100:+.0f}c)", note_name(c.target), f"{c.correction_st:+.2f}", c.verdict])
-    lead_src = lead_path.name if lead_path is not None else "録音そのまま（未修正）のリード"
+                        f"{note_name(c.harm_midi)} ({(c.harm_midi - round(c.harm_midi)) * 100:+.0f}c)", note_name(c.target), f"{c.correction_st:+.2f}", c.verdict, " ".join(c.borrowed)])
+    lead_src = (
+        f"{lead_path.name}（音高が取れた {export_share * 100:.0f}% のフレーム。残りは録音そのままのリードで補完）"
+        if lead_path is not None and export_share is not None
+        else "録音そのまま（未修正）のリード"
+    )
     md = [f"# ハモ音程チェック — {song_name}", "", f"- 基準のリード: {lead_src}", f"- 調: **{key.name}**（{key_source}）、スケール: {' '.join(note_name(p + 60)[:-1] for p in key.pcs)}",
-          f"- オケのチューニング: {tuning * 100:+.0f} セント（A440 基準）", "- 判定: 音違い = 想定の音から半音の半分以上、ピッチずれ = 合っているが ±20 セント超",
+          f"- オケのチューニング: {tuning * 100:+.0f} セント（A440 基準）",
+          "- 判定: スケール外 = 歌った音がスケールにない / 音程違い = スケール内だが名前の音程（+5 なら5度）と違う / ピッチずれ = 音は合っているが ±20 セント超",
           "- リードの音は、そのときの実際の音高をスケールの最寄りの音に合わせて決めています（リード自体のずれは「リード」列のセント）。", ""]
-    md += ["| レーン | 想定 | 音符 | 音違い | ピッチずれ | スケール外 | OK |", "|---|---|---|---|---|---|---|"]
+    scale_note = "（オケのコードに合わせてスケールを局所的に置き換え）" if follow_backing_chords else "（厳密: 指定スケールのみ）"
+    md.insert(len(md) - 1, f"- スケールの扱い: {scale_note}")
+    md += ["| レーン | 想定 | 音符 | スケール外 | 音程違い | ピッチずれ | リード不明確 | OK |", "|---|---|---|---|---|---|---|---|"]
     for name, li in lane_info.items():
-        md.append(f"| {name} | {li['scale_steps']:+d} 音階（{li['steps_from']}） | {li['notes']} | {li['wrong_note']} | {li['out_of_tune']} | {li['out_of_scale']} | {li['ok'] + li['no_lead']} |")
-    md += ["", "## 要修正の音（時刻順）", "", "| 時刻 | 小節:拍 | 音節 | レーン | リード | ハモ（実際） | 正しい音 | 補正 | 判定 |", "|---|---|---|---|---|---|---|---|---|"]
+        md.append(f"| {name} | {li['scale_steps']:+d} 音階（{li['steps_from']}） | {li['notes']} | {li['off_scale']} | {li['wrong_interval']} | {li['out_of_tune']} | {li['lead_unclear']} | {li['ok'] + li['no_lead']} |")
+    head = ["| 時刻 | 小節:拍 | 音節 | レーン | リード | ハモ（実際） | 正しい音 | 補正 | 判定 | 借用 |", "|---|---|---|---|---|---|---|---|---|---|"]
+    md += ["", "## 要修正の音（時刻順、`--fix` はこれだけを直す）", "", *head]
     for c in sorted((c for c in checks if c.verdict in FLAGGED), key=lambda c: c.start_s):
         lead_s = f"{note_name(c.lead_note)}（{c.lead_dev_cents:+.0f}c）" if c.lead_note >= 0 else "—"
         md.append(f"| {_mmss(c.start_s)} | {_bar_beat(c.start_s, spb, per_bar)} | {c.syllable} | {c.lane} | {lead_s} | "
-                  f"{note_name(c.harm_midi)}（{(c.harm_midi - round(c.harm_midi)) * 100:+.0f}c） | {note_name(c.target)} | {c.correction_st:+.2f} 半音 | {VERDICT_JA[c.verdict]} |")
+                  f"{note_name(c.harm_midi)}（{(c.harm_midi - round(c.harm_midi)) * 100:+.0f}c） | {note_name(c.target)} | {c.correction_st:+.2f} 半音 | {VERDICT_JA[c.verdict]} | {' '.join(c.borrowed)} |")
+    md += ["", "## リード不明確（自動修正しない）", "",
+           "その瞬間のリード自体がスケール外の音に近く、正しいハモの音が決まらない箇所。リードを直すか、耳で判断してください。", "", *head]
+    for c in sorted((c for c in checks if c.verdict == "lead_unclear"), key=lambda c: c.start_s):
+        md.append(f"| {_mmss(c.start_s)} | {_bar_beat(c.start_s, spb, per_bar)} | {c.syllable} | {c.lane} | {note_name(c.lead_midi)}（実音） | "
+                  f"{note_name(c.harm_midi)}（{(c.harm_midi - round(c.harm_midi)) * 100:+.0f}c） | — | — | {VERDICT_JA[c.verdict]} | |")
     report_md = out_dir / "report.md"
     report_md.write_text("\n".join(md) + "\n", encoding="utf-8")
     (out_dir / "summary.json").write_text(
-        json.dumps({"key": key.name, "key_source": key_source, "tuning_st": tuning, "lanes": lane_info}, ensure_ascii=False, indent=1),
+        json.dumps({"key": key.name, "key_source": key_source, "tuning_st": tuning, "lead_export_share": export_share, "lanes": lane_info}, ensure_ascii=False, indent=1),
         encoding="utf-8",
     )
     write_midi_guide(out_dir / "harmony_guide.mid", checks, spb, list(lane_info))

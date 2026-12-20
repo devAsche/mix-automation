@@ -666,16 +666,23 @@ def harmony_check(
     bpm: Annotated[float | None, typer.Option("--bpm", help="Tempo when no --song is given.")] = None,
     fix: Annotated[bool, typer.Option("--fix", help="Also write pitch-corrected harmonies + a render-ready input folder.")] = False,
     lead: Annotated[Path | None, typer.Option("--lead", help="Lead to judge against (e.g. the Melodyne-corrected export).")] = None,
+    follow_chords: Annotated[
+        bool, typer.Option("--follow-backing-chords", help="Swap scale degrees to the off-vocal's borrowed chords.")
+    ] = False,
 ) -> None:
     """Per-note check that each harmony is its named scale interval from the lead (+3/+5/-3/octave)."""
     from mix_automation.v11.harmony_check import run_harmony_check
 
-    res = run_harmony_check(song_dir, out_dir, key_text=key, song_path=song, bpm=bpm, fix=fix, lead_path=lead)
+    res = run_harmony_check(
+        song_dir, out_dir, key_text=key, song_path=song, bpm=bpm, fix=fix, lead_path=lead,
+        follow_backing_chords=follow_chords,
+    )
     console.print(f"[bold]key:[/bold] {res.key.name} ({res.key_source})")
     for name, li in res.lanes.items():
         console.print(
             f"  {name}: {li['scale_steps']:+d} steps ({li['steps_from']}), notes {li['notes']}, "
-            f"wrong {li['wrong_note']}, out of tune {li['out_of_tune']}, out of scale {li['out_of_scale']}"
+            f"off scale {li['off_scale']}, other interval {li['wrong_interval']}, out of tune {li['out_of_tune']}, "
+            f"lead unclear {li['lead_unclear']}"
         )
     console.print(f"report: {res.report_md}")
     if res.marker_song:

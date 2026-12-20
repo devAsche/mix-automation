@@ -203,6 +203,7 @@ KK_MINOR_PROFILE = _reg(
 )
 MAJOR_SCALE_ST = _reg("MAJOR_SCALE_ST", (0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0), "P", "st", "major (Ionian) scale")
 MINOR_SCALE_ST = _reg("MINOR_SCALE_ST", (0.0, 2.0, 3.0, 5.0, 7.0, 8.0, 10.0), "P", "st", "natural minor (Aeolian) scale")
+TRIAD_SIZE = _reg("TRIAD_SIZE", 3.0, "P", "pc", "a triad (the backing chord) has three pitch classes")
 FIX_RAMP_S = _reg("FIX_RAMP_S", 0.015, "E", "s", "pitch-correction ratio and audio crossfade ramp at note edges")
 
 ASHMAN_D_MIN = _reg(
