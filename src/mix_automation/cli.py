@@ -657,6 +657,33 @@ def _v11_feature_flags(
     return replace(flags, **overrides) if overrides else flags
 
 
+@app.command("harmony-check")
+def harmony_check(
+    song_dir: Annotated[Path, typer.Argument(help="Song folder with the lead, harmony and off-vocal stems.")],
+    out_dir: Annotated[Path, typer.Option("--out-dir", help="Where report.md / notes.csv / harmony_guide.mid go.")],
+    key: Annotated[str | None, typer.Option("--key", help='Song key, e.g. "F# minor" (default: from the off-vocal).')] = None,
+    song: Annotated[Path | None, typer.Option("--song", help="Studio One .song: tempo for bar:beat + a marker copy.")] = None,
+    bpm: Annotated[float | None, typer.Option("--bpm", help="Tempo when no --song is given.")] = None,
+    fix: Annotated[bool, typer.Option("--fix", help="Also write pitch-corrected harmonies + a render-ready input folder.")] = False,
+    lead: Annotated[Path | None, typer.Option("--lead", help="Lead to judge against (e.g. the Melodyne-corrected export).")] = None,
+) -> None:
+    """Per-note check that each harmony is its named scale interval from the lead (+3/+5/-3/octave)."""
+    from mix_automation.v11.harmony_check import run_harmony_check
+
+    res = run_harmony_check(song_dir, out_dir, key_text=key, song_path=song, bpm=bpm, fix=fix, lead_path=lead)
+    console.print(f"[bold]key:[/bold] {res.key.name} ({res.key_source})")
+    for name, li in res.lanes.items():
+        console.print(
+            f"  {name}: {li['scale_steps']:+d} steps ({li['steps_from']}), notes {li['notes']}, "
+            f"wrong {li['wrong_note']}, out of tune {li['out_of_tune']}, out of scale {li['out_of_scale']}"
+        )
+    console.print(f"report: {res.report_md}")
+    if res.marker_song:
+        console.print(f"markers: {res.marker_song}")
+    if res.fixed_input_dir:
+        console.print(f"fixed input: {res.fixed_input_dir}")
+
+
 @app.command("v11-diagnose")
 def v11_diagnose(
     song_dir: Path = typer.Argument(..., help="Song directory containing main vocal and off-vocal stems."),

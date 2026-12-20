@@ -175,6 +175,36 @@ WIDTH_CALIB_ITERS = _reg(
     "WIDTH_CALIB_ITERS", 12.0, "E", "-", "bisection steps of the harmony widener level (48 dB range -> 0.01 dB)"
 )
 
+# Harmony pitch check (v11_2/harmony_pitch.py)
+PITCH_STEP_S = _reg("PITCH_STEP_S", 0.005, "E", "s", "Praat autocorrelation pitch time step")
+NOTE_SPLIT_ST = _reg(
+    "NOTE_SPLIT_ST", 0.75, "E", "st", "a new note starts when the pitch leaves the running note median by this much"
+)
+NOTE_SPLIT_HOLD_S = _reg("NOTE_SPLIT_HOLD_S", 0.030, "E", "s", "...and stays away this long (vibrato does not split)")
+NOTE_MIN_S = _reg("NOTE_MIN_S", 0.080, "E", "s", "shorter voiced segments are not judged as notes")
+NOTE_CORE_FRACTION = _reg(
+    "NOTE_CORE_FRACTION", 0.6, "E", "-", "central share of a note used for its pitch (scoops / glides excluded)"
+)
+SEMITONES_PER_OCTAVE = _reg("SEMITONES_PER_OCTAVE", 12.0, "P", "st", "equal temperament")
+CENTS_PER_SEMITONE = _reg("CENTS_PER_SEMITONE", 100.0, "P", "c", "cent definition")
+SCALE_STEPS_PER_OCTAVE = _reg("SCALE_STEPS_PER_OCTAVE", 7.0, "P", "-", "heptatonic (diatonic) scale")
+INTERVAL_TOL_CENTS = _reg(
+    "INTERVAL_TOL_CENTS", 20.0, "P", "c",
+    "mistuning of a sung harmony beyond ~ +/-20 cents is heard as out of tune (interval-tuning tolerance, "
+    "Hall & Hess 1984; Vos 1982)",
+)
+KK_MAJOR_PROFILE = _reg(
+    "KK_MAJOR_PROFILE", (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88), "P", "-",
+    "Krumhansl & Kessler 1982 major key profile (tonic first)",
+)
+KK_MINOR_PROFILE = _reg(
+    "KK_MINOR_PROFILE", (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17), "P", "-",
+    "Krumhansl & Kessler 1982 minor key profile (tonic first)",
+)
+MAJOR_SCALE_ST = _reg("MAJOR_SCALE_ST", (0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0), "P", "st", "major (Ionian) scale")
+MINOR_SCALE_ST = _reg("MINOR_SCALE_ST", (0.0, 2.0, 3.0, 5.0, 7.0, 8.0, 10.0), "P", "st", "natural minor (Aeolian) scale")
+FIX_RAMP_S = _reg("FIX_RAMP_S", 0.015, "E", "s", "pitch-correction ratio and audio crossfade ramp at note edges")
+
 ASHMAN_D_MIN = _reg(
     "ASHMAN_D_MIN", 2.0, "P", "-",
     "two groups are cleanly separated when Ashman's D = sqrt(2)|mu1-mu0|/sqrt(s0^2+s1^2) > 2 (Ashman et al. 1994)",
