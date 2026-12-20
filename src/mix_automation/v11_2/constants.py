@@ -204,6 +204,15 @@ HARMONY_REL_LEAD_DB = _reg(
     "active loudness of an interval-harmony / double lane relative to the Lead as heard (the lead stays the "
     "dominant voice); provisional starting placement, not yet set by a blind test",
 )
+HARMONY_LEAD_LOSS_DB = _reg(
+    "HARMONY_LEAD_LOSS_DB", 1.0, "A", "dB",
+    "allowed drop of the lead's vowel audibility A when the harmonies join the backing (sets the common "
+    "harmony level; the REL constants only balance the lanes). Blind test 2026-12-20 (demon's shot retake): "
+    "1.1 dB drop preferred over 2.4 dB; provisional until bracketed",
+)
+HARMONY_GAIN_SEARCH_DB = _reg(
+    "HARMONY_GAIN_SEARCH_DB", (-40.0, 20.0), "E", "dB", "bracket of the common harmony gain search"
+)
 OCTAVE_REL_LEAD_DB = _reg(
     "OCTAVE_REL_LEAD_DB", -12.0, "A", "LU",
     "active loudness of an octave lane relative to the Lead as heard: an octave fuses with the lead and "
@@ -238,6 +247,9 @@ DERIVATIONS: dict[str, str] = {
     "harmony_width_level_db": "widest doubler voice level on the Harmony Wide bus whose mono fold-down loses at "
     "most JND_LEVEL_DB (harmony.solve_mono_safe_width); octave-below lanes stay on the centre bus",
     "harmony_lane_hpf_hz": "hpf_cutoff_jnd on each lane's own F0 track (harmony.lane_hpf_hz)",
+    "harmony_common_gain_db": "gain on all harmony faders at which the lead's vowel audibility A drops by "
+    "HARMONY_LEAD_LOSS_DB when the harmony bus joins the backing (perceptual.audibility_loss_fn, "
+    "harmony.solve_level_for_loss)",
 }
 
 TRIVIAL_LITERALS: frozenset[float] = frozenset({0.0, 1.0, 2.0, 0.5, 10.0, 20.0, -1.0})

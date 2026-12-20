@@ -412,6 +412,52 @@ def measure_perceptual_detailed(
     return metrics, detail
 
 
+def audibility_loss_fn(
+    vocal: np.ndarray,
+    backing: np.ndarray,
+    extra: np.ndarray,
+    sr: int,
+    *,
+    raw_vocal: np.ndarray,
+    syl_map: SyllableMap | None = None,
+):  # type: ignore[no-untyped-def]
+    """``loss(gain_db)``: drop of the median vowel-nucleus audibility A (as in ``a_median_db``) when the
+    extra masker ``extra`` (e.g. the harmony bus), scaled by ``gain_db``, joins the backing.
+
+    Maskers add in power in each ERB band (uncorrelated sources), so one analysis pass serves every gain.
+    """
+    v, b, h, r = _mono(vocal), _mono(backing), _mono(extra), _mono(raw_vocal)
+    n = min(v.size, b.size, h.size, r.size)
+    v, b, h, r = v[:n], b[:n], h[:n], r[:n]
+    sm = syl_map or segment_syllables(r, sr)
+    lag = int(align_signal_lag(r, v, sr))
+    freqs, times, pv = stft_power(shift_aligned(v, lag), sr)
+    bank = build_erb_bank(freqs, sr)
+    ev = band_excitation(pv, bank)
+    eb = band_excitation(stft_power(shift_aligned(b, lag), sr)[2], bank)
+    eh = band_excitation(stft_power(shift_aligned(h, lag), sr)[2], bank)
+    n_f = min(ev.shape[1], times.size, sm.frame_times_s.size)
+    nuclei = []
+    for syl in sm.syllables:
+        idx = _frame_idx(times[:n_f], syl.nucleus_start_s, syl.nucleus_end_s)
+        idx = idx[idx < n_f]
+        if idx.size:
+            nuclei.append((np.mean(ev[:, idx], axis=1), np.mean(eb[:, idx], axis=1), np.mean(eh[:, idx], axis=1)))
+    imp = bank.importance
+
+    def _a(power_gain: float) -> float:
+        if len(nuclei) < K.MIN_SCORED_SYLLABLES:
+            return NAN
+        return float(np.median([_weighted_snr(nv, nb + power_gain * nh, imp) for nv, nb, nh in nuclei]))
+
+    a_alone = _a(0.0)
+
+    def loss(gain_db: float) -> float:
+        return a_alone - _a(10.0 ** (gain_db / 10.0))
+
+    return loss
+
+
 def measure_perceptual(
     vocal: np.ndarray,
     backing: np.ndarray,

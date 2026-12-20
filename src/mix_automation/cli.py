@@ -627,7 +627,7 @@ def _v11_feature_flags(
     v11_2_base: bool = False,
     v11_1: bool = False,
     no_harmony_lanes: bool = False,
-    harmony_role_staging: bool = False,
+    no_harmony_staging: bool = False,
 ):
     """Build V11FeatureFlags from reversible CLI switches (default = v11.2-base; --v11-1 / --legacy-v11 go back)."""
     from dataclasses import replace
@@ -651,8 +651,9 @@ def _v11_feature_flags(
         overrides["dynamic_lowmid_tamer"] = False
     if no_harmony_lanes:
         overrides["harmony_lanes"] = False
-    if harmony_role_staging:
-        overrides["harmony_role_staging"] = True
+    if no_harmony_staging:
+        overrides["harmony_role_staging"] = False
+        overrides["harmony_level_budget"] = False
     return replace(flags, **overrides) if overrides else flags
 
 
@@ -703,8 +704,10 @@ def v11_mix(
     no_harmony_lanes: bool = typer.Option(
         False, "--no-harmony-lanes", help="Drop non-lead vocal stems (behaviour before 2026-12-19)."
     ),
-    harmony_role_staging: bool = typer.Option(
-        False, "--harmony-role-staging", help="Role-based harmony staging (octave-below centre, others widened)."
+    no_harmony_staging: bool = typer.Option(
+        False,
+        "--no-harmony-staging",
+        help="Harmony lanes as plain faders on one bus at fixed levels (before the 2026-12-20 blind test).",
     ),
 ) -> None:
     """Run MIX Automation v11 Dynamic Clean Core render + Studio One 5.5 live export."""
@@ -721,7 +724,7 @@ def v11_mix(
         export_s1=not no_s1,
         feature_flags=_v11_feature_flags(
             legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base, v11_1, no_harmony_lanes,
-            harmony_role_staging,
+            no_harmony_staging,
         ),
     )
     console.print(f"[bold green]v11 complete in {res.elapsed_s:.1f}s -> {res.out_dir}[/bold green]")

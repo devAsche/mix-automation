@@ -140,6 +140,26 @@ def mono_sum_loss_db(st: np.ndarray) -> float:
     return 10.0 * float(np.log10(max(num, K.EPS_POWER) / max(den, K.EPS_POWER)))
 
 
+def solve_level_for_loss(loss, budget_db: float, lo_db: float, hi_db: float) -> tuple[float, float]:  # type: ignore[no-untyped-def]
+    """Common harmony gain (dB, in [lo_db, hi_db]) at which ``loss(gain)`` (rising with gain) reaches
+    ``budget_db``. Returns (gain, loss at that gain); clamps to the bracket ends."""
+    l_hi = loss(hi_db)
+    if not np.isfinite(l_hi) or l_hi <= budget_db:
+        return hi_db, l_hi
+    l_lo = loss(lo_db)
+    if l_lo >= budget_db:
+        return lo_db, l_lo
+    a, b, best = lo_db, hi_db, l_lo
+    for _ in range(int(K.BISECTION_ITERS)):
+        mid = 0.5 * (a + b)
+        val = loss(mid)
+        if val <= budget_db:
+            a, best = mid, val
+        else:
+            b = mid
+    return a, best
+
+
 def solve_mono_safe_width(render, lo_db: float, hi_db: float) -> tuple[float, float]:  # type: ignore[no-untyped-def]
     """Widest widener level (dB, in [lo_db, hi_db]) whose mono fold-down loses at most 1 JND.
 

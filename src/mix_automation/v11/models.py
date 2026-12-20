@@ -73,6 +73,7 @@ class V11MacroIntent:
 
 
 V11_2_FLAG_NAMES: tuple[str, ...] = (
+    "harmony_level_budget",
     "harmony_role_staging",
     "harmony_lanes",
     "syllable_ride",
@@ -104,9 +105,11 @@ class V11FeatureFlags:
     v11.2 harmony switch (part of v11_2_base; no effect on songs without harmony stems):
       harmony_lanes: every non-lead vocal stem becomes a fader-only track (centre pan, no inserts) on a
         Harmony Bus -> Main, placed under the Lead by a fixed interval. Before this the v11 engine dropped them.
-      harmony_role_staging (needs harmony_lanes; preset v11_2_harm): per-lane HPF from the lane's own lowest
-        notes; octave-below lanes on a Harmony Center bus, all other lanes on a Harmony Wide bus whose widener
-        is as wide as a mono fold-down allows (<= 1 JND loss). See docs/V11_2_HARMONY_LANES.md.
+      harmony_role_staging (needs harmony_lanes): per-lane HPF from the lane's own lowest notes; octave-below
+        lanes on a Harmony Center bus, all other lanes on a Harmony Wide bus whose widener is as wide as a mono
+        fold-down allows (<= 1 JND loss). Won the 2026-12-20 blind test. See docs/V11_2_HARMONY_LANES.md.
+      harmony_level_budget (needs harmony_lanes): the common harmony level is the one at which the lead's
+        vowel audibility drops by HARMONY_LEAD_LOSS_DB (the REL constants only balance the lanes).
     """
 
     f0_adaptive_hpf: bool = True
@@ -122,6 +125,7 @@ class V11FeatureFlags:
     syllable_ride: bool = False
     harmony_lanes: bool = False
     harmony_role_staging: bool = False
+    harmony_level_budget: bool = False
 
     @classmethod
     def legacy_v11_0(cls) -> V11FeatureFlags:
@@ -146,17 +150,14 @@ class V11FeatureFlags:
             mid_occupancy_v2=False,
             hpf_jnd_rule=True,
             harmony_lanes=True,
+            harmony_role_staging=True,
+            harmony_level_budget=True,
         )
 
     @classmethod
     def v11_2_m5(cls) -> V11FeatureFlags:
         """v11.2-base plus the M5 pre-compression syllable ride."""
         return replace(cls.v11_2_base(), syllable_ride=True)
-
-    @classmethod
-    def v11_2_harm(cls) -> V11FeatureFlags:
-        """v11.2-base plus role-based harmony staging (blind test pending)."""
-        return replace(cls.v11_2_base(), harmony_role_staging=True)
 
     @property
     def is_v11_2(self) -> bool:

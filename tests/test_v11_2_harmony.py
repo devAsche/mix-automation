@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -17,8 +18,10 @@ from mix_automation.v11_2.harmony import (
     lane_fader_db,
     lane_group,
     mono_sum_loss_db,
+    solve_level_for_loss,
     solve_mono_safe_width,
 )
+from mix_automation.v11_2.perceptual import audibility_loss_fn
 
 SR = 44100
 
@@ -76,13 +79,25 @@ def test_discover_lanes_roles_and_alignment(tmp_path: Path) -> None:
     assert sl.audio.shape == (2, 100)
 
 
-def test_v11_2_harm_preset_adds_only_role_staging() -> None:
-    base = V11FeatureFlags.v11_2_base().to_dict()
-    harm = V11FeatureFlags.v11_2_harm().to_dict()
-    assert harm["harmony_role_staging"] and not base["harmony_role_staging"]
-    assert {k: v for k, v in harm.items() if k != "harmony_role_staging"} == {
-        k: v for k, v in base.items() if k != "harmony_role_staging"
-    }
+def test_harmony_staging_and_level_budget_in_base_only() -> None:
+    base = V11FeatureFlags.v11_2_base()
+    assert base.harmony_role_staging and base.harmony_level_budget
+    for old in (V11FeatureFlags(), V11FeatureFlags.legacy_v11_0()):
+        assert not old.harmony_role_staging and not old.harmony_level_budget
+
+
+def test_audibility_loss_rises_with_harmony_gain_and_solves_to_budget() -> None:
+    from tests.test_v11_2_perceptual import _backing, _syllable_track
+
+    v, _att = _syllable_track()
+    b = _backing()
+    harm = np.roll(v, SR // 50) * 0.5  # a correlated-in-spectrum 'harmony' slightly behind the lead
+    loss = audibility_loss_fn(v, b, harm, SR, raw_vocal=v)
+    vals = [loss(g) for g in (-30.0, -10.0, 0.0, 10.0)]
+    assert vals[0] < 0.2 and all(a < b_ for a, b_ in pairwise(vals))
+    g, at = solve_level_for_loss(loss, K.HARMONY_LEAD_LOSS_DB, *K.HARMONY_GAIN_SEARCH_DB)
+    assert abs(at - K.HARMONY_LEAD_LOSS_DB) < 0.05
+    assert loss(g + 1.0) > K.HARMONY_LEAD_LOSS_DB
 
 
 def test_octave_below_stays_centre_others_spread() -> None:

@@ -54,9 +54,10 @@ from mix_automation.v11_2.harmony import (
     lane_group,
     lane_hpf_hz,
     mono_sum_loss_db,
+    solve_level_for_loss,
     solve_mono_safe_width,
 )
-from mix_automation.v11_2.perceptual import hf_reduction_db, sibilance_frames
+from mix_automation.v11_2.perceptual import audibility_loss_fn, hf_reduction_db, sibilance_frames
 from mix_automation.v11_2.ride import apply_ride, plan_syllable_ride
 from mix_automation.v11_2.twins import calibrate_duck_threshold, s1_compressor_twin
 
@@ -1023,6 +1024,8 @@ def _render_harmony(
     staged: bool,
     level_offset_db: float,
     collector: PresetCollector | None,
+    level_budget: bool = False,
+    masking_refs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, list[dict[str, Any]], dict[str, Any]]:
     """Harmony lanes -> group buses -> Main, executed as the exported .song graph.
 
@@ -1083,32 +1086,51 @@ def _render_harmony(
             return np.asarray(v8_chain.run_plugin(widener, st.astype(np.float32), sr), dtype=np.float64)[:, :n]
         return st
 
-    meta: list[dict[str, Any]] = []
-    bus_in: dict[str, np.ndarray] = {}
+    measured: list[tuple[HarmonyLane, np.ndarray, str, float, float]] = []
     for lane, st, group, hpf_eff in prepared:
         lane_lufs = _active_lufs_st(_through_group(st, group), sr)
-        if not (np.isfinite(lane_lufs) and np.isfinite(lead_heard_lufs)):
-            continue
-        rel = lane.rel_lead_db + level_offset_db
-        g_db, limited = lane_fader_db(lead_heard_lufs, lane_lufs, rel)
-        bus_in[group] = bus_in.get(group, np.zeros((2, n))) + st * (10.0 ** (g_db / 20.0))
-        meta.append({
-            "name": lane.name,
-            "track": lane.track_name,
-            "role": lane.role,
-            "group": group,
-            "bus": HARMONY_BUS_FOR_GROUP[group],
-            "stereo": lane.stereo,
-            "hpf_hz": round(hpf_eff, 1),
-            "rel_lead_db": rel,
-            "fader_db": round(g_db, 2),
-            "fader_limited": limited,
-            "lane_lufs": round(lane_lufs, 2),
-        })
+        if np.isfinite(lane_lufs) and np.isfinite(lead_heard_lufs):
+            measured.append((lane, st, group, hpf_eff, lane_lufs))
 
-    harm = np.zeros((2, n), dtype=np.float64)
-    for group, x in bus_in.items():
-        harm += _through_group(x, group)
+    def _mix(common_db: float) -> tuple[np.ndarray, list[dict[str, Any]]]:
+        meta_m: list[dict[str, Any]] = []
+        bus_in: dict[str, np.ndarray] = {}
+        for lane, st, group, hpf_eff, lane_lufs in measured:
+            rel = lane.rel_lead_db + common_db
+            g_db, limited = lane_fader_db(lead_heard_lufs, lane_lufs, rel)
+            bus_in[group] = bus_in.get(group, np.zeros((2, n))) + st * (10.0 ** (g_db / 20.0))
+            meta_m.append({
+                "name": lane.name,
+                "track": lane.track_name,
+                "role": lane.role,
+                "group": group,
+                "bus": HARMONY_BUS_FOR_GROUP[group],
+                "stereo": lane.stereo,
+                "hpf_hz": round(hpf_eff, 1),
+                "rel_lead_db": round(rel, 2),
+                "fader_db": round(g_db, 2),
+                "fader_limited": limited,
+                "lane_lufs": round(lane_lufs, 2),
+            })
+        out = np.zeros((2, n), dtype=np.float64)
+        for group, x in bus_in.items():
+            out += _through_group(x, group)
+        return out, meta_m
+
+    common_db = 0.0
+    if level_budget and measured and masking_refs is not None:
+        # Common harmony level: the lead's vowel audibility may drop by HARMONY_LEAD_LOSS_DB at most
+        lead_heard, backing, raw = masking_refs
+        harm0, _m0 = _mix(0.0)
+        loss = audibility_loss_fn(lead_heard, backing, harm0, sr, raw_vocal=raw)
+        common_db, at = solve_level_for_loss(loss, K2.HARMONY_LEAD_LOSS_DB, *K2.HARMONY_GAIN_SEARCH_DB)
+        log["level_budget"] = {
+            "budget_db": K2.HARMONY_LEAD_LOSS_DB,
+            "common_gain_db": round(common_db, 2),
+            "lead_a_loss_db": round(at, 3),
+            "lead_a_loss_at_rel_constants_db": round(loss(0.0), 3),
+        }
+    harm, meta = _mix(common_db + level_offset_db)
     if widener is not None and collector is not None:
         collector.capture_plugin(CH_HARMONY_WIDE, "harmony_width", _WIDENER_KEY, widener, meta=log.get("width"))
     return harm, meta, log
@@ -1860,6 +1882,8 @@ def execute_v11_chain(
             staged=bool(plan.feature_flags.harmony_role_staging),
             level_offset_db=harmony_level_offset_db,
             collector=collector,
+            level_budget=bool(plan.feature_flags.harmony_level_budget),
+            masking_refs=(vocal_final, inst_final, lead_chain_input),
         )
         stage_log.append({"stage": "harmony_lanes", "lead_heard_lufs": round(lead_heard_lufs, 2), **harm_log, "lanes": harmony_meta})
         mix_sum = (mix_sum.astype(np.float64) + harm_bus).astype(np.float32)
