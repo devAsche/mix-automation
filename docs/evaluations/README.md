@@ -11,6 +11,7 @@ v8 の「正解」は、ユーザー（凌）の耳による評価と Studio One
 | `issues.yaml` | 原文を 1 指摘 = 1 項目に構造化したもの。評価指標の検証（指摘を当てられるか）に使う |
 | `metric_validation.md` | Phase 2: 指摘 × 指標の判定表・hit 率・誤報・v7 の合否（`scripts/analysis/evaluate_issues.py --write-md` の出力） |
 | `cover_stats.json` | Phase 2c: 同じ曲の人間プロカバー（YouTube、BS-RoFormer 分離、オフボに時間合わせ）の要約統計と取り込み判定（`scripts/analysis/cover_refs.py ingest|identity|stats`。音声はコミットしない） |
+| `ear_ledger.jsonl` | v11 以降の聴き比べの台帳（1 行 = 1 組）。勝者、メモの原文、メモから読み取れる「聞き取りやすい方・近い方・アタックが強い方」、比べた 2 つのレンダー。`x_is` はメモの X が a と b のどちらかを示す |
 | `reference_stats.json` | Phase 2: 指標の参照分布（プロ 87 曲の分離ステム・自 MIX 2 曲・v7 分離版、`scripts/analysis/build_reference_stats.py`） |
 
 新しいメモが来たら:
