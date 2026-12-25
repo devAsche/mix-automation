@@ -26,7 +26,7 @@ from mix_automation.v11.models import (
     default_feature_flags,
 )
 from mix_automation.v11_2 import constants as K2
-from mix_automation.v11_2.parallel import CH_FX_MID_BODY, CH_FX_MID_SAT
+from mix_automation.v11_2.parallel import CH_FX_MID_BODY, CH_FX_MID_SAT, singer_mid_band_hz
 from mix_automation.v11_2.space import distance_slew_db_per_s, space_send_corrections
 from mix_automation.v11_2.tonal import peaking_edges_hz, plan_lowmid_eq
 
@@ -276,6 +276,9 @@ def build_chain_plan(
     # Dense rock wall needs tighter vocal (~4.5 dB); sparse acoustic allows natural breath (~6.8 dB)
     base_target_micro = float(np.clip(7.0 - 2.4 * b.packing_density, 4.4, 7.2))
     target_micro_dyn = round(float(np.clip(base_target_micro - 1.2 * mi.compression_tightness, 3.6, 8.2)), 2)
+    light = flags.light_serial_comp
+    if light:
+        target_micro_dyn = round(float(np.clip(target_micro_dyn + K2.LIGHT_COMP_MICRO_RELAX_DB, *K2.LIGHT_COMP_MICRO_RANGE_DB)), 2)
 
     dyn_demand = (
         max(0.0, v.micro_dyn_p90_p10_db - target_micro_dyn) * 0.55
@@ -292,6 +295,19 @@ def build_chain_plan(
         comp_stages = 2
     peak_gr_2 = round(float(np.clip(2.4 + 0.25 * max(0.0, v.crest_db - 12.0) + 0.6 * mi.compression_tightness, 1.8, 4.8)), 2)
     peak_gr_3 = round(float(np.clip(3.2 + 0.25 * max(0.0, v.crest_db - 12.5) + 1.4 * mi.compression_tightness, 2.5, 6.2)), 2)
+    light_opto = False
+    light_max_gr = 0.0
+    if light:
+        if comp_stages == 3 and not (
+            b.packing_density >= K2.LIGHT_COMP_THREE_STAGE_DENSITY and v.macro_swing_p95_p15_db >= K2.LIGHT_COMP_THREE_STAGE_SWING_DB
+        ):
+            comp_stages = 2
+        peak_gr_2, peak_gr_3 = (
+            round(float(np.clip(K2.LIGHT_COMP_PEAK_SCALE * g, *K2.LIGHT_COMP_PEAK_GR_RANGE_DB)), 2) for g in (peak_gr_2, peak_gr_3)
+        )
+        light_max_gr = float(K2.LIGHT_COMP_LEVELER_MAX_GR_DB[comp_stages - 1])
+        warm = b.backing_archetype in ("sparse_acoustic", "warm_band") and b.spectral_tilt_db_per_oct <= K2.LIGHT_COMP_OPTO_TILT
+        light_opto = warm or mi.saturation_drive > K2.LIGHT_COMP_OPTO_DRIVE
 
     # Stage 4: post-EQ dynamic band needs (Persistent Q band-selective detection)
     prox_dev = float(v.ltass_dev_db.get("chest_prox", 0.0))
@@ -305,6 +321,8 @@ def build_chain_plan(
         est_comp_gr = peak_gr_2 + 5.5
     else:
         est_comp_gr = peak_gr_3 + 6.5
+    if light:
+        est_comp_gr = light_max_gr + {1: 0.0, 2: peak_gr_2, 3: peak_gr_3}[comp_stages]
     needs_dyn_onset = flags.dynamic_onset_tamer and (est_comp_gr >= 6.0 or v.onset_ratio_hf_p80_db >= 2.5)
 
     # Conditional Soothe2: ONLY when harsh/boxy resonance severity actually demands dynamic taming
@@ -358,6 +376,8 @@ def build_chain_plan(
     if comp_stages == 1:
         # 1-stage gentle cohesive leveling
         plug_k = "uad_la2a" if b.spectral_tilt_db_per_oct <= -4.9 else "waves_c1"
+        if light and not light_opto:
+            plug_k = "waves_c1"
         reason = (
             f"1 段コンプ選定 ({plug_k}): ボーカルの元ダイナミクスが安定 "
             f"(micro={v.micro_dyn_p90_p10_db:.1f}dB, macro={v.macro_swing_p95_p15_db:.1f}dB) かつ疎なオケ "
@@ -370,7 +390,13 @@ def build_chain_plan(
                 plugin_key=plug_k,
                 channel=CH_LEAD,
                 reason=reason,
-                params={"target_micro_dyn_db": target_micro_dyn, "max_gr_db": 5.5, "attack_ms": 8.0, "release_ms": 110.0, "ratio": 2.5},
+                params={
+                    "target_micro_dyn_db": target_micro_dyn,
+                    "max_gr_db": light_max_gr if light else 5.5,
+                    "attack_ms": 8.0,
+                    "release_ms": 110.0,
+                    "ratio": 2.5,
+                },
             )
         )
         summary.append(f"[Comp: 1段] {reason}")
@@ -385,8 +411,16 @@ def build_chain_plan(
         stage1_plug = "waves_c1" if b.backing_archetype == "bright_pop_electronic" else "waves_rcomp"
         stage2_plug = "waves_cla3a" if (b.backing_archetype == "dense_rock_wall" and b.spectral_tilt_db_per_oct > -5.2) else "uad_la2a"
         peak_gr = peak_gr_2
+        ratio_2 = 3.2
+        level_params: dict[str, Any] = {"target_micro_dyn_db": target_micro_dyn, "max_gr_db": 7.5}
+        if light:
+            fast_atk = min(fast_atk, float(K2.LIGHT_COMP_PEAK_ATTACK_MS))
+            ratio_2 = float(K2.LIGHT_COMP_PEAK_RATIO[0])
+            level_params["max_gr_db"] = light_max_gr
+            if not light_opto:
+                stage2_plug = "waves_c1" if stage1_plug == "waves_rcomp" else "waves_rcomp"
 
-        r1 = f"2 段コンプ [1/2] ピーク制御 ({stage1_plug}, atk={fast_atk}ms, ratio=3.2, peak_gr={peak_gr}dB): 語頭の飛び出しのみ抑制"
+        r1 = f"2 段コンプ [1/2] ピーク制御 ({stage1_plug}, atk={fast_atk}ms, ratio={ratio_2}, peak_gr={peak_gr}dB): 語頭の飛び出しのみ抑制"
         r2 = f"2 段コンプ [2/2] 内圧・母音維持 ({stage2_plug}): 出力 micro_dyn={target_micro_dyn:.1f}dB 目標で実測較正"
         lead_stages.append(
             PluginStageSpec(
@@ -395,7 +429,7 @@ def build_chain_plan(
                 plugin_key=stage1_plug,
                 channel=CH_LEAD,
                 reason=r1,
-                params={"target_gr_db": peak_gr, "attack_ms": fast_atk, "release_ms": 65.0, "ratio": 3.2},
+                params={"target_gr_db": peak_gr, "attack_ms": fast_atk, "release_ms": 65.0, "ratio": ratio_2},
             )
         )
         lead_stages.append(
@@ -405,7 +439,7 @@ def build_chain_plan(
                 plugin_key=stage2_plug,
                 channel=CH_LEAD,
                 reason=r2,
-                params={"target_micro_dyn_db": target_micro_dyn, "max_gr_db": 7.5},
+                params=level_params,
             )
         )
         summary.append(f"[Comp: 2段] {stage1_plug} (ピーク) → {stage2_plug} (出力 micro={target_micro_dyn:.1f}dB 目標)")
@@ -418,6 +452,14 @@ def build_chain_plan(
         peak_gr = peak_gr_3
         bus_glue_gr = round(float(np.clip(1.6 + 1.1 * mi.compression_tightness, 1.0, 3.2)), 2)
         opto_max_gr = round(float(np.clip(7.5 + 2.0 * max(0.0, mi.compression_tightness), 6.5, 9.5)), 2)
+        ratio_3 = 4.0
+        if light:
+            # CLA-76 has no ratio under 4:1, so the gentle peak stage is always RCompressor
+            stage1_plug = "waves_rcomp"
+            stage2_plug = "uad_la2a" if light_opto else "waves_c1"
+            ratio_3 = float(K2.LIGHT_COMP_PEAK_RATIO[1])
+            bus_glue_gr = min(bus_glue_gr, float(K2.LIGHT_COMP_GLUE_MAX_GR_DB))
+            opto_max_gr = light_max_gr
 
         r1 = f"3 段コンプ [1/3] 高速ピーク制御 ({stage1_plug}, peak_gr={peak_gr}dB): 高クレスト/高密度オケ対応"
         r2 = f"3 段コンプ [2/3] 内圧・母音レベリング ({stage2_plug}): 出力 micro_dyn={target_micro_dyn:.1f}dB 目標で実測較正"
@@ -429,7 +471,7 @@ def build_chain_plan(
                 plugin_key=stage1_plug,
                 channel=CH_LEAD,
                 reason=r1,
-                params={"target_gr_db": peak_gr, "attack_ms": 1.2, "release_ms": 55.0, "ratio": 4.0},
+                params={"target_gr_db": peak_gr, "attack_ms": 1.2, "release_ms": 55.0, "ratio": ratio_3},
             )
         )
         lead_stages.append(
@@ -455,6 +497,8 @@ def build_chain_plan(
         summary.append(
             f"[Comp: 3段] {stage1_plug} → {stage2_plug} (出力 micro={target_micro_dyn:.1f}dB) → Bus VCA Glue ({bus_glue_gr}dB)"
         )
+    if light:
+        summary.append(f"[Comp: 軽め] 直列コンプの合計は最大 {est_comp_gr:.1f}dB (言葉の聞き取りはライドと並列の芯が受け持つ)")
 
     # ------------------------------------------------------------------
     # 3. Conditional Saturation (OFF when clean/acoustic/already gritty; ON only when backing calls for it)
@@ -710,6 +754,11 @@ def build_chain_plan(
         )
     )
 
+    mid_band_hz: tuple[float, float] | None = None
+    if flags.graph_first_parity and flags.parallel_mid_body and diag.lowmid_snr is not None:
+        mid_band_hz = singer_mid_band_hz(diag.lowmid_snr)
+        summary.append(f"[FX Mid Body] 声に合わせた帯域 {mid_band_hz[0]:.0f}-{mid_band_hz[1]:.0f}Hz")
+
     # Target mid-band (300-3500 Hz) masking margin:
     # Because bass/drums/highs live outside 300-3500 Hz, a seated vocal (k_vi_lu ~ -1.5..-0.3 LU)
     # sits roughly +2.8..+3.6 dB above the backing inside the vocal mid-band itself.
@@ -743,6 +792,7 @@ def build_chain_plan(
         ),
         feature_flags=flags,
         extra_params=dict(extra_params or {}),
+        parallel_mid_band_hz=mid_band_hz,
         ride_strength=(
             float(K2.RIDE_STRENGTH_DEFAULT if ride_strength is None else ride_strength) if flags.syllable_ride else 0.0
         ),

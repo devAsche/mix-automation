@@ -66,6 +66,7 @@ from mix_automation.v11_2.parallel import (
 from mix_automation.v11_2.perceptual import audibility_loss_fn, hf_reduction_db, sibilance_frames
 from mix_automation.v11_2.ride import (
     apply_ride,
+    plan_backing_aware_ride,
     plan_local_syllable_ride,
     plan_syllable_ride,
     raw_track_lane_db,
@@ -1069,6 +1070,92 @@ def _active_lufs_st(st: np.ndarray, sr: int) -> float:
     return float(v8_dsp.lufs_ungated(float(np.sum(np.mean(kx[:, act] ** 2, axis=1)))))
 
 
+def _calibrate_harmony_comp(plug: Any, x: np.ndarray, sr: int) -> tuple[np.ndarray, dict[str, Any]]:
+    """RCompressor on a stereo harmony bus: HARMONY_COMP_TARGET_GR_DB on its sung frames, unchanged loudness."""
+    ranges = _calib_slice_ranges(np.mean(x, axis=0), sr, 20.0)
+    cal_x = x if ranges is None else np.concatenate([x[:, lo:hi] for lo, hi in ranges], axis=1)
+    mask = v8_dsp.active_mask(cal_x, sr)
+    for k, v in (
+        ("bypass", False),
+        ("mix", 100.0),
+        ("ratio", float(K2.HARMONY_COMP_RATIO)),
+        ("attack", float(K2.HARMONY_COMP_ATTACK_MS)),
+        ("release", float(K2.HARMONY_COMP_RELEASE_MS)),
+        ("gain", 0.0),
+        ("threshold", 0.0),
+    ):
+        if k in plug.parameters:
+            set_vst3_param_strict(plug, k, v)
+    neutral = v8_chain.run_plugin(plug, cal_x, sr)
+    act_in, _ = v8_dsp.p56_threshold_db(cal_x, sr)
+
+    def _render_thr(thr: float) -> np.ndarray:
+        set_vst3_param_strict(plug, "threshold", round(float(thr), 2))
+        return v8_chain.run_plugin(plug, cal_x, sr)
+
+    cal = v8_dsp.calibrate(
+        _render_thr,
+        lambda y_: v8_chain._static_gain_comp_gr(cal_x, y_, neutral, mask, sr),
+        float(K2.HARMONY_COMP_TARGET_GR_DB),
+        float(np.clip(act_in - 24.0, -55.0, 0.0)),
+        float(np.clip(act_in + 6.0, -55.0, 0.0)),
+        iters=6,
+        tol=0.15,
+    )
+    thr = round(float(cal.value), 2)
+    set_vst3_param_strict(plug, "threshold", thr)
+    set_vst3_param_strict(plug, "gain", round(float(np.clip(cal.measured, 0.0, 10.0)), 1))
+    y, resid = _fold_residual_makeup(plug, "waves_rcomp", x, v8_chain.run_plugin(plug, x, sr), sr, mono_only=False)
+    return y, {
+        "threshold_db": thr,
+        "gr_db": round(cal.measured, 2),
+        "makeup_db": round(float(plug.gain), 2),
+        "makeup_residual_db": resid,
+    }
+
+
+def _polish_harmony_group(
+    pp: PluginPool, x: np.ndarray, bus: str, inst_mono: np.ndarray, sr: int, pocket_hz: float, collector: PresetCollector | None
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """harmony_bus_polish: pocket / air EQ -> compressor -> de-esser on one harmony bus (after its widener).
+
+    Each plugin is calibrated, rendered over the whole take and captured before the next one, so the exported presets are
+    the settings this audio was made with, in slot order.
+    """
+    log: dict[str, Any] = {}
+
+    def _capture(role: str, key: str, plug: Any, meta: dict[str, Any]) -> None:
+        log[role] = meta
+        if collector is not None:
+            collector.capture_plugin(bus, role, key, plug, meta=meta)
+
+    pq, _ = pp.acquire("persistent_q")
+    bands: list[dict[str, Any]] = [
+        {"band": "pocket", "freq_hz": round(pocket_hz, 1), "gain_db": K2.HARMONY_POCKET_DB, "q": K2.HARMONY_POCKET_Q},
+        {"band": "air", "freq_hz": K2.HARMONY_AIR_HZ, "gain_db": K2.HARMONY_AIR_DB, "q": K2.HARMONY_AIR_Q},
+    ]
+    _configure_persistent_q_bands(pq, hpf_hz=None, bands=bands)
+    y = v8_chain.run_plugin(pq, x.astype(np.float32), sr)
+    _capture("harmony_pocket_eq", "persistent_q", pq, {"bands": bands})
+
+    comp, _ = pp.acquire("waves_rcomp")
+    y, meta = _calibrate_harmony_comp(comp, y, sr)
+    _capture("harmony_comp", "waves_rcomp", comp, meta)
+
+    deess, _ = pp.acquire("rx10_deess")
+    y, meta = _calibrate_deesser_to_excess(
+        deess,
+        y,
+        inst_mono,
+        sr,
+        5400.0,
+        residual_db=K2.HARMONY_DEESS_RESIDUAL_JND * K2.JND_LEVEL_DB,
+        attack_guard_db=K2.HARMONY_DEESS_ATTACK_JND * K2.JND_LEVEL_DB,
+    )
+    _capture("harmony_deesser", "rx10_deess", deess, meta)
+    return np.asarray(y, dtype=np.float64), log
+
+
 def _render_harmony(
     pp: PluginPool,
     lanes: list[HarmonyLane],
@@ -1082,13 +1169,19 @@ def _render_harmony(
     collector: PresetCollector | None,
     level_budget: bool = False,
     masking_refs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    polish_pocket_hz: float | None = None,
 ) -> tuple[np.ndarray, list[dict[str, Any]], dict[str, Any]]:
     """Harmony lanes -> group buses -> Main, executed as the exported .song graph.
 
     Unstaged: fader-only tracks (centre pan) on one Harmony Bus. Staged (harmony_role_staging): each
     lane gets an HPF from its own lowest notes, octave-below lanes go to a centre bus, all others to a
     Harmony Wide bus whose widener is as wide as a mono fold-down allows (<= 1 JND loss).
+
+    With ``polish_pocket_hz`` (harmony_bus_polish) every group bus also gets ``_polish_harmony_group``. The lane faders
+    then only balance the lanes and the common harmony level sits on the bus faders: turning the lanes down instead would
+    take the compressor away from the level it was calibrated at.
     """
+    polish = polish_pocket_hz is not None and masking_refs is not None
     log: dict[str, Any] = {"staged": staged, "level_offset_db": level_offset_db}
     prepared: list[tuple[HarmonyLane, np.ndarray, str, float]] = []
     for lane in lanes:
@@ -1154,6 +1247,8 @@ def _render_harmony(
         for lane, st, group, hpf_eff, lane_lufs in measured:
             rel = lane.rel_lead_db + common_db
             g_db, limited = lane_fader_db(lead_heard_lufs, lane_lufs, rel)
+            if polish:
+                g_db = round(g_db, 2)  # the exported fader
             bus_in[group] = bus_in.get(group, np.zeros((2, n))) + st * (10.0 ** (g_db / 20.0))
             meta_m.append({
                 "name": lane.name,
@@ -1170,8 +1265,34 @@ def _render_harmony(
             })
         out = np.zeros((2, n), dtype=np.float64)
         for group, x in bus_in.items():
-            out += _through_group(x, group)
+            y = _through_group(x, group)
+            if polish and masking_refs is not None and polish_pocket_hz is not None:
+                bus = HARMONY_BUS_FOR_GROUP[group]
+                if group == GROUP_WIDE and widener is not None and collector is not None:
+                    collector.capture_plugin(CH_HARMONY_WIDE, "harmony_width", _WIDENER_KEY, widener, meta=log.get("width"))
+                y, bus_log = _polish_harmony_group(pp, y, bus, _to_mono(masking_refs[1]), sr, polish_pocket_hz, collector)
+                log.setdefault("polish", {})[bus] = bus_log
+            out += y
         return out, meta_m
+
+    if polish and measured:
+        harm, meta = _mix(0.0)  # calibrates, renders and captures every bus once
+        common_db = 0.0
+        if level_budget and masking_refs is not None:
+            loss = audibility_loss_fn(masking_refs[0], masking_refs[1], harm, sr, raw_vocal=masking_refs[2])
+            lo_db, hi_db = K2.HARMONY_GAIN_SEARCH_DB
+            common_db, at = solve_level_for_loss(loss, K2.HARMONY_LEAD_LOSS_DB, lo_db, min(hi_db, K2.S1_FADER_MAX_DB))
+            log["level_budget"] = {
+                "budget_db": K2.HARMONY_LEAD_LOSS_DB,
+                "common_gain_db": round(common_db, 2),
+                "lead_a_loss_db": round(at, 3),
+                "lead_a_loss_at_rel_constants_db": round(loss(0.0), 3),
+            }
+        bus_fader_db = round(min(common_db + level_offset_db, K2.S1_FADER_MAX_DB), 2)
+        for m in meta:
+            m["rel_lead_db"] = round(m["rel_lead_db"] + bus_fader_db, 2)
+            m["bus_fader_db"] = bus_fader_db
+        return harm * 10.0 ** (bus_fader_db / 20.0), meta, log
 
     common_db = 0.0
     if level_budget and measured and masking_refs is not None:
@@ -1214,20 +1335,28 @@ def _fold_residual_makeup(
 
 
 def _calibrate_deesser_to_excess(
-    plug: Any, x: np.ndarray, inst_mono: np.ndarray, sr: int, cutoff_hz: float
+    plug: Any,
+    x: np.ndarray,
+    inst_mono: np.ndarray,
+    sr: int,
+    cutoff_hz: float,
+    *,
+    residual_db: float = K2.JND_LEVEL_DB,
+    attack_guard_db: float = K2.JND_LEVEL_DB,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """RX De-ess threshold (real range -60..0 dB) set so the sibilant excess S falls to 1 JND.
+    """RX De-ess threshold (real range -60..0 dB) set so the sibilant excess S falls to ``residual_db`` (1 JND).
 
     S = sibilant HF over both the singer's own voiced HF (P90) and the backing HF at that moment.
     Hard guards (M4.1): voiced-frame HF and consonant-attack HF may each lose at most 1 JND. The
     M4 blind test lost demon's shot when the de-esser took 2.4 dB off the consonant attacks
     ("attacks crushed, lyrics unclear, too far"). No excess, or no setting inside the guards -> bypassed.
+    ``x`` is the mono lead or a stereo harmony bus (calibrated on its mono sum, rendered in stereo).
     """
     cal_x, cal_b = _extract_calib_slice_pair(x, inst_mono, sr, max_s=20.0)
     frames = sibilance_frames(cal_x, cal_b, sr)
     s_db = float(frames["s_db"])
     configure_rx10_spectral_deess(plug, threshold_db=0.0, cutoff_hz=cutoff_hz, spectral_shaping=42.0)
-    target = s_db - K2.JND_LEVEL_DB if np.isfinite(s_db) else 0.0
+    target = s_db - residual_db if np.isfinite(s_db) else 0.0
     if target <= 0.0:
         set_vst3_param_strict(plug, "global_bypass", True)
         return x, {"bypassed": True, "sibilant_excess_db": round(s_db, 2) if np.isfinite(s_db) else None}
@@ -1241,7 +1370,7 @@ def _calibrate_deesser_to_excess(
         ok = (
             bool(np.isfinite(red_sib))
             and (not np.isfinite(red_voi) or red_voi <= K2.JND_LEVEL_DB)
-            and (not np.isfinite(red_att) or red_att <= K2.JND_LEVEL_DB)
+            and (not np.isfinite(red_att) or red_att <= attack_guard_db)
         )
         if ok:
             best = (mid, red_sib, red_voi, red_att)
@@ -1255,7 +1384,9 @@ def _calibrate_deesser_to_excess(
         return x, {"bypassed": True, "reason": "no_setting_within_consonant_guards", "sibilant_excess_db": round(s_db, 2)}
     thr, red_sib, red_voi, red_att = best
     set_vst3_param_strict(plug, "threshold", round(thr, 2))
-    y_full = _to_mono(_run_plug(plug, x, sr, mono_only=False)).astype(np.float32)
+    y_full = _run_plug(plug, x, sr, mono_only=False)
+    if x.ndim == 1:
+        y_full = _to_mono(y_full).astype(np.float32)
     return y_full, {
         "threshold_db": round(thr, 2),
         "sibilant_excess_db": round(s_db, 2),
@@ -1321,6 +1452,8 @@ def _gf_fx_returns(
         else:
             wet_rms = float(np.sqrt(np.mean(wet[:, act].astype(np.float64) ** 2) + 1e-12))
             fdr = float(np.clip(20.0 * np.log10(dry_rms / wet_rms) + target_rel_db, lo, hi))
+            if plan.feature_flags.is_v11_3:
+                fdr = round(fdr, 2)  # the exported fader (older presets keep the unrounded value they were judged with)
         out_faders[name] = fdr
         return wet.astype(np.float64) * (10.0 ** (fdr / 20.0)), fdr
 
@@ -1577,8 +1710,9 @@ def execute_v11_chain(
     if plan.ride_strength > 0.0:
         # v11.2 M5: pre-compression syllable ride (uniform gain per syllable keeps the consonant balance)
         t_r = time.perf_counter()
-        # v11.3 stage 3: carbon_backing_ride chooses its own RidePlan here
-        if plan.feature_flags.opus_local_ride:
+        if plan.feature_flags.carbon_backing_ride:
+            ride = plan_backing_aware_ride(x, inst_work, sr, plan.ride_strength, diag.tempo_bpm)
+        elif plan.feature_flags.opus_local_ride:
             ride = plan_local_syllable_ride(x, sr, plan.ride_strength, diag.tempo_bpm)
         else:
             ride = plan_syllable_ride(x, sr, plan.ride_strength)
@@ -1988,6 +2122,8 @@ def execute_v11_chain(
     err_k_vi = target_k_vi_lu - tel0.k_vi_lu
     err_mid = plan.target_mid_margin_db - tel0.mid_margin_db
     base_place_db = float(np.clip(0.65 * err_k_vi + 0.35 * err_mid, -10.0, 10.0))
+    if plan.feature_flags.is_v11_3:
+        base_place_db = round(base_place_db, 2)  # the exported Vocal Bus fader
     vocal_placed = (vocal_bus.astype(np.float64) * (10.0 ** (base_place_db / 20.0))).astype(np.float32)
 
     # Re-measure frame forwardness at placed level and compute smooth slew-limited distance-lock automation
@@ -2088,6 +2224,7 @@ def execute_v11_chain(
     harm_bus = None
     if harmony_lanes:
         n_h = min(n, auto_samp_db.size)
+        pocket_hz = diag.lowmid_snr.presence_pocket_hz if diag.lowmid_snr is not None else 0.0
         heard = direct_ch[:n_h].astype(np.float64) * (10.0 ** ((base_place_db + auto_samp_db[:n_h]) / 20.0))
         lead_heard_lufs = _measure_active_lufs_mono(heard, sr)
         harm_bus, harmony_meta, harm_log = _render_harmony(
@@ -2102,6 +2239,9 @@ def execute_v11_chain(
             collector=collector,
             level_budget=bool(plan.feature_flags.harmony_level_budget),
             masking_refs=(vocal_final, inst_final, lead_chain_input),
+            polish_pocket_hz=(
+                (pocket_hz if pocket_hz > 0.0 else float(K2.HARMONY_POCKET_DEFAULT_HZ)) if plan.feature_flags.harmony_bus_polish else None
+            ),
         )
         stage_log.append({"stage": "harmony_lanes", "lead_heard_lufs": round(lead_heard_lufs, 2), **harm_log, "lanes": harmony_meta})
         mix_sum = (mix_sum.astype(np.float64) + harm_bus).astype(np.float32)

@@ -36,6 +36,14 @@ class ParallelMidSpec:
     drive_scale: float = K.PARALLEL_SAT_DRIVE_SCALE
 
 
+def singer_mid_band_hz(d: Any) -> tuple[float, float]:
+    """FX Mid Body edges from a ``LowmidSnrDiagnosis``: above the voice floor and any low-mid boom, below the sibilants."""
+    boom = K.PARALLEL_BODY_LO_OVER_BOOM * d.x_center_hz if d.x_excess_db > K.PARALLEL_BODY_BOOM_MIN_DB else 0.0
+    lo = float(np.clip(max(K.PARALLEL_BODY_LO_OVER_FLOOR * d.f_floor_hz, boom), *K.PARALLEL_BODY_LO_RANGE_HZ))
+    hi = float(np.clip(K.PRESENCE_MAX_SIBILANT_SHARE * d.f_sib_lo_hz, *K.PARALLEL_BODY_HI_RANGE_HZ))
+    return round(lo, 1), round(hi, 1)
+
+
 def parallel_mid_spec(plan: Any) -> ParallelMidSpec | None:
     """The parallel mid channel of a chain plan (None: no such channel). One bus only: with both switches on, the
     saturator sits inside the compressed FX Mid Body path. ``plan.extra_params['parallel_mid']`` overrides."""
@@ -47,6 +55,8 @@ def parallel_mid_spec(plan: Any) -> ParallelMidSpec | None:
     lo, hi = K.PARALLEL_MID_BAND_HZ
     if sat is not None:
         lo, hi = float(sat.params.get("bandpass_lo_hz", lo)), float(sat.params.get("bandpass_hi_hz", hi))
+    if flags.parallel_mid_body and plan.parallel_mid_band_hz is not None:
+        lo, hi = plan.parallel_mid_band_hz
     band = (float(over.get("lo_hz", lo)), float(over.get("hi_hz", hi)))
     drive = float(over.get("drive_scale", K.PARALLEL_SAT_DRIVE_SCALE))
     if flags.parallel_mid_body:

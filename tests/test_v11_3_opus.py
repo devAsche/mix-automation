@@ -16,7 +16,6 @@ from scipy import signal
 from mix_automation.v11 import dsp_core, planner
 from mix_automation.v11.analyzer import diagnose_song
 from mix_automation.v11.models import (
-    V11_3_PENDING_FLAGS,
     DistanceCueWeights,
     LowmidSnrDiagnosis,
     SongDiagnosis,
@@ -417,11 +416,12 @@ def test_dynamic_band_is_guarded_by_the_singers_own_fundamentals(monkeypatch: py
 # ------------------------------------------------------------------ 4. space
 def test_send_levels_follow_tail_brightness_recorded_room_and_depth() -> None:
     def fix(**kw: float):  # type: ignore[no-untyped-def]
-        args = {"plate_lpf_hz": 4400.0, "decay_db_per_s": 0.0, "depth_offset_db": 0.0, "packing_density": 0.95}
+        args = {"plate_lpf_hz": K.SPACE_REF_LPF_HZ, "decay_db_per_s": 0.0, "depth_offset_db": 0.0, "packing_density": 0.95}
         return space_send_corrections(**{**args, **kw})
 
     assert (fix().room_db, fix().plate_db, fix().delay_db) == (0.0, 0.0, 0.0)
-    warm, bright = fix(plate_lpf_hz=3000.0), fix(plate_lpf_hz=6500.0)
+    assert K.SPACE_REF_LPF_HZ == 5200.0
+    warm, bright = fix(plate_lpf_hz=3500.0), fix(plate_lpf_hz=7700.0)
     assert 0.4 < warm.plate_db < 0.7 and warm.delay_db == warm.plate_db and warm.room_db == 0.0
     assert -0.8 < bright.plate_db < -0.5
     assert fix(decay_db_per_s=400.0).plate_db == 0.0  # dry booth
@@ -444,8 +444,8 @@ def test_planner_applies_the_send_corrections_only_with_the_switch() -> None:
 
     (warm0, f_warm), (bright0, f_bright) = sends(2600.0, False), sends(8000.0, False)
     assert f_warm < 3300.0 and f_bright > 7000.0
-    assert sends(2600.0, True)[0] - warm0 == pytest.approx(-1.15 * np.log2(f_warm / 4400.0), abs=0.011)
-    assert sends(8000.0, True)[0] - bright0 == pytest.approx(-1.15 * np.log2(f_bright / 4400.0), abs=0.011)
+    assert sends(2600.0, True)[0] - warm0 == pytest.approx(-1.15 * np.log2(f_warm / 5200.0), abs=0.011)
+    assert sends(8000.0, True)[0] - bright0 == pytest.approx(-1.15 * np.log2(f_bright / 5200.0), abs=0.011)
 
 
 def test_recorded_room_is_read_from_the_syllable_releases() -> None:
@@ -516,12 +516,6 @@ def test_distance_lane_ignores_bass_and_holds_through_pauses() -> None:
 
 
 # ------------------------------------------------------------------ 5. the recipe
-def test_opus_recipe_is_complete_and_carbon_waits_for_stage_3() -> None:
-    assert load_recipe("opus_v11_3").feature_flags.pending == ()
-    assert load_recipe("carbon_v11_3").feature_flags.pending == ("carbon_backing_ride", "light_serial_comp", "harmony_bus_polish")
-    assert set(load_recipe("carbon_v11_3").feature_flags.pending) == V11_3_PENDING_FLAGS
-
-
 @needs_template
 def test_opus_song_file_plays_the_python_mix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     want = load_recipe("opus_v11_3")

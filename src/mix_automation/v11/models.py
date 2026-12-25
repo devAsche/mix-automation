@@ -86,13 +86,9 @@ V11_3_FLAG_NAMES: tuple[str, ...] = (
     "space_diffuse_match_v2",
     "harmony_bus_polish",
 )
-# Switches whose processing is not written yet (stage 3, Carbon). Turning one on changes nothing except that the
-# render log and the CLI say so; remove a name here when its processing lands.
-V11_3_PENDING_FLAGS: frozenset[str] = frozenset({
-    "carbon_backing_ride",
-    "light_serial_comp",
-    "harmony_bus_polish",
-})
+# Switches whose processing is not written yet (none since stage 3). Turning one on changes nothing except that the
+# render log and the CLI say so; a new switch is listed here until its processing lands.
+V11_3_PENDING_FLAGS: tuple[str, ...] = ()
 
 # Every switch added after v11.1 (all off in the dataclass default)
 V11_2_FLAG_NAMES: tuple[str, ...] = (
@@ -147,7 +143,12 @@ class V11FeatureFlags:
         floor, instead of the fixed 185 / 440 Hz rules (v11_2/tonal.py).
       space_diffuse_match_v2: send levels corrected for tail brightness, recorded room and depth; the lead's distance lane
         follows whole bars, takes the main arrangement as reference and has a soft limit (v11_2/space.py).
-      carbon_backing_ride, light_serial_comp, harmony_bus_polish: stage 3 (Carbon).
+      carbon_backing_ride (needs syllable_ride, wins over opus_local_ride): the ride follows voice over backing in the
+        intelligibility core, reaches murmured words and vowel tails, and leaves breaths and rests alone (v11_2/ride.py).
+      light_serial_comp: wider micro-dynamics target and low gain-reduction ceilings on the lead inserts, a transparent
+        leveller unless the song asks for the optical one, at most 1 dB of bus glue (planner.py).
+      harmony_bus_polish (needs harmony_lanes): pocket EQ, compressor and de-esser on every harmony bus; the common
+        harmony level moves from the lane faders to the bus faders.
     """
 
     f0_adaptive_hpf: bool = True
@@ -448,6 +449,7 @@ class ChainPlan:
     feature_flags: V11FeatureFlags = field(default_factory=V11FeatureFlags)
     ride_strength: float = 0.0          # v11.2 M5: share of syllable deviation removed before the comps
     extra_params: dict[str, Any] = field(default_factory=dict)  # v11.3 recipe overrides, e.g. {"parallel_mid": {...}}
+    parallel_mid_band_hz: tuple[float, float] | None = None     # v11.3 FX Mid Body edges from the singer (None: the default band)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

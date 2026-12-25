@@ -415,7 +415,8 @@ def _export_v11_studio_one_song(
     if harmony_wavs:
         # Harmony lanes -> their group bus (Harmony Bus, or Harmony Center / Harmony Wide) -> Main, as rendered
         bus_uid: dict[str, str] = {}
-        for bus_label in dict.fromkeys(str(h["bus"]) for _l, _w, h in harmony_wavs):
+        bus_fader = {str(h["bus"]): float(h.get("bus_fader_db", 0.0)) for _l, _w, h in harmony_wavs}
+        for bus_label, fader_db in bus_fader.items():
             bus_uid[bus_label] = v8_s1._uid()
             group_buses.append(
                 BusChannelSpec(
@@ -423,6 +424,7 @@ def _export_v11_studio_one_song(
                     uid=bus_uid[bus_label],
                     label=bus_label,
                     color="FF9966CC",
+                    gain_db=fader_db,
                     dest_uid=v8_s1.MASTER_UID,
                     dest_label=v8_s1.MASTER_LABEL,
                     inserts=_inserts_for(bus_label),

@@ -13,6 +13,7 @@ within the SII range of the phrase's typical word level.
 ``plan_syllable_ride`` is the judged M5 planner and stays as it is. ``plan_local_syllable_ride`` (v11.3
 ``opus_local_ride``) corrects two defects of it: its thresholds depended on how much of the song it was given
 (docs/V11_3_PLAN.md 1.1), and sorting its breakpoints swapped the gains of syllables less than ONSET_PRE_S apart.
+``plan_backing_aware_ride`` (v11.3 ``carbon_backing_ride``) works on frames instead of syllables and against the backing.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from scipy import ndimage, signal
 
 from mix_automation.v11_2 import constants as K
 from mix_automation.v11_2.auditory import activity_threshold_db, to_db
@@ -28,6 +30,8 @@ from mix_automation.v11_2.syllables import (
     LocalSyllableMap,
     Syllable,
     SyllableMap,
+    level_curve_db,
+    local_percentiles_db,
     segment_syllables,
     segment_syllables_local,
 )
@@ -42,7 +46,7 @@ class RidePlan:
     phrase_ids: np.ndarray
     phrase_gap_s: float
     stats: dict[str, Any] = field(default_factory=dict)
-    syllables: tuple[Syllable, ...] = ()  # the syllables of syllable_gains_db (local planner only)
+    syllables: tuple[Syllable, ...] = ()  # the syllables of syllable_gains_db (v11.3 planners only)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -302,6 +306,204 @@ def plan_local_syllable_ride(
         "syllable_spread_after_db": round(_spread(lv + own), K.REPORT_DECIMALS),
     }
     return RidePlan(float(strength), t, g, own, phrase, gap_thr, stats, syl)
+
+
+# ---------------------------------------------------------------------------------------------
+# v11.3 carbon_backing_ride
+# ---------------------------------------------------------------------------------------------
+def _band_level_db(x: np.ndarray, sr: int, band_hz: tuple[float, float], win_s: float, hop: int) -> np.ndarray:
+    sos = signal.butter(2, band_hz, btype="bandpass", fs=sr, output="sos")
+    return level_curve_db(signal.sosfiltfilt(sos, x), sr, win_s, hop)
+
+
+def _ramp(x: np.ndarray, start: float, width: float) -> np.ndarray:
+    return np.clip((x - start) / width, 0.0, 1.0)
+
+
+def _sliding_reference_db(at_s: np.ndarray, levels_db: np.ndarray, weights: np.ndarray, span_s: float, centres_s: np.ndarray) -> np.ndarray:
+    """``local_reference_db`` of frames at rising times ``at_s``, looked up at ``centres_s`` (NaN where no frame is near)."""
+    out = np.full(centres_s.size, np.nan)
+    first, last = np.searchsorted(at_s, centres_s - 0.5 * span_s, "right"), np.searchsorted(at_s, centres_s + 0.5 * span_s)
+    for i, (a, b) in enumerate(zip(first, last, strict=True)):
+        if b > a:
+            out[i] = _weighted_median(levels_db[a:b], weights[a:b] * np.cos(np.pi * (at_s[a:b] - centres_s[i]) / span_s) ** 2)
+    return out
+
+
+def _slew_limited(target: np.ndarray, step: float, weight: np.ndarray) -> np.ndarray:
+    """``target`` with changes of at most ``step`` per frame, without delay, and still 0 wherever ``weight`` is 0.
+
+    Halfway between the largest such curve below the target and the smallest above it: between a quiet and a loud word both
+    give way. Only pulling toward 0 dB left half as many of the quiet frames of two local takes lifted.
+    """
+    ramp = step * np.arange(target.size)
+
+    def below(v: np.ndarray) -> np.ndarray:
+        for _ in range(2):  # forwards, then backwards
+            v = (np.minimum.accumulate(v - ramp) + ramp)[::-1]
+        return v
+
+    room = below(np.where(weight > 0.0, np.inf, 0.0))  # how far the curve can get from the nearest rest
+    return np.clip(0.5 * (below(target) - below(-target)), -room, room)
+
+
+@dataclass(frozen=True)
+class _SpeechFrames:
+    weight: np.ndarray        # 0 = rest, breath or noise, 1 = word (consonants included)
+    heard: np.ndarray         # frames whose own level says something about the word (no stop gaps, no hisses)
+    floor_db: np.ndarray      # broadband noise floor of the take
+    syllables: tuple[Syllable, ...]
+    phrase: np.ndarray        # phrase number of each of these syllables
+
+
+def _speech_frames(
+    x: np.ndarray, sr: int, hop: int, level_db: np.ndarray, core_db: np.ndarray, sm: LocalSyllableMap, gap_s: float
+) -> _SpeechFrames:
+    """Which frames carry words, murmured ones and vowel tails included.
+
+    A frame is a word when it stands above the noise floor of the take and has a body (fundamental and first formant)
+    under its hiss, or belongs to a periodic syllable. Phrases are split at pauses longer than ``gap_s``; between them
+    the weight is 0, whatever is heard there.
+    """
+    hop_s = hop / float(sr)
+    t = np.arange(level_db.size) * hop_s
+    voicing = syllable_voicing(x, sr, sm.syllables)
+    loud, low = local_percentiles_db(level_db, hop_s, (K.LOCAL_LOUD_PERCENTILE, K.LOCAL_FLOOR_PERCENTILE))
+    in_rests = local_percentiles_db(level_db, hop_s, (K.LOCAL_FLOOR_PERCENTILE,), sm.rest_frames(voicing > 0.0, t))[0]
+    floor = np.minimum(low, in_rests)  # same rule as LocalSyllableMap.noise_db, on the broadband level
+    gate = np.maximum(floor + K.CARBON_SPEECH_FLOOR_MARGIN_DB, loud - K.LOCAL_GATE_RANGE_DB)
+
+    body = _band_level_db(x, sr, K.CARBON_BODY_HZ, K.CARBON_FRAME_WIN_S, hop)
+    hiss = _band_level_db(x, sr, K.CARBON_HISS_HZ, K.CARBON_FRAME_WIN_S, hop)
+    share = K.CARBON_BODY_CORE_WEIGHT
+    tilt = (body + share * core_db) / (1.0 + share) - hiss
+    voice = _ramp(tilt, K.CARBON_BREATH_TILT_MIN_DB, K.CARBON_GATE_RAMP_DB)
+    for s, v in zip(sm.syllables, voicing, strict=True):
+        # the consonant of a sung syllable belongs to it; what follows its vowel has to pass the breath test itself
+        a, b = np.searchsorted(t, (s.onset_s - K.ONSET_PRE_S, s.nucleus_end_s))
+        voice[a:b] = np.maximum(voice[a:b], v)
+    raw = voice * _ramp(level_db - gate, 0.0, K.CARBON_GATE_RAMP_DB)
+
+    def _nucleus_mean(s: Syllable) -> float:
+        a, b = np.searchsorted(t, (s.nucleus_start_s, s.nucleus_end_s))
+        return float(np.mean(raw[min(a, raw.size - 1) : b + 1]))
+
+    spoken = [i for i, s in enumerate(sm.syllables) if voicing[i] > 0.0 or _nucleus_mean(s) >= 0.5]
+    groups: list[list[int]] = []
+    for i in spoken:
+        if groups and sm.syllables[i].onset_s - sm.syllables[groups[-1][-1]].end_s <= gap_s:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    groups = [g for g in groups if np.any(voicing[g] > 0.0)]  # a noise with a body but no sung syllable around it is no phrase
+    inside = np.zeros(t.size, dtype=bool)
+    for g in groups:
+        first, last = sm.syllables[g[0]], sm.syllables[g[-1]]
+        inside |= (t >= first.onset_s - K.ONSET_PRE_S) & (t <= last.end_s + K.CARBON_PHRASE_TAIL_S)
+    fill = 2 * round(0.5 * K.CARBON_CONSONANT_FILL_S / hop_s) + 1
+    weight = np.where(inside, ndimage.grey_closing(np.where(inside, raw, 0.0), size=fill), 0.0)
+    return _SpeechFrames(
+        weight=weight,
+        heard=inside & (raw >= 0.5),
+        floor_db=floor,
+        syllables=tuple(sm.syllables[i] for g in groups for i in g),
+        phrase=np.asarray([k for k, g in enumerate(groups) for _ in g], dtype=int),
+    )
+
+
+def plan_backing_aware_ride(
+    x: np.ndarray,
+    inst_stereo: np.ndarray,
+    sr: int,
+    strength: float,
+    tempo_bpm: float,
+    syl_map: LocalSyllableMap | None = None,
+) -> RidePlan:
+    """Ride toward the typical voice-over-backing level around each moment, decided from the audio nearby only.
+
+    Compared with ``plan_local_syllable_ride`` it follows the backing's core band, also lifts murmured words, and moves
+    inside long syllables, so their tails stay audible. Rests and breaths keep 0 dB.
+    """
+    xs = np.asarray(x, dtype=np.float64)
+    gap_thr = breath_gap_s(tempo_bpm)
+    empty = RidePlan(float(strength), np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0, dtype=int), gap_thr, {"n_syllables": 0})
+    if strength <= 0.0:
+        return empty
+    hop = max(1, round(K.CARBON_FRAME_S * sr))
+    hop_s = hop / float(sr)
+    inst = np.atleast_2d(np.asarray(inst_stereo, dtype=np.float64))
+    mid = np.zeros(xs.size)
+    n_mid = min(xs.size, inst.shape[1])
+    mid[:n_mid] = np.mean(inst[:, :n_mid], axis=0)
+
+    v_core = _band_level_db(xs, sr, K.CARBON_CORE_HZ, K.CARBON_FRAME_WIN_S, hop)
+    v_level = _band_level_db(xs, sr, K.CARBON_BROADBAND_HZ, K.CARBON_FRAME_WIN_S, hop)
+    sp = _speech_frames(xs, sr, hop, v_level, v_core, syl_map or segment_syllables_local(xs, sr), gap_thr)
+    if len(sp.syllables) < K.MIN_SCORED_SYLLABLES or int(np.count_nonzero(sp.heard)) < K.SIBILANT_MIN_FRAMES:
+        return empty
+    t = np.arange(v_core.size) * hop_s
+    at, w = t[sp.heard], sp.weight[sp.heard]
+
+    # A backing far under its usual level masks nothing more, so it stops pulling the voice down with it
+    b_core = _band_level_db(mid, sr, K.CARBON_CORE_HZ, K.CARBON_BACKING_WIN_S, hop)
+    b_main = local_percentiles_db(b_core, hop_s, (K.MAIN_ARRANGEMENT_PERCENTILE,))[0]
+    over = v_core - np.maximum(b_core, b_main - K.BREAKDOWN_DROP_DB)
+    span_s = K.CARBON_REF_SPAN_BARS * K.BEATS_PER_BAR * K.SECONDS_PER_MINUTE / max(tempo_bpm, K.TEMPO_MIN_BPM)
+    points = np.arange(0, t.size, max(1, round(K.CARBON_POINT_S / hop_s)))
+
+    def _typical(level: np.ndarray) -> np.ndarray:
+        """Weighted median of the word frames within a bar of each frame."""
+        at_points = _sliding_reference_db(at, level[sp.heard], w, span_s, t[points])
+        found = np.isfinite(at_points)
+        return np.interp(t, t[points][found], at_points[found])
+
+    ref = _typical(over)[sp.heard]
+    ref = ref + K.CARBON_MIN_CORE_SNR_SHARE * np.maximum(K.CARBON_MIN_CORE_SNR_DB - ref, 0.0)
+    missing = ref - over[sp.heard]
+
+    # Smoothed over more than a consonant attack, so that it moves with its vowel; stop gaps and hisses take their neighbours' gain
+    win = 2 * round(0.5 * K.CARBON_SMOOTH_S / hop_s) + 1
+    hann = signal.windows.hann(win + 2)[1:-1]
+    known, wanted = np.zeros(t.size), np.zeros(t.size)
+    known[sp.heard] = w
+    wanted[sp.heard] = float(strength) * missing * w
+    # A word has its gain from its onset on: consonant and approach take what the start of the vowel asks for, so that the
+    # lift of the previous word's tail does not run into the next attack
+    lead_in = 0.5 * K.CARBON_SMOOTH_S
+    for s in sp.syllables:
+        a, b, c = np.searchsorted(t, (s.onset_s - lead_in, s.nucleus_start_s, min(s.nucleus_start_s + lead_in, s.nucleus_end_s)))
+        if a < b < c and np.any(known[b:c]):
+            wanted[a:b], known[a:b] = np.mean(wanted[b:c]), np.mean(known[b:c])
+    total = np.convolve(known, hann, mode="same")
+    near = total > K.EPS_POWER
+    wanted = np.interp(t, t[near], np.convolve(wanted, hann, mode="same")[near] / total[near])
+
+    exposed = _ramp(b_main - b_core, K.BREAKDOWN_DROP_DB, K.BREAKDOWN_FADE_DB)
+    wanted = np.where(wanted > 0.0, wanted * (1.0 - (1.0 - K.CARBON_BREAKDOWN_LIFT_SHARE) * exposed), wanted)
+    max_lift = np.clip(_typical(v_level) - sp.floor_db - K.SII_AUDIBILITY_RANGE_DB, 0.0, K.CARBON_MAX_RIDE_LIFT_DB)
+    limited = soft_limit_db(wanted, np.where(wanted > 0.0, max_lift, K.CARBON_MAX_RIDE_CUT_DB))
+    gain = _slew_limited(limited * sp.weight, K.CARBON_RIDE_SLEW_DB_PER_S * hop_s, sp.weight)
+
+    own = np.asarray([float(np.mean(np.interp(np.linspace(s.nucleus_start_s, s.nucleus_end_s, win), t, gain))) for s in sp.syllables])
+    quiet = missing >= K.GLIMPSE_LOCAL_SNR_DB
+    got = gain[sp.heard]
+    closer = got[quiet] - float(np.median(got))  # a gain all frames share is undone by the level matching further down
+    r = K.REPORT_DECIMALS
+    stats = {
+        "planner": "carbon_backing_ride",
+        "n_syllables": len(sp.syllables),
+        "n_phrases": int(sp.phrase[-1]) + 1,
+        "quiet_frames_share": round(float(np.mean(quiet)), r),
+        # of the frames at least 3 dB under their surroundings: how many get half of what they miss, relative to the other frames
+        "quiet_frames_rescued_share": round(float(np.mean(closer >= 0.5 * missing[quiet])), r) if np.any(quiet) else None,
+        "gain_p10_db": round(float(np.percentile(got, K.ROBUST_LOW_PERCENTILE)), r),
+        "gain_p90_db": round(float(np.percentile(got, K.PERCENT_SCALE - K.ROBUST_LOW_PERCENTILE)), r),
+        "max_lift_db": round(max(0.0, float(np.max(gain))), r),
+        "max_cut_db": round(max(0.0, -float(np.min(gain))), r),
+    }
+    # The last point lies before the end of the audio: hold its gain
+    times, gains = np.append(t[points], xs.size / float(sr)), np.append(gain[points], gain[points[-1]])
+    return RidePlan(float(strength), times, gains, own, sp.phrase, gap_thr, stats, sp.syllables)
 
 
 def ride_curve_db(plan: RidePlan, n: int, sr: int) -> np.ndarray:

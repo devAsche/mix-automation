@@ -152,12 +152,16 @@ class LocalSyllableMap:
         Noise is there all the time, so it is no louder than the quiet moments of the passage (``floor_db``, which without a
         pause is soft singing) and no louder than the rests (which may hold nothing but breaths): the lower one counts.
         """
-        t = self.frame_times_s
-        rest = np.ones(t.size, dtype=bool)
+        rest = self.rest_frames(sung, self.frame_times_s)
+        return np.minimum(self.floor_db, local_percentiles_db(self.level_db, self.hop_s, (K.LOCAL_FLOOR_PERCENTILE,), rest)[0])
+
+    def rest_frames(self, sung: np.ndarray, times_s: np.ndarray) -> np.ndarray:
+        """Which of the (rising) ``times_s`` lie at least REST_GUARD_S away from every ``sung`` syllable."""
+        rest = np.ones(times_s.size, dtype=bool)
         for s, take in zip(self.syllables, sung, strict=True):
             if take:
-                rest[np.searchsorted(t, s.onset_s - K.REST_GUARD_S) : np.searchsorted(t, s.end_s + K.REST_GUARD_S)] = False
-        return np.minimum(self.floor_db, local_percentiles_db(self.level_db, self.hop_s, (K.LOCAL_FLOOR_PERCENTILE,), rest)[0])
+                rest[np.searchsorted(times_s, s.onset_s - K.REST_GUARD_S) : np.searchsorted(times_s, s.end_s + K.REST_GUARD_S)] = False
+        return rest
 
 
 def _importance_fir(sr: int) -> np.ndarray:

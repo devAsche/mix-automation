@@ -14,6 +14,7 @@ from scipy import signal
 from mix_automation.v8 import s1_export as v8_s1
 from mix_automation.v11 import dsp_core
 from mix_automation.v11 import engine as v11_engine
+from mix_automation.v11 import models as v11_models
 from mix_automation.v11.analyzer import diagnose_song
 from mix_automation.v11.models import (
     V11_2_FLAG_NAMES,
@@ -266,7 +267,7 @@ def test_new_switches_are_off_in_every_older_preset() -> None:
         assert not any(getattr(f, n) for n in V11_3_FLAG_NAMES)
         assert V11FeatureFlags.from_dict(f.to_dict()) == f
         assert all(isinstance(v, bool) for v in f.to_dict().values())
-    assert V11_3_PENDING_FLAGS <= set(V11_3_FLAG_NAMES) <= set(V11_2_FLAG_NAMES)
+    assert V11_3_PENDING_FLAGS == () and set(V11_3_FLAG_NAMES) <= set(V11_2_FLAG_NAMES)
     on = {k for k, v in V11FeatureFlags.v11_2_base().to_dict().items() if v}
     assert on == {
         "dynamic_lowmid_tamer", "onset_based_comp1_attack", "space_anchor_version_align", "graph_first_parity",
@@ -499,6 +500,7 @@ def test_parallel_buses_take_the_saturator_off_the_lead(tmp_path: Path, monkeypa
 
 @needs_template
 def test_recipe_and_intake_are_written_to_the_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v11_models, "V11_3_PENDING_FLAGS", ("light_serial_comp",))  # as if it were not written yet
     res, _out = _render(tmp_path, monkeypatch, smart_intake=True, light_serial_comp=True)
     stages = {e.get("stage"): e for e in res.stage_log}
     assert stages["smart_intake"]["intake_report"]["lead_files"] == ["x - main1.wav"]

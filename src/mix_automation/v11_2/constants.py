@@ -335,6 +335,76 @@ OPUS_SOFT_LIMIT_KNEE = _reg(
     "OPUS_SOFT_LIMIT_KNEE", 0.5, "E", "-", "ride gains are exact up to this share of their limit, then bend smoothly into it"
 )
 
+# v11.3 ride against the backing (carbon_backing_ride: ride.plan_backing_aware_ride)
+CARBON_FRAME_S = _reg(
+    "CARBON_FRAME_S", 0.005, "E", "s",
+    "frame spacing inside the backing-aware ride; at 25 ms the gains moved with the start sample of an excerpt (2.4-8.1 % of the sung "
+    "time more than 1.5 dB apart on 2 local songs)",
+)
+CARBON_POINT_S = _reg("CARBON_POINT_S", 0.025, "E", "s", "spacing of the ride's gain points; straight lines in between")
+CARBON_FRAME_WIN_S = _reg("CARBON_FRAME_WIN_S", 0.050, "E", "s", "Hann window of the voice levels: at least 3 periods of the lowest F0")
+CARBON_BACKING_WIN_S = _reg("CARBON_BACKING_WIN_S", 0.550, "E", "s", "Hann window of the backing level (~1 beat: tracks arrangement surges without pumping on single snare hits)")
+CARBON_CORE_HZ = _reg(
+    "CARBON_CORE_HZ", (800.0, 4000.0), "E", "Hz", "band in which voice and backing are compared: the intelligibility core (SII bands from 800 Hz)"
+)
+CARBON_BODY_HZ = _reg("CARBON_BODY_HZ", (140.0, 1200.0), "E", "Hz", "fundamental and first formant: present in sung and murmured words, weak in breaths")
+CARBON_HISS_HZ = _reg("CARBON_HISS_HZ", (4500.0, 9500.0), "E", "Hz", "band where an inhale is as strong as in the body band")
+CARBON_BROADBAND_HZ = _reg("CARBON_BROADBAND_HZ", (120.0, 9000.0), "E", "Hz", "band of the voice level compared with the noise floor")
+CARBON_BODY_CORE_WEIGHT = _reg("CARBON_BODY_CORE_WEIGHT", 0.5, "E", "-", "weight of the core level next to the body level in the breath test")
+CARBON_SPEECH_FLOOR_MARGIN_DB = _reg(
+    "CARBON_SPEECH_FLOOR_MARGIN_DB", 5.0, "E", "dB", "a frame counts as voice from this far above the noise floor of the take"
+)
+CARBON_BREATH_TILT_MIN_DB = _reg(
+    "CARBON_BREATH_TILT_MIN_DB", 6.0, "E", "dB",
+    "voice has at least this much more body / core than hiss: 95 % of the sung nuclei of 3 local takes stand above 12 dB, "
+    "the breaths mostly below 5 dB (2026-12-25)",
+)
+CARBON_GATE_RAMP_DB = _reg("CARBON_GATE_RAMP_DB", 4.0, "E", "dB", "range over which the two voice tests open (no switch at their border)")
+CARBON_CONSONANT_FILL_S = _reg(
+    "CARBON_CONSONANT_FILL_S", 0.150, "E", "s", "stops and hisses up to this length between voiced frames belong to the word; an inhale is longer"
+)
+CARBON_PHRASE_TAIL_S = _reg("CARBON_PHRASE_TAIL_S", 0.040, "E", "s", "a phrase stays open this long after its last syllable")
+CARBON_REF_SPAN_BARS = _reg("CARBON_REF_SPAN_BARS", 2.0, "E", "bars", "whole width of the Hann-weighted reference median (as OPUS_REF_SPAN_BARS)")
+CARBON_MIN_CORE_SNR_DB = _reg(
+    "CARBON_MIN_CORE_SNR_DB", -1.0, "A", "dB",
+    "voice over backing in the core below which a whole phrase counts as sunk (both staged at -18); starting point, not yet set by a blind test",
+)
+CARBON_MIN_CORE_SNR_SHARE = _reg("CARBON_MIN_CORE_SNR_SHARE", 0.3, "A", "-", "share of the way a sunk phrase is pulled up to it; starting point")
+CARBON_BREAKDOWN_LIFT_SHARE = _reg(
+    "CARBON_BREAKDOWN_LIFT_SHARE", 0.5, "A", "-", "share of a lift that is kept in a breakdown, where the voice is exposed; starting point"
+)
+CARBON_SMOOTH_S = _reg(
+    "CARBON_SMOOTH_S", 0.110, "E", "s", "Hann window of the wanted gain: longer than a consonant attack (20-35 ms), shorter than a vowel tail (250-600 ms)"
+)
+CARBON_MAX_RIDE_LIFT_DB = _reg(
+    "CARBON_MAX_RIDE_LIFT_DB", 9.0, "A", "dB", "largest lift; above 6.99 dB the rest moves into the Vocal Raw WAV (raw_track_trim_db); Carbon plan"
+)
+CARBON_MAX_RIDE_CUT_DB = _reg("CARBON_MAX_RIDE_CUT_DB", 5.0, "A", "dB", "largest cut; Carbon plan")
+CARBON_RIDE_SLEW_DB_PER_S = _reg("CARBON_RIDE_SLEW_DB_PER_S", 85.0, "E", "dB/s", "steepest gain change: fast enough for 16th-note quiet words while click-free at rest edges")
+
+# v11.3 lighter serial compression (planner.build_chain_plan, light_serial_comp). The ride and FX Mid Body carry the words, so the
+# lead inserts only catch peaks and even out what is left. All from the Carbon plan, not yet set by a blind test.
+LIGHT_COMP_MICRO_RELAX_DB = _reg("LIGHT_COMP_MICRO_RELAX_DB", 1.2, "A", "dB", "wider target of the output micro-dynamics")
+LIGHT_COMP_MICRO_RANGE_DB = _reg("LIGHT_COMP_MICRO_RANGE_DB", (4.6, 8.5), "A", "dB", "bounds of that target")
+LIGHT_COMP_PEAK_SCALE = _reg("LIGHT_COMP_PEAK_SCALE", 0.55, "A", "-", "share of the planned peak-catcher gain reduction that is kept")
+LIGHT_COMP_PEAK_GR_RANGE_DB = _reg("LIGHT_COMP_PEAK_GR_RANGE_DB", (1.2, 2.8), "A", "dB", "bounds of the peak-catcher gain reduction")
+LIGHT_COMP_PEAK_RATIO = _reg("LIGHT_COMP_PEAK_RATIO", (2.5, 3.0), "A", "-", "peak-catcher ratio with two / three stages")
+LIGHT_COMP_PEAK_ATTACK_MS = _reg(
+    "LIGHT_COMP_PEAK_ATTACK_MS", 2.0, "A", "ms", "slowest peak-catcher attack: shorter than a consonant attack, so onsets are not left standing out"
+)
+LIGHT_COMP_LEVELER_MAX_GR_DB = _reg(
+    "LIGHT_COMP_LEVELER_MAX_GR_DB", (3.2, 3.8, 4.2), "A", "dB", "ceiling of the leveller's gain reduction with one / two / three stages"
+)
+LIGHT_COMP_GLUE_MAX_GR_DB = _reg("LIGHT_COMP_GLUE_MAX_GR_DB", 1.0, "A", "dB", "ceiling of the Vocal Bus glue")
+LIGHT_COMP_THREE_STAGE_DENSITY = _reg(
+    "LIGHT_COMP_THREE_STAGE_DENSITY", 0.62, "A", "-", "packing density from which a third stage is allowed (as v11), together with..."
+)
+LIGHT_COMP_THREE_STAGE_SWING_DB = _reg("LIGHT_COMP_THREE_STAGE_SWING_DB", 12.5, "A", "dB", "...this phrase-level swing (as v11)")
+LIGHT_COMP_OPTO_DRIVE = _reg("LIGHT_COMP_OPTO_DRIVE", 0.25, "A", "-", "saturation taste from which the coloured optical leveller is chosen again")
+LIGHT_COMP_OPTO_TILT = _reg(
+    "LIGHT_COMP_OPTO_TILT", -4.9, "A", "dB/oct", "...or a backing at least this dark (the v11 LA-2A rule) that is not a rock wall or bright pop"
+)
+
 # v11.3 low-mid excess against the backing (v11_2/tonal.py, lowmid_snr_excess_eq)
 FWHM_PER_SIGMA = _reg("FWHM_PER_SIGMA", 2.3548, "P", "-", "full width at half maximum of a Gaussian, 2 sqrt(2 ln 2)")
 LOWMID_MIN_CENTER_HZ = _reg(
@@ -403,7 +473,7 @@ ROOM_BUDGET_RT60_S = _reg(
 ROOM_BUDGET_MAX_DB = _reg(
     "ROOM_BUDGET_MAX_DB", 2.0, "A", "dB", "largest cut of the room and plate sends for a roomy take; starting point, not yet set by a blind test"
 )
-SPACE_REF_LPF_HZ = _reg("SPACE_REF_LPF_HZ", 4400.0, "A", "Hz", "plate low-pass at which the planned send levels are left alone; starting point")
+SPACE_REF_LPF_HZ = _reg("SPACE_REF_LPF_HZ", 5200.0, "A", "Hz", "plate low-pass at which the planned send levels are left alone; starting point")
 SPACE_BRIGHT_COMP_DB_PER_OCT = _reg(
     "SPACE_BRIGHT_COMP_DB_PER_OCT", 1.15, "A", "dB/oct",
     "a brighter tail is heard as wetter at the same level (notes: warm snow mile and Eva slightly dry, bright demon's shot "
@@ -516,6 +586,31 @@ PARALLEL_BODY_RELEASE_MS = _reg(
 PARALLEL_BODY_TARGET_GR_DB = _reg(
     "PARALLEL_BODY_TARGET_GR_DB", 10.0, "A", "dB", "gain reduction of the parallel body compressor on sung frames (Carbon plan)"
 )
+PARALLEL_BODY_LO_OVER_FLOOR = _reg(
+    "PARALLEL_BODY_LO_OVER_FLOOR", 1.25, "A", "-", "FX Mid Body starts this far (ratio) above the singer's voice floor (Carbon plan)"
+)
+PARALLEL_BODY_LO_OVER_BOOM = _reg(
+    "PARALLEL_BODY_LO_OVER_BOOM", 1.10, "A", "-", "...and this far above the centre of a low-mid excess, so the return adds no boom (Carbon plan)"
+)
+PARALLEL_BODY_BOOM_MIN_DB = _reg("PARALLEL_BODY_BOOM_MIN_DB", 2.5, "A", "dB", "low-mid excess from which that second rule counts (Carbon plan)")
+PARALLEL_BODY_LO_RANGE_HZ = _reg("PARALLEL_BODY_LO_RANGE_HZ", (200.0, 520.0), "A", "Hz", "bounds of the lower edge (Carbon plan)")
+PARALLEL_BODY_HI_RANGE_HZ = _reg(
+    "PARALLEL_BODY_HI_RANGE_HZ", (2600.0, 4200.0), "A", "Hz", "bounds of the upper edge, PRESENCE_MAX_SIBILANT_SHARE of f_sib_lo_hz (Carbon plan)"
+)
+
+# v11.3 harmony bus inserts (dsp_core._polish_harmony_group, harmony_bus_polish); Carbon plan, not yet set by a blind test
+HARMONY_POCKET_DB = _reg("HARMONY_POCKET_DB", -1.8, "A", "dB", "dip of the harmonies where the lead has its presence")
+HARMONY_POCKET_Q = _reg("HARMONY_POCKET_Q", 1.1, "A", "-", "Q of that dip")
+HARMONY_POCKET_DEFAULT_HZ = _reg("HARMONY_POCKET_DEFAULT_HZ", 2500.0, "A", "Hz", "its centre when the song has no measured presence pocket")
+HARMONY_AIR_DB = _reg("HARMONY_AIR_DB", -1.5, "A", "dB", "high shelf: the lead keeps the air")
+HARMONY_AIR_HZ = _reg("HARMONY_AIR_HZ", 7500.0, "A", "Hz", "its frequency")
+HARMONY_AIR_Q = _reg("HARMONY_AIR_Q", 0.8, "A", "-", "its Q")
+HARMONY_COMP_RATIO = _reg("HARMONY_COMP_RATIO", 3.5, "A", "-", "harmony bus compressor ratio")
+HARMONY_COMP_ATTACK_MS = _reg("HARMONY_COMP_ATTACK_MS", 1.0, "A", "ms", "attack: consonants of the harmonies stay behind the lead's")
+HARMONY_COMP_RELEASE_MS = _reg("HARMONY_COMP_RELEASE_MS", 85.0, "A", "ms", "release")
+HARMONY_COMP_TARGET_GR_DB = _reg("HARMONY_COMP_TARGET_GR_DB", 3.2, "A", "dB", "gain reduction on sung frames")
+HARMONY_DEESS_RESIDUAL_JND = _reg("HARMONY_DEESS_RESIDUAL_JND", 0.5, "A", "JND", "sibilant excess the harmonies may keep (the lead: 1 JND)")
+HARMONY_DEESS_ATTACK_JND = _reg("HARMONY_DEESS_ATTACK_JND", 1.5, "A", "JND", "HF their consonant attacks may lose (the lead: 1 JND)")
 
 # ---------------------------------------------------------------------------------------------
 # D layer: derivation rules (values are computed at run time; documented here for the audit)
@@ -555,6 +650,10 @@ DERIVATIONS: dict[str, str] = {
     "in the strongest connected region above JND_LEVEL_DB (tonal.measure_lowmid_snr)",
     "raw_track_trim_db": "static gain moved from the Vocal Raw fader lane into its WAV so that ride + pan compensation "
     "stays under S1_FADER_MAX_DB (ride.raw_track_trim_db)",
+    "parallel_mid_band_hz": "FX Mid Body edges from the singer: above f_floor_hz and above a low-mid excess, below f_sib_lo_hz "
+    "(parallel.singer_mid_band_hz)",
+    "harmony_common_gain_db with harmony_bus_polish": "the same rule, but the gain is the fader of the harmony buses: their compressor "
+    "keeps the level it was calibrated at, and the loss stays a function of one linear gain (dsp_core._render_harmony)",
     "parallel_fader_db": "return fader that puts the parallel band at its return level under the lead's own band, lowered "
     "until dry + return is nowhere more than JND_SPECTRAL_RIPPLE_DB under the dry lead in 1/3-octave bands "
     "(parallel.solve_return_fader)",
