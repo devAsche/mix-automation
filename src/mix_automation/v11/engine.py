@@ -48,9 +48,13 @@ from mix_automation.v11.models import (
     V11FeatureFlags,
     V11MacroIntent,
     V11RenderResult,
+    default_feature_flags,
 )
 from mix_automation.v11.planner import build_chain_plan, format_plan_markdown
+from mix_automation.v11_2 import constants as K2
+from mix_automation.v11_2.cache import DIAG_CACHE_DIR, diagnose_song_cached
 from mix_automation.v11_2.harmony import HarmonyLane, discover_harmony_lanes
+from mix_automation.v11_2.intake import resolve_song_intake
 from mix_automation.v11_2.profiler import StageProfiler
 
 DEFAULT_PREF_PATH = Path("profiles/v11_user_preferences.json")
@@ -359,6 +363,25 @@ def _export_v11_studio_one_song(
         )
         lead_sends.append(SendSpec(dest_uid=uid_delay, dest_label="FX Delay", level_db=0.0))
 
+    for key in ("mid_sat", "mid_body"):
+        if key in fx_meta:
+            uid_mid = v8_s1._uid()
+            mid_label = str(fx_meta[key]["channel"])
+            fx_channels.append(
+                BusChannelSpec(
+                    kind="AudioEffectChannel",
+                    uid=uid_mid,
+                    label=mid_label,
+                    color="FFD35400",
+                    gain_db=float(fx_meta[key]["fader_db"]),
+                    dest_uid=uid_vbus,
+                    dest_label="Vocal Bus",
+                    solo_safe=True,
+                    inserts=_inserts_for(mid_label),
+                )
+            )
+            lead_sends.append(SendSpec(dest_uid=uid_mid, dest_label=mid_label, level_db=0.0))
+
     # Encode multi-cue distance-lock automation into Studio One native `.envelopex` on Vocal Lead
     auto_t = np.asarray(render_out["auto_times_s"], dtype=np.float64)
     auto_db = np.asarray(render_out["auto_values_db"], dtype=np.float64)
@@ -419,8 +442,43 @@ def _export_v11_studio_one_song(
             for lane, wav, h in harmony_wavs
         ]
 
-    tracks = [
-        LiveTrackSpec(
+    if render_out.get("lead_on_bus"):
+        # Non-destructive ride: unridden take on "Vocal Raw" (volume lane = ride + pan-law compensation) -> stereo
+        # "Vocal Lead" bus (inserts, sends, distance automation on the bus volume) -> Vocal Bus, as rendered.
+        raw = render_out["ride"]["raw_track"]
+        uid_lead = v8_s1._uid()
+        group_buses.insert(
+            0,
+            BusChannelSpec(
+                kind="AudioGroupChannel",
+                uid=uid_lead,
+                label="Vocal Lead",
+                color="FF33AAFF",
+                gain_db=lead_fader_db,
+                dest_uid=uid_vbus,
+                dest_label="Vocal Bus",
+                inserts=_inserts_for(CH_LEAD),
+                sends=(*lead_sends, *sc_sends),
+                automation_read=True,
+                volume_envelopex=env_bytes,
+            ),
+        )
+        lead_track = LiveTrackSpec(
+            name="Vocal Raw",
+            wav=lead_raw_wav,
+            color="FF33AAFF",
+            stereo=False,
+            gain_db=-float(K2.S1_MONO_TO_STEREO_PAN_DB) - float(raw["trim_db"]),  # the lane at 0 dB ride
+            dest_uid=uid_lead,
+            dest_label="Vocal Lead",
+            automation_read=True,
+            volume_envelopex=s1_auto.encode_envelopex(
+                [(t_s * tempo_bpm / 60.0, g_db) for t_s, g_db in raw["lane_points_s_db"]]
+            ),
+            show_volume_lane=True,
+        )
+    else:
+        lead_track = LiveTrackSpec(
             name="Vocal Lead (v11)",
             wav=lead_raw_wav,
             color="FF33AAFF",
@@ -433,7 +491,9 @@ def _export_v11_studio_one_song(
             automation_read=True,
             volume_envelopex=env_bytes,
             show_automation=True,
-        ),
+        )
+    tracks = [
+        lead_track,
         *(
             [
                 LiveTrackSpec(
@@ -498,17 +558,35 @@ def run_v11_song(
     feature_flags: V11FeatureFlags | None = None,
     ride_strength: float | None = None,
     harmony_level_offset_db: float = 0.0,
+    extra_params: dict[str, Any] | None = None,
+    recipe_name: str | None = None,
+    cache_diagnosis: bool = True,
 ) -> V11RenderResult:
-    """Run the full v11 pipeline (or fast representative slice) for a song directory."""
+    """Run the full v11 pipeline (or fast representative slice) for a song directory.
+
+    ``cache_diagnosis`` keeps the diagnosis of a song on disk (data/cache/v11_diag); it is made again when the
+    audio or the diagnosis code changes. ``extra_params`` / ``recipe_name`` come from a recipe (v11_2/recipes.py).
+    """
     t0 = time.perf_counter()
     prof = StageProfiler()
     out_dir.mkdir(parents=True, exist_ok=True)
+    flags = feature_flags or default_feature_flags()
+    head_log: list[dict[str, Any]] = [{"stage": "recipe", "name": recipe_name}] if recipe_name else []
+    lanes: list[HarmonyLane] = []
     with prof.stage("load_audio"):
-        lead_full, inst_full, sr, song_name = load_song_audio_pair(song_dir)
+        if flags.smart_intake:
+            bundle = resolve_song_intake(song_dir, smart=True, with_harmony=flags.harmony_lanes)
+            lead_full, inst_full, sr, song_name = bundle.lead_mono, bundle.inst_stereo, bundle.sr, bundle.song_name
+            lanes = bundle.harmony_lanes
+            head_log.append({"stage": "smart_intake", "intake_report": bundle.intake_report})
+        else:
+            lead_full, inst_full, sr, song_name = load_song_audio_pair(song_dir)
 
     # Always diagnose on the full song so dynamic plugin selection reflects the whole track
     with prof.stage("diagnose"):
-        diag = precomputed_diag or diagnose_song(lead_full, inst_full, sr, song_name=song_name)
+        diag = precomputed_diag or diagnose_song_cached(
+            diagnose_song, lead_full, inst_full, sr, song_name, DIAG_CACHE_DIR if cache_diagnosis else None
+        )
 
     if intent is None or cue_weights is None:
         saved_i, saved_w = load_user_preferences(diag=diag, feature_flags=feature_flags)
@@ -521,10 +599,10 @@ def run_v11_song(
         enable_backing_ducking=enable_backing_ducking,
         feature_flags=feature_flags,
         ride_strength=ride_strength,
+        extra_params=extra_params,
     )
 
-    lanes: list[HarmonyLane] = []
-    if plan.feature_flags.harmony_lanes:
+    if plan.feature_flags.harmony_lanes and not flags.smart_intake:
         with prof.stage("harmony_lanes"):
             lanes = discover_harmony_lanes(song_dir, sr, lead_full.size, lead_full)
 
@@ -582,9 +660,17 @@ def run_v11_song(
         # Export the exact chain input (gain-staged, plus the printed M5 ride) so Studio One reproduces 1:1
         g_lin = 10.0 ** (float(render_out["lead_in_gain_db"]) / 20.0)
         staged = (lead_in.astype(np.float64) * g_lin).astype(np.float32)
-        sf.write(lead_raw_wav, render_out.get("lead_chain_input", staged), sr, subtype="PCM_24")
         backup_wav: Path | None = None
-        if render_out.get("ride"):
+        if render_out.get("lead_on_bus"):
+            # The ride stays an editable volume lane: the WAV is the take at one constant gain, so no backup is needed
+            trim_lin = 10.0 ** (float(render_out["ride"]["raw_track"]["trim_db"]) / 20.0)
+            raw_take = (render_out["lead_staged"].astype(np.float64) * trim_lin).astype(np.float32)
+            fits_pcm = float(np.max(np.abs(raw_take), initial=0.0)) < 1.0
+            sf.write(lead_raw_wav, raw_take, sr, subtype="PCM_24" if fits_pcm else "FLOAT")
+            (out_dir / "ride.json").write_text(json.dumps(render_out["ride"], ensure_ascii=False, indent=1), encoding="utf-8")
+        else:
+            sf.write(lead_raw_wav, render_out.get("lead_chain_input", staged), sr, subtype="PCM_24")
+        if render_out.get("ride") and not render_out.get("lead_on_bus"):
             backup_wav = stems_dir / "Vocal_Lead_NoRide_Backup.wav"
             sf.write(backup_wav, staged, sr, subtype="PCM_24")
             (out_dir / "ride.json").write_text(json.dumps(render_out["ride"], ensure_ascii=False, indent=1), encoding="utf-8")
@@ -609,7 +695,7 @@ def run_v11_song(
         )
         song_path_str = str(song_path)
     prof.records.append(("s1_export", time.perf_counter() - t_s1))
-    stage_log = [*render_out["stage_log"], {"stage": "profile", "seconds": {k: round(v, 2) for k, v in prof.summary().items()}}]
+    stage_log = [*head_log, *render_out["stage_log"], {"stage": "profile", "seconds": {k: round(v, 2) for k, v in prof.summary().items()}}]
 
     elapsed = time.perf_counter() - t0
     res = V11RenderResult(

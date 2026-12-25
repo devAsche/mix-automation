@@ -212,6 +212,78 @@ ASHMAN_D_MIN = _reg(
 )
 
 # ---------------------------------------------------------------------------------------------
+# v11.3 shared foundation: song intake (v11_2/intake.py)
+# ---------------------------------------------------------------------------------------------
+SONG_RATE_HZ = _reg("SONG_RATE_HZ", 44100, "E", "Hz", "working sample rate of the v11 engine and its Studio One songs")
+INTAKE_RATE_HZ = _reg("INTAKE_RATE_HZ", 8000.0, "E", "Hz", "sample rate of the intake comparisons (speech band, fast FFT)")
+INTAKE_FRAME_S = _reg("INTAKE_FRAME_S", 0.050, "E", "s", "frame of the intake level envelopes")
+SAME_RECORDING_CORR = _reg(
+    "SAME_RECORDING_CORR", 0.95, "E", "-",
+    "two files are exports of one recording when their waveforms correlate above this at the best lag: copies measure "
+    "0.99-1.00, two takes of one part 0.00-0.48 (all 8 local songs, 2026-12-25)",
+)
+SAME_RECORDING_MAX_LAG_S = _reg(
+    "SAME_RECORDING_MAX_LAG_S", 0.050, "E", "s", "lag searched when comparing two exports (DAW latency / export offset)"
+)
+SAME_RECORDING_ENVELOPE_MIN = _reg(
+    "SAME_RECORDING_ENVELOPE_MIN", 0.80, "E", "-",
+    "cosine similarity of the level envelopes below which the waveform comparison is skipped (speed only: copies are ~1)",
+)
+LEAD_OVERLAP_MAX_RATIO = _reg(
+    "LEAD_OVERLAP_MAX_RATIO", 0.50, "E", "-",
+    "two lead files are takes of the same part when they sing together for more than this share of the shorter one "
+    "(punch-ins of one comp overlap 0.00-0.03, repeated takes 0.80-1.00)",
+)
+INTAKE_SUNG_DROP_DB = _reg(
+    "INTAKE_SUNG_DROP_DB", 20.0, "E", "dB", "a frame is sung when it is within this of the loudest frame of its file"
+)
+INTAKE_SILENT_PEAK_DB = _reg(
+    "INTAKE_SILENT_PEAK_DB", -75.0, "E", "dBFS", "a stem whose peak stays below this is an empty export (as audio_loader)"
+)
+TAKE_MTIME_MARGIN_S = _reg(
+    "TAKE_MTIME_MARGIN_S", 60.0, "E", "s",
+    "a take counts as newer only when all its files were written at least this long after the other take's files "
+    "(one DAW export writes its files within seconds)",
+)
+TAKE_UNCOVERED_WARN_S = _reg(
+    "TAKE_UNCOVERED_WARN_S", 2.0, "E", "s",
+    "warn when a dropped take sings this long where no kept lead sings (possible lost words)",
+)
+STEREO_MIN_SIDE_DB = _reg(
+    "STEREO_MIN_SIDE_DB", -40.0, "E", "dB",
+    "side/mid level above which a file is genuinely stereo: dithered dual-mono exports measure -84..-92 dB, "
+    "the off-vocal without 'inst' in its name -8.6 dB",
+)
+INST_MIN_ACTIVE_RATIO = _reg(
+    "INST_MIN_ACTIVE_RATIO", 0.5, "E", "-", "a backing track plays for at least this share of the song (vocal takes do not)"
+)
+INST_MIN_DURATION_RATIO = _reg(
+    "INST_MIN_DURATION_RATIO", 0.8, "E", "-", "a backing track is at least this long relative to the longest file"
+)
+
+# v11.3 non-destructive ride on the Vocal Raw track (v11_2/ride.py)
+RIDE_SIMPLIFY_TOL_DB = _reg(
+    "RIDE_SIMPLIFY_TOL_DB", 0.08, "E", "dB", "largest change when removing redundant ride points (well under the 0.5 dB JND)"
+)
+ENV_POINT_MIN_DT_S = _reg(
+    "ENV_POINT_MIN_DT_S", 0.002, "E", "s", "shortest ramp between two automation points (two points at one time are undefined)"
+)
+ENV_MAX_STEP_DB = _reg(
+    "ENV_MAX_STEP_DB", 2.0, "E", "dB",
+    "largest gain change between neighbouring points: keeps a ramp drawn straight in dB and one drawn straight in fader "
+    "value within 0.06 dB of each other, so the render does not depend on how Studio One interpolates",
+)
+ENV_TIME_DECIMALS = _reg("ENV_TIME_DECIMALS", 6, "E", "-", "rounding of exported automation times (1 us)")
+ENV_GAIN_DECIMALS = _reg("ENV_GAIN_DECIMALS", 4, "E", "-", "rounding of exported automation gains")
+
+# v11.3 parallel mid buses (v11_2/parallel.py)
+PARALLEL_FADER_RANGE_DB = _reg(
+    "PARALLEL_FADER_RANGE_DB", (-48.0, 10.0), "E", "dB", "search range of a parallel return fader (up to the S1 maximum)"
+)
+PARALLEL_WELCH_S = _reg("PARALLEL_WELCH_S", 0.0929, "E", "s", "4096 @ 44.1 kHz: resolves the 220 Hz band edge")
+PARALLEL_GRID_PER_OCT = _reg("PARALLEL_GRID_PER_OCT", 24.0, "E", "1/oct", "log-frequency grid of the summed response")
+
+# ---------------------------------------------------------------------------------------------
 # A layer: aesthetic coordinates theta and ear-approved legacy choices (learned / revisited later)
 # ---------------------------------------------------------------------------------------------
 HPF_SLOPE_DB_PER_OCT = _reg(
@@ -250,6 +322,44 @@ OCTAVE_REL_LEAD_DB = _reg(
     "recolours it, so it sits under an interval harmony; provisional, not yet set by a blind test",
 )
 
+PARALLEL_MID_BAND_HZ = _reg(
+    "PARALLEL_MID_BAND_HZ", (220.0, 3500.0), "A", "Hz",
+    "band allowed to distort / compress in parallel (GEMINI.md invariant 6: mid band only; the band of the v11 "
+    "saturator the user approved)",
+)
+PARALLEL_SAT_RETURN_DB = _reg(
+    "PARALLEL_SAT_RETURN_DB", -12.0, "A", "dB",
+    "FX Mid Sat return relative to the lead's own mid band (in phase: about +2 dB in the band); starting point, "
+    "not yet set by a blind test",
+)
+PARALLEL_SAT_DRIVE_SCALE = _reg(
+    "PARALLEL_SAT_DRIVE_SCALE", 2.0, "A", "-",
+    "drive of the parallel saturator relative to the planned inline amount, since only a -12 dB return is heard; "
+    "starting point, not yet set by a blind test",
+)
+PARALLEL_BODY_RETURN_DB = _reg(
+    "PARALLEL_BODY_RETURN_DB", -10.0, "A", "dB",
+    "FX Mid Body return relative to the lead's own mid band; starting point, not yet set by a blind test",
+)
+PARALLEL_SAT_LPF_DB_PER_OCT = _reg(
+    "PARALLEL_SAT_LPF_DB_PER_OCT", 12.0, "A", "dB/oct",
+    "both low-passes of FX Mid Sat: keeps the highs out of the saturator; allows a return of about -13 dB on the local "
+    "voices before the sum dips by 1 dB (2026-12-25)",
+)
+PARALLEL_BODY_LPF_DB_PER_OCT = _reg(
+    "PARALLEL_BODY_LPF_DB_PER_OCT", 6.0, "A", "dB/oct",
+    "both low-passes of FX Mid Body: the compressor lifts what leaks above the band on consonants, and 12 dB/oct filters "
+    "return it phase-inverted (1.5-2.0 dB cut at 3-4 kHz for a -10 dB return on 3 local voices; 6 dB/oct: none there)",
+)
+PARALLEL_BODY_RATIO = _reg("PARALLEL_BODY_RATIO", 8.0, "A", "-", "ratio of the parallel body compressor (Carbon plan)")
+PARALLEL_BODY_ATTACK_MS = _reg("PARALLEL_BODY_ATTACK_MS", 1.0, "A", "ms", "attack of the parallel body compressor (Carbon plan)")
+PARALLEL_BODY_RELEASE_MS = _reg(
+    "PARALLEL_BODY_RELEASE_MS", 75.0, "A", "ms", "release of the parallel body compressor (Carbon plan)"
+)
+PARALLEL_BODY_TARGET_GR_DB = _reg(
+    "PARALLEL_BODY_TARGET_GR_DB", 10.0, "A", "dB", "gain reduction of the parallel body compressor on sung frames (Carbon plan)"
+)
+
 # ---------------------------------------------------------------------------------------------
 # D layer: derivation rules (values are computed at run time; documented here for the audit)
 # ---------------------------------------------------------------------------------------------
@@ -281,6 +391,11 @@ DERIVATIONS: dict[str, str] = {
     "harmony_common_gain_db": "gain on all harmony faders at which the lead's vowel audibility A drops by "
     "HARMONY_LEAD_LOSS_DB when the harmony bus joins the backing (perceptual.audibility_loss_fn, "
     "harmony.solve_level_for_loss)",
+    "raw_track_trim_db": "static gain moved from the Vocal Raw fader lane into its WAV so that ride + pan compensation "
+    "stays under S1_FADER_MAX_DB (ride.raw_track_trim_db)",
+    "parallel_fader_db": "return fader that puts the parallel band at its return level under the lead's own band, lowered "
+    "until dry + return is nowhere more than JND_SPECTRAL_RIPPLE_DB under the dry lead in 1/3-octave bands "
+    "(parallel.solve_return_fader)",
 }
 
 TRIVIAL_LITERALS: frozenset[float] = frozenset({0.0, 1.0, 2.0, 0.5, 10.0, 20.0, -1.0})

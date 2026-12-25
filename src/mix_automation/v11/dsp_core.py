@@ -44,6 +44,7 @@ from mix_automation.v11.analyzer import (
 from mix_automation.v11.models import (
     ChainPlan,
     DistanceCueWeights,
+    PluginStageSpec,
     SongDiagnosis,
 )
 from mix_automation.v11_2 import constants as K2
@@ -57,8 +58,19 @@ from mix_automation.v11_2.harmony import (
     solve_level_for_loss,
     solve_mono_safe_width,
 )
+from mix_automation.v11_2.parallel import (
+    ParallelMidSpec,
+    parallel_mid_spec,
+    solve_return_fader,
+)
 from mix_automation.v11_2.perceptual import audibility_loss_fn, hf_reduction_db, sibilance_frames
-from mix_automation.v11_2.ride import apply_ride, plan_syllable_ride
+from mix_automation.v11_2.ride import (
+    apply_ride,
+    plan_syllable_ride,
+    raw_track_lane_db,
+    raw_track_trim_db,
+    ride_automation_points,
+)
 from mix_automation.v11_2.twins import calibrate_duck_threshold, s1_compressor_twin
 
 LEAD_WORK_LEVEL_DB = -18.0
@@ -75,21 +87,56 @@ CH_MASTER = "Master"
 # Empirically verified plugins that MUST be loaded fresh (never reused across calls):
 # - phoenix_verb rejects 2nd rvb_time write
 # - vocal_doubler drifts +2.2 dB on 2nd call
-# - persistent_q global states can linger between distinct pre/post EQ instances
+# - persistent_q global states can linger between distinct pre/post EQ instances (PluginPool.fast_pq_reuse puts one
+#   instance back to its factory state instead of loading it again)
 _NO_CACHE_KEYS = frozenset({"phoenix_verb", "vocal_doubler", "persistent_q"})
+
+
+_PQ_FLUSH_S = 0.5
 
 
 class PluginPool:
     """Safe session-level VST3 cache to eliminate redundant 25s WaveShell reloads across A/B slices."""
 
-    def __init__(self, *, enabled: bool = True) -> None:
+    def __init__(self, *, enabled: bool = True, fast_pq_reuse: bool = True) -> None:
         self.enabled = enabled
+        self.fast_pq_reuse = fast_pq_reuse
         self._cache: dict[str, tuple[Any, dict[str, Any]]] = {}
+        self._pq: tuple[Any, dict[str, Any], bytes] | None = None
+        self._roles: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
+
+    def _acquire_pq(self, pmap: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        """One Persistent Q for the whole session: its factory state is written back and the parameter smoothing runs
+        out on silence, which takes 0.02 s where a fresh load takes 4-8 s (nulls at -160 dB, render_time.py)."""
+        if self._pq is not None:
+            plug, rec0, factory = self._pq
+            with contextlib.suppress(Exception):
+                plug.raw_state = factory
+                plug(np.zeros((2, int(K2.SONG_RATE_HZ * _PQ_FLUSH_S)), dtype=np.float32), K2.SONG_RATE_HZ, reset=True)
+                return plug, dict(rec0)
+            self._pq = None  # the state was refused: fall through to a fresh instance
+        plug, rec0 = v8_chain.load_stage_plugin(pmap["persistent_q"])
+        with contextlib.suppress(Exception):
+            self._pq = (plug, dict(rec0), bytes(plug.raw_state))
+        return plug, dict(rec0)
+
+    def acquire_role(self, plugin_key: str, role: str) -> tuple[Any, dict[str, Any]]:
+        """An instance of its own for ``role``: it keeps its settings while the shared instance is used elsewhere."""
+        slot = (plugin_key, role)
+        if not self.enabled or slot not in self._roles:
+            plug, rec0 = v8_chain.load_stage_plugin(get_plugin_map()[plugin_key])
+            self._roles[slot] = (plug, dict(rec0))
+        plug, rec0 = self._roles[slot]
+        with contextlib.suppress(Exception):
+            plug.reset()
+        return plug, dict(rec0)
 
     def acquire(self, plugin_key: str) -> tuple[Any, dict[str, Any]]:
         pmap = get_plugin_map()
         if plugin_key not in pmap:
             raise KeyError(f"Unknown plugin key: {plugin_key!r}")
+        if self.enabled and self.fast_pq_reuse and plugin_key == "persistent_q":
+            return self._acquire_pq(pmap)
         if self.enabled and plugin_key not in _NO_CACHE_KEYS and plugin_key in self._cache:
             plug, rec0 = self._cache[plugin_key]
             with contextlib.suppress(Exception):
@@ -1231,15 +1278,17 @@ def _gf_fx_returns(
     faders: dict[str, float] | None = None,
     duck_thr: dict[str, float] | None = None,
     collector: PresetCollector | None = None,
+    pan_gain: float = _S1_PAN_GAIN,
 ) -> tuple[np.ndarray, dict[str, Any], dict[str, float], dict[str, float]]:
     """Graph-First FX channels: plugin -> Persistent Q (HPF/LPF) -> native SC Compressor -> fader.
 
     ``lead_mono`` is the post-fader Lead signal feeding the sends and the sidechain keys. The Lead
-    is a mono track, so Studio One feeds each side of the stereo sends at the -3.01 dB pan law.
+    is a mono track, so Studio One feeds each side of the stereo sends at the -3.01 dB pan law
+    (``pan_gain``; 1.0 when the Lead is the stereo Vocal Lead bus of the non-destructive ride).
     With ``faders`` / ``duck_thr`` None they are derived here (pass 1); pass 2 reuses them unchanged.
     """
     sp = plan.space
-    lead = (_to_mono(lead_mono) * _S1_PAN_GAIN).astype(np.float32)
+    lead = (_to_mono(lead_mono) * pan_gain).astype(np.float32)
     lead_st = np.stack([lead, lead], axis=0)
     act = _active_mask_samples(lead.astype(np.float64), sr)
     dry_rms = float(np.sqrt(np.mean(lead[act].astype(np.float64) ** 2) + 1e-12))
@@ -1370,6 +1419,104 @@ def _gf_fx_returns(
     return fx_sum, meta, out_faders, out_thr
 
 
+def _configure_mid_band_pq(plug: Any, hpf_hz: float | None, lpf_hz: float, lpf_slope: float) -> None:
+    """Persistent Q for the parallel mid channel: [12 dB/oct high-pass +] low-pass, nothing else."""
+    _configure_persistent_q_bands(plug, hpf_hz=None, bands=[])
+    passes = [("Lowpass", float(np.clip(lpf_hz, 1800.0, 16000.0)), lpf_slope)]
+    if hpf_hz is not None:
+        passes.insert(0, ("Highpass", float(np.clip(hpf_hz, 80.0, 800.0)), 12.0))
+    for i, (kind, freq, slope) in enumerate(passes, start=1):
+        set_vst3_param_strict(plug, f"band_{i}_enabled", True)
+        set_vst3_param_strict(plug, f"band_{i}_type", kind)
+        set_vst3_param_strict(plug, f"band_{i}_frequency", freq)
+        set_vst3_param_strict(plug, f"band_{i}_slope", slope)
+
+
+def _configure_parallel_saturator(plug: Any, st: PluginStageSpec, drive_scale: float) -> dict[str, Any]:
+    if st.plugin_key == "saturation_knob":
+        amt = round(float(np.clip(float(st.params.get("amount", 1.2)) * drive_scale, 0.1, 10.0)), 1)
+        configure_softube_saturation(plug, amount=amt, sat_type=str(st.params.get("sat_type", "NEUTRAL")))
+        return {"plugin": st.plugin_key, "amount": amt}
+    drive = round(float(np.clip(float(st.params.get("drive_db", 3.2)) * drive_scale, 0.0, 14.0)), 2)
+    configure_slick_eq(
+        plug,
+        out_stage=str(st.params.get("out_stage", "Silky")),
+        drive_db=drive,
+        eq_model=str(st.params.get("eq_model", "American")),
+        high_gain_db=0.0,
+    )
+    if "auto_gain" in plug.parameters:
+        set_vst3_param_strict(plug, "auto_gain", True)
+    return {"plugin": st.plugin_key, "drive_db": drive}
+
+
+def _gf_parallel_mid(
+    pp: PluginPool,
+    spec: ParallelMidSpec,
+    lead_mono: np.ndarray,
+    sr: int,
+    *,
+    pan_gain: float,
+    frozen: dict[str, Any] | None = None,
+    collector: PresetCollector | None = None,
+) -> tuple[np.ndarray, dict[str, Any], dict[str, Any]]:
+    """FX Mid Sat / FX Mid Body channel: band-pass -> [compressor] -> [saturator] -> low-pass -> return fader.
+
+    ``lead_mono`` is the post-fader lead feeding the send. Without ``frozen`` (pass 1) the compressor and the return
+    fader are calibrated; pass 2 runs the same settings on the automated lead and captures the presets.
+    Returns (2xN return as it reaches the Vocal Bus, channel record, settings for pass 2).
+    """
+    lead = (_to_mono(lead_mono) * pan_gain).astype(np.float32)
+    x: np.ndarray = lead if frozen is None else np.stack([lead, lead], axis=0)
+    settings: dict[str, Any] = {} if frozen is None else frozen
+
+    def _capture(role: str, key: str, plug: Any, meta: dict[str, Any] | None = None) -> None:
+        if collector is not None:
+            collector.capture_plugin(spec.channel, role, key, plug, meta=meta)
+
+    pq, _ = pp.acquire("persistent_q")
+    _configure_mid_band_pq(pq, *spec.band_hz, spec.lpf_slope)
+    y = v8_chain.run_plugin(pq, x, sr)
+    _capture("mid_band_pass", "persistent_q", pq)
+
+    if spec.comp_plugin is not None:
+        if frozen is None:
+            plug_c, _ = pp.acquire_role(spec.comp_plugin, spec.channel)
+            y, comp_log = _calibrate_peak_catcher(
+                plug_c, spec.comp_plugin, y, sr, dict(spec.comp_params or {}), mono_only=False
+            )
+            settings["comp"] = (plug_c, {"plugin": spec.comp_plugin, **comp_log})
+        else:
+            y = v8_chain.run_plugin(settings["comp"][0], y, sr)
+        _capture("mid_comp", spec.comp_plugin, *settings["comp"])
+
+    if spec.saturator is not None:
+        if frozen is None:
+            plug_s, _ = pp.acquire_role(spec.saturator.plugin_key, spec.channel)
+            settings["sat"] = (plug_s, _configure_parallel_saturator(plug_s, spec.saturator, spec.drive_scale))
+        y = v8_chain.run_plugin(settings["sat"][0], y, sr)
+        _capture("mid_saturator", spec.saturator.plugin_key, *settings["sat"])
+
+    pq, _ = pp.acquire("persistent_q")
+    _configure_mid_band_pq(pq, None, spec.band_hz[1], spec.lpf_slope)
+    y = v8_chain.run_plugin(pq, y, sr)
+    _capture("mid_post_lpf", "persistent_q", pq)
+
+    if frozen is None:
+        act = _active_mask_samples(lead.astype(np.float64), sr)
+        settings["fader_db"], settings["sum"] = solve_return_fader(lead, y, sr, spec.band_hz, spec.return_rel_db, act)
+        y = np.stack([y, y], axis=0)
+    meta = {
+        "channel": spec.channel,
+        "fader_db": settings["fader_db"],
+        "band_hz": list(spec.band_hz),
+        "lpf_slope_db_per_oct": spec.lpf_slope,
+        **{k: settings[k][1] for k in ("comp", "sat") if k in settings},
+        **settings["sum"],
+    }
+    return y.astype(np.float64) * (10.0 ** (settings["fader_db"] / 20.0)), meta, settings
+
+
 def execute_v11_chain(
     vocal_mono: np.ndarray,
     inst_stereo: np.ndarray,
@@ -1387,6 +1534,13 @@ def execute_v11_chain(
     pp = pool or PluginPool(enabled=True)
     stage_log: list[dict[str, Any]] = []
     gf = bool(plan.feature_flags.graph_first_parity)
+    par_spec = parallel_mid_spec(plan)
+    if plan.feature_flags.pending or plan.feature_flags.ignored_without_graph_first:
+        stage_log.append({
+            "stage": "switches_without_effect",
+            "not_implemented_yet": list(plan.feature_flags.pending),
+            "need_graph_first_parity": list(plan.feature_flags.ignored_without_graph_first),
+        })
 
     v_raw = _to_mono(vocal_mono)
     inst_raw = _to_stereo_2xn(inst_stereo)
@@ -1408,12 +1562,28 @@ def execute_v11_chain(
         "inst_in_gain_db": round(inst_gain_db, 2),
     })
     ride_info: dict[str, Any] | None = None
+    lead_staged = x.astype(np.float32)
+    # True: the Lead is a stereo bus fed by a "Vocal Raw" track whose volume lane is the ride
+    lead_on_bus = False
     if plan.ride_strength > 0.0:
         # v11.2 M5: pre-compression syllable ride (uniform gain per syllable keeps the consonant balance)
         t_r = time.perf_counter()
+        # v11.3 stages 2 / 3: opus_local_ride and carbon_backing_ride choose their own RidePlan here
         ride = plan_syllable_ride(x, sr, plan.ride_strength)
-        x = apply_ride(x, sr, ride)
         ride_info = ride.to_dict()
+        ride_points: list[tuple[float, float]] = []
+        if gf and plan.feature_flags.non_destructive_ride_s1:
+            ride_points = ride_automation_points(ride.times_s, ride.gains_db)
+        if ride_points:
+            # Vocal Raw (mono, fader = ride + 3.01 dB) -> pan law -3.01 dB per side -> Vocal Lead bus: both sides
+            # receive exactly staged take x ride, the level the printed ride had
+            lead_on_bus = True
+            curve_db = s1_auto.eval_piecewise_linear_db(np.arange(x.size, dtype=np.float64) / float(sr), ride_points)
+            x = (x.astype(np.float64) * 10.0 ** (curve_db / 20.0)).astype(np.float32)
+            trim_db = raw_track_trim_db(ride_points)
+            ride_info["raw_track"] = {"trim_db": trim_db, "lane_points_s_db": raw_track_lane_db(ride_points, trim_db)}
+        else:
+            x = apply_ride(x, sr, ride)
         stage_log.append({"stage": "syllable_ride", **ride.stats, "strength": plan.ride_strength,
                           "elapsed_s": round(time.perf_counter() - t_r, 2)})
     lead_chain_input = x.astype(np.float32)
@@ -1423,7 +1593,13 @@ def execute_v11_chain(
     # ------------------------------------------------------------------
     for st in plan.lead_stages:
         t_stage = time.perf_counter()
-        actual_key = lead_mono_plugin_key(st.plugin_key)
+        if par_spec is not None and st is par_spec.saturator:
+            stage_log.append({
+                "slot_id": st.slot_id, "role": st.role, "plugin": st.plugin_key, "moved_to": par_spec.channel,
+            })
+            continue
+        # A bus is stereo in Studio One: the mono Waves variants only exist on the mono track version of the Lead
+        actual_key = st.plugin_key if lead_on_bus else lead_mono_plugin_key(st.plugin_key)
         mono_only = is_mono_only_plugin(actual_key)
         plug, rec0 = pp.acquire(actual_key)
         measured: dict[str, Any] = {}
@@ -1597,7 +1773,8 @@ def execute_v11_chain(
 
     lead_dry = x.astype(np.float32)
     # Per-channel dry Lead as it arrives on the stereo Vocal Bus (Studio One pan law under Graph-First)
-    pan_g = _S1_PAN_GAIN if gf else 1.0
+    lane_pan_g = _S1_PAN_GAIN if gf else 1.0  # mono harmony tracks
+    pan_g = 1.0 if lead_on_bus else lane_pan_g
     lead_ch = (lead_dry.astype(np.float64) * pan_g).astype(np.float32)
     lead_stereo = np.stack([lead_ch, lead_ch], axis=0)
 
@@ -1612,13 +1789,22 @@ def execute_v11_chain(
     if gf:
         # Pass 1 (measurement): Graph-First FX channels keyed by the un-automated Lead
         t_fx = time.perf_counter()
-        fx_sum, fx_meta, gf_faders, gf_duck_thr = _gf_fx_returns(pp, plan, diag, lead_dry, sr)
+        fx_sum, fx_meta, gf_faders, gf_duck_thr = _gf_fx_returns(pp, plan, diag, lead_dry, sr, pan_gain=pan_g)
         stage_log.append({
             "stage": "fx_graph_first_pass1",
             "faders_db": {k: round(v, 2) for k, v in gf_faders.items()},
             "duck_threshold_db": {k: round(v, 2) for k, v in gf_duck_thr.items()},
             "elapsed_s": round(time.perf_counter() - t_fx, 2),
         })
+
+    # Dry Lead per side of the Vocal Bus, including the parallel mid return (voice, not space)
+    direct_ch = lead_ch
+    par_settings: dict[str, Any] = {}
+    if par_spec is not None:
+        t_fx = time.perf_counter()
+        par_ret, par_meta, par_settings = _gf_parallel_mid(pp, par_spec, lead_dry, sr, pan_gain=pan_g)
+        direct_ch = (lead_ch.astype(np.float64) + np.mean(par_ret, axis=0)).astype(np.float32)
+        stage_log.append({"stage": "fx_parallel_mid", **par_meta, "elapsed_s": round(time.perf_counter() - t_fx, 2)})
 
     # Room (Early reflection cohesion)
     t_fx = time.perf_counter()
@@ -1726,6 +1912,8 @@ def execute_v11_chain(
             collector.capture_plugin(CH_FX_DELAY, "delay", sp.delay_plugin, plug_d, meta=fx_meta["delay"])
 
     vocal_bus = (lead_stereo.astype(np.float64) + fx_sum).astype(np.float32)
+    if par_spec is not None:
+        vocal_bus = (lead_stereo.astype(np.float64) + par_ret + fx_sum).astype(np.float32)
 
     # ------------------------------------------------------------------
     # 3. Optional Vocal Bus Glue (ONLY if 3-stage comp plan selected it)
@@ -1772,7 +1960,7 @@ def execute_v11_chain(
     # ------------------------------------------------------------------
     tel0, _fwd_curve = measure_perceived_distance(
         vocal_bus,
-        lead_ch,
+        direct_ch,
         inst_work,
         sr,
         weights=cue_weights,
@@ -1793,7 +1981,7 @@ def execute_v11_chain(
     # Re-measure frame forwardness at placed level and compute smooth slew-limited distance-lock automation
     _tel1, fwd_placed = measure_perceived_distance(
         vocal_placed,
-        lead_ch * (10.0 ** (base_place_db / 20.0)),
+        direct_ch * (10.0 ** (base_place_db / 20.0)),
         inst_work,
         sr,
         weights=cue_weights,
@@ -1840,10 +2028,15 @@ def execute_v11_chain(
         auto_samp_db = s1_auto.eval_piecewise_linear_db(t_samps, gf_auto_points)
         lead_auto = (lead_dry.astype(np.float64) * (10.0 ** (auto_samp_db / 20.0))).astype(np.float32)
         fx_sum, fx_meta, _f2, _t2 = _gf_fx_returns(
-            pp, plan, diag, lead_auto, sr, faders=gf_faders, duck_thr=gf_duck_thr, collector=collector
+            pp, plan, diag, lead_auto, sr, faders=gf_faders, duck_thr=gf_duck_thr, collector=collector, pan_gain=pan_g
         )
         lead_auto_ch = lead_auto.astype(np.float64) * pan_g
         bus_in = (np.stack([lead_auto_ch, lead_auto_ch], axis=0) + fx_sum).astype(np.float32)
+        if par_spec is not None:
+            par_ret, fx_meta[par_spec.key], _s = _gf_parallel_mid(
+                pp, par_spec, lead_auto, sr, pan_gain=pan_g, frozen=par_settings, collector=collector
+            )
+            bus_in = (np.stack([lead_auto_ch, lead_auto_ch], axis=0) + par_ret + fx_sum).astype(np.float32)
         for plug_b in bus_glue_plugs:
             bus_in = v8_chain.run_plugin(plug_b, bus_in, sr)
         vocal_final = (bus_in.astype(np.float64) * (10.0 ** (base_place_db / 20.0))).astype(np.float32)
@@ -1870,14 +2063,14 @@ def execute_v11_chain(
     harm_bus = None
     if harmony_lanes:
         n_h = min(n, auto_samp_db.size)
-        heard = lead_ch[:n_h].astype(np.float64) * (10.0 ** ((base_place_db + auto_samp_db[:n_h]) / 20.0))
+        heard = direct_ch[:n_h].astype(np.float64) * (10.0 ** ((base_place_db + auto_samp_db[:n_h]) / 20.0))
         lead_heard_lufs = _measure_active_lufs_mono(heard, sr)
         harm_bus, harmony_meta, harm_log = _render_harmony(
             pp,
             harmony_lanes,
             sr,
             n,
-            pan_g,
+            lane_pan_g,
             lead_heard_lufs,
             staged=bool(plan.feature_flags.harmony_role_staging),
             level_offset_db=harmony_level_offset_db,
@@ -1900,7 +2093,7 @@ def execute_v11_chain(
         fx_meas = fx_sum[:, :n_meas] * meas_gain[None, :]
     final_tel, _ = measure_perceived_distance(
         vocal_final,
-        lead_ch * (10.0 ** (base_place_db / 20.0)),
+        direct_ch * (10.0 ** (base_place_db / 20.0)),
         inst_final,
         sr,
         weights=cue_weights,
@@ -1910,7 +2103,7 @@ def execute_v11_chain(
         automation_curve_db=auto_frames_db,
         fx_wet_stereo=fx_meas,
         raw_vocal_mono=v_raw,
-        direct_dry_mono=lead_ch[:n_meas].astype(np.float64) * meas_gain,
+        direct_dry_mono=direct_ch[:n_meas].astype(np.float64) * meas_gain,
     )
 
     # Transparent Master Glue & True Peak Limiter
@@ -1982,6 +2175,8 @@ def execute_v11_chain(
         "stage_log": stage_log,
         "graph_first": gf,
         "lead_chain_input": lead_chain_input,
+        "lead_staged": lead_staged,
+        "lead_on_bus": lead_on_bus,
         "ride": ride_info,
         "harmony": harmony_meta,
         "harmony_bus": None if harm_bus is None else harm_bus.astype(np.float32),

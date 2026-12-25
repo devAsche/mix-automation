@@ -1,0 +1,31 @@
+# v11.2-base + M5 ride. 1.0 is the strength of every judged M5 render.
+# Every switch is listed; one that is missing counts as off.
+name = "v11_2_m5"
+description = "v11.2-base + the M5 syllable ride at the judged strength, printed into the lead WAV."
+ride_strength = 1.0
+
+[flags]
+f0_adaptive_hpf = false
+dynamic_onset_tamer = false
+dynamic_lowmid_tamer = true
+onset_based_comp1_attack = true
+space_anchor_version_align = true
+graph_first_parity = true
+formant_aware_resonance = true
+deesser_target_calibration = true
+mid_occupancy_v2 = false
+hpf_jnd_rule = true
+syllable_ride = true
+harmony_lanes = true
+harmony_role_staging = true
+harmony_level_budget = true
+smart_intake = false
+non_destructive_ride_s1 = false
+opus_local_ride = false
+carbon_backing_ride = false
+parallel_mid_sat = false
+parallel_mid_body = false
+light_serial_comp = false
+lowmid_snr_excess_eq = false
+space_diffuse_match_v2 = false
+harmony_bus_polish = false

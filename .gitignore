@@ -17,6 +17,7 @@ build/
 # Audio & Session Working Data (keep source code & configs only in Git)
 data/raw/*
 data/processed/*
+data/cache/
 data/references/*
 data/templates/*
 data/outputs/*

@@ -16,6 +16,7 @@ from mix_automation.v11.analyzer import compute_bidirectional_tonal_targets
 from mix_automation.v11.models import (
     PLANNER_VERSION,
     V11_2_PLANNER_VERSION,
+    V11_3_PLANNER_VERSION,
     ChainPlan,
     PluginStageSpec,
     SongDiagnosis,
@@ -25,6 +26,7 @@ from mix_automation.v11.models import (
     default_feature_flags,
 )
 from mix_automation.v11_2 import constants as K2
+from mix_automation.v11_2.parallel import CH_FX_MID_BODY, CH_FX_MID_SAT
 
 CH_LEAD = "Vocal_Lead"
 CH_VOCAL_BUS = "Vocal_Bus"
@@ -143,6 +145,7 @@ def build_chain_plan(
     enable_backing_ducking: bool = False,
     feature_flags: V11FeatureFlags | None = None,
     ride_strength: float | None = None,
+    extra_params: dict[str, Any] | None = None,
 ) -> ChainPlan:
     """Dynamically select plugins, stage count, order, and acoustic targets from SongDiagnosis."""
     mi = intent or V11MacroIntent()
@@ -440,6 +443,10 @@ def build_chain_plan(
             )
         )
         summary.append(f"[Saturation] {sat_plug} 採用: {reason}")
+        if flags.graph_first_parity and (flags.parallel_mid_sat or flags.parallel_mid_body):
+            bus = CH_FX_MID_BODY if flags.parallel_mid_body else CH_FX_MID_SAT
+            lead_stages[-1] = replace(lead_stages[-1], channel=bus)
+            summary.append(f"[Saturation] リードへの直列挿入をやめ、並列バス `{bus}` で中域だけに掛ける")
     else:
         summary.append(
             f"[Saturation] 省略 (未インサート): オケ構成 ({b.backing_archetype}, grit={b.harmonic_grit:.2f}) と声の倍音量に対し不要"
@@ -660,8 +667,11 @@ def build_chain_plan(
         space=space,
         macro_intent=mi,
         summary_lines=tuple(summary),
-        planner_version=V11_2_PLANNER_VERSION if flags.is_v11_2 else PLANNER_VERSION,
+        planner_version=(
+            V11_3_PLANNER_VERSION if flags.is_v11_3 else V11_2_PLANNER_VERSION if flags.is_v11_2 else PLANNER_VERSION
+        ),
         feature_flags=flags,
+        extra_params=dict(extra_params or {}),
         ride_strength=(
             float(K2.RIDE_STRENGTH_DEFAULT if ride_strength is None else ride_strength) if flags.syllable_ride else 0.0
         ),

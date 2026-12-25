@@ -127,6 +127,7 @@ class LiveTrackSpec:
     extra_automations: tuple[SendAutomationSpec, ...] = ()
     show_automation: bool = False
     focus_automation_idx: int = 0
+    show_volume_lane: bool = False  # open the volume lane under the track
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,9 @@ class BusChannelSpec:
     sends: tuple[SendSpec, ...] = ()
     sc_comp: tuple[str, str, str] | None = None  # (fx_uid, dev_uid, preset_path)
     automation_read: bool = False
+    # Group buses only: volume lane of the bus. Studio One keeps it on a folder track bound to the bus (see
+    # `_folder_track_xml`); tracks routed to the bus are placed inside that folder.
+    volume_envelopex: bytes | None = None
 
 
 def default_disabled_punch_eq() -> dict[str, Any]:
@@ -273,6 +277,7 @@ def _media_track_xml_live(
     clip_id: str,
     dur_s: float,
     spb: float,
+    parent_folder: str | None = None,
 ) -> str:
     nm, env = v8_s1._attr(t.name), v8_s1._env_dir(t.name)
     ev_blocks: list[str] = []
@@ -301,6 +306,8 @@ def _media_track_xml_live(
     trk_fmt = "Stereo" if t.stereo else "Mono"
     if t.extra_automations and t.show_automation:
         arl_attrs = f'focusRegion="{t.focus_automation_idx}" visible="1"'
+    elif t.show_volume_lane:
+        arl_attrs = 'focusRegion="0" visible="1"'
     elif t.automation_read or t.extra_automations:
         arl_attrs = f'focusRegion="{t.focus_automation_idx}" visible="0"'
     else:
@@ -317,9 +324,10 @@ def _media_track_xml_live(
             f"\t\t\t\t\t</AutomationRegion>"
         )
     extra_ar_xml = ("\n" + "\n".join(extra_ar_blocks)) if extra_ar_blocks else ""
+    folder_attr = f' parentFolder="{parent_folder}"' if parent_folder else ""
     return (
         f'\t\t\t<MediaTrack mediaType="Audio" tempoFollow="0" materialMode="0" layersFollow="1" '
-        f'version="1" trackID="{track_id}" timeFormat="2" name="{nm}" color="{t.color}">\n'
+        f'version="1" trackID="{track_id}"{folder_attr} timeFormat="2" name="{nm}" color="{t.color}">\n'
         f'\t\t\t\t<SpeakerSetup x:id="trackFormat" type="{trk_fmt}"/>\n'
         f'\t\t\t\t<UID x:id="channelID" uid="{chan_id}"/>\n'
         f'\t\t\t\t<Attributes x:id="AutomationRegionList" {arl_attrs}>\n'
@@ -334,6 +342,31 @@ def _media_track_xml_live(
         f"\t\t\t\t</Attributes>\n"
         f'\t\t\t\t<List x:id="Events">\n{events_xml}\n\t\t\t\t</List>\n'
         f"\t\t\t</MediaTrack>"
+    )
+
+
+def _folder_track_xml(b: BusChannelSpec, folder_id: str) -> str:
+    """Folder track bound to a group bus, carrying the bus volume / pan lanes.
+
+    This is the form Studio One 5 itself saves for `AudioGroupChannel/volume` automation (checked 2026-12-25 in songs
+    saved by 5.0.0.58998 and 5.0.0.59182). The volume scale is the same as on tracks: an `AudioOutputChannel/volume`
+    lane in one of them stores 0 dB as 0.3162.
+    """
+    env = v8_s1._env_dir(b.label)
+    lanes = "".join(
+        f'\t\t\t\t\t<AutomationRegion title="{title}" identity="param:///AudioMixer/{b.uid}/{param}" '
+        f'metaIdentity="AudioGroupChannel/{param}" color="{color}" mute="0">\n'
+        f'\t\t\t\t\t\t<Url x:id="points" type="1" url="media:///Envelopes/{env}/{title}.envelopex"/>\n'
+        f"\t\t\t\t\t</AutomationRegion>\n"
+        for title, param, color in (("ボリューム", "volume", "FFFFD829"), ("パン", "pan", "FFC7FF3A"))
+    )
+    return (
+        f'\t\t\t<FolderTrack version="1" trackID="{folder_id}" timeFormat="2" name="{v8_s1._attr(b.label)}" '
+        f'color="{b.color}">\n'
+        f'\t\t\t\t<Attributes x:id="AutomationRegionList" focusRegion="0" visible="0">\n{lanes}\t\t\t\t</Attributes>\n'
+        f'\t\t\t\t<Attributes x:id="attributes" height="26" expanded="1"/>\n'
+        f'\t\t\t\t<UID x:id="channelID" uid="{b.uid}"/>\n'
+        f"\t\t\t</FolderTrack>"
     )
 
 
@@ -477,10 +510,17 @@ def write_live_song(
     )
 
     song = re.sub(r"\t\t\t<MediaTrack .*?</MediaTrack>\n", "", dec["Song/song.xml"], flags=re.DOTALL)
-    mtracks = "\n".join(
-        _media_track_xml_live(t, tr, ch, c, d_s, spb)
-        for t, (tr, ch, c), d_s in zip(tracks, ids, durs, strict=True)
-    )
+    folders = {b.uid: (v8_s1._uid(), b) for b in group_buses if b.volume_envelopex is not None}
+    pending_folders = dict(folders)
+    track_blocks: list[str] = []
+    for t, (tr, ch, c), d_s in zip(tracks, ids, durs, strict=True):
+        if t.dest_uid in pending_folders:
+            folder_id, bus = pending_folders.pop(t.dest_uid)
+            track_blocks.append(_folder_track_xml(bus, folder_id))
+        parent = folders[t.dest_uid][0] if t.dest_uid in folders else None
+        track_blocks.append(_media_track_xml_live(t, tr, ch, c, d_s, spb, parent))
+    track_blocks += [_folder_track_xml(bus, folder_id) for folder_id, bus in pending_folders.values()]
+    mtracks = "\n".join(track_blocks)
     song = v8_s1._sub1(
         r"\t\t</List>\n\t</Attributes>\n</Song>",
         f"{mtracks}\n\t\t</List>\n\t</Attributes>\n</Song>",
@@ -571,6 +611,7 @@ def write_live_song(
         f'\t<NotepadItem id="{tr}" title="{v8_s1._attr(t.name)}" text=""/>\n'
         for t, (tr, _ch, _c) in zip(tracks, ids, strict=True)
     ]
+    items += [f'\t<NotepadItem id="{fid}" title="{v8_s1._attr(b.label)}" text=""/>\n' for fid, b in folders.values()]
     notepad = v8_s1._sub1(
         r"(<NotepadData>\n).*?(</NotepadData>)",
         "<NotepadData>\n" + "".join(items) + "</NotepadData>",
@@ -609,6 +650,12 @@ def write_live_song(
         members[f"Envelopes/{ed}/パン.envelopex"] = v8_s1.ENV_PAN
         for sa_sp in t.extra_automations:
             members[f"Envelopes/{ed}/{sa_sp.env_filename}"] = sa_sp.envelopex_bytes
+    for _fid, b in folders.values():
+        ed = v8_s1._env_dir(b.label)
+        if f"Envelopes/{ed}/ボリューム.envelopex" in members:
+            raise v8_s1.S1ExportError(f"bus {b.label!r} and a track share the envelope folder {ed!r}")
+        members[f"Envelopes/{ed}/ボリューム.envelopex"] = b.volume_envelopex or v8_s1.ENV_VOLUME
+        members[f"Envelopes/{ed}/パン.envelopex"] = v8_s1.ENV_PAN
     members.update(presets)
     song_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(song_path, "x", compression=zipfile.ZIP_DEFLATED) as z:
@@ -656,6 +703,22 @@ def check_song_v9(
                 target_uid = obj[: -len("/AudioInput01")]
                 if target_uid not in dev_uids:
                     issues.append(f"dangling Sidechain destination {obj!r} ({conn.get('friendlyName')})")
+
+        # 3. Folder tracks: bound to a real channel, their lanes present, and every child points to one
+        songx = sp.parse_s1_xml(m["Song/song.xml"])
+        folder_ids = {f.get("trackID") for f in songx.iter("FolderTrack")}
+        for f in songx.iter("FolderTrack"):
+            ch_uid = next((e.get("uid") for e in f if e.get(sp.XID) == "channelID"), None)
+            if ch_uid is not None and ch_uid not in chan_uids:
+                issues.append(f"folder {f.get('name')}: channel {ch_uid} not in audiomixer.xml")
+            for u in f.iter("Url"):
+                ref = (u.get("url") or "").removeprefix("media:///")
+                if ref and ref not in m:
+                    issues.append(f"folder {f.get('name')}: {ref} not in the .song")
+        for t in songx.iter("MediaTrack"):
+            parent = t.get("parentFolder")
+            if parent is not None and parent not in folder_ids:
+                issues.append(f"track {t.get('name')}: parent folder {parent} does not exist")
 
         if load_presets:
             specs = load_s1_plugin_specs()

@@ -67,18 +67,24 @@ def _is_true_stereo(st: np.ndarray) -> bool:
 
 def discover_harmony_lanes(song_dir: Path, sr: int, n: int, lead_mono: np.ndarray) -> list[HarmonyLane]:
     """All non-lead vocal stems of the song folder, at ``sr`` and length ``n`` (aligned with the lead)."""
+    from mix_automation.io.audio_loader import _classify_filename_role
+    from mix_automation.pipeline import discover_song_assets
+
+    stems = discover_song_assets(song_dir).get("stems") or []
+    return load_harmony_lanes([p for p in stems if _classify_filename_role(p.stem) != "main"], sr, n, lead_mono)
+
+
+def load_harmony_lanes(paths: list[Path], sr: int, n: int, lead_mono: np.ndarray) -> list[HarmonyLane]:
+    """The given vocal files as harmony lanes at ``sr`` and length ``n`` (silent files are left out)."""
     from mix_automation.io.audio_loader import (
         _classify_filename_role,
         _infer_role_by_pitch_offset,
         load_audio,
     )
-    from mix_automation.pipeline import discover_song_assets
 
     lanes: list[HarmonyLane] = []
-    for p in sorted(discover_song_assets(song_dir).get("stems") or []):
+    for p in sorted(paths):
         role = _classify_filename_role(p.stem)
-        if role == "main":
-            continue
         st, _ = load_audio(p, target_sr=sr, mono=False)
         st = _fit_length(np.atleast_2d(st).astype(np.float32), n)
         if not np.any(st):

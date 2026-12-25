@@ -11,6 +11,7 @@ import numpy as np
 # space baseline v1 = before 2fb846b (Room/Plate send baseline raised by +2.0/+1.8 dB), v2 = after.
 PLANNER_VERSION = "v11.1"
 V11_2_PLANNER_VERSION = "v11.2-base"
+V11_3_PLANNER_VERSION = "v11.3-dual"
 SPACE_BASELINE_VERSION = 2
 LEGACY_SPACE_BUMP_CUTOFF_ISO = "2026-12-18T21:24:00"
 
@@ -72,7 +73,33 @@ class V11MacroIntent:
         return cls(**kwargs)
 
 
+# v11.3 switches (Opus plan / Carbon plan comparison). All off in every v11.0 - v11.2 preset.
+V11_3_FLAG_NAMES: tuple[str, ...] = (
+    "smart_intake",
+    "non_destructive_ride_s1",
+    "opus_local_ride",
+    "carbon_backing_ride",
+    "parallel_mid_sat",
+    "parallel_mid_body",
+    "light_serial_comp",
+    "lowmid_snr_excess_eq",
+    "space_diffuse_match_v2",
+    "harmony_bus_polish",
+)
+# Switches whose processing is not written yet (stages 2 and 3). Turning one on changes nothing except that the
+# render log and the CLI say so; remove a name here when its processing lands.
+V11_3_PENDING_FLAGS: frozenset[str] = frozenset({
+    "opus_local_ride",
+    "carbon_backing_ride",
+    "light_serial_comp",
+    "lowmid_snr_excess_eq",
+    "space_diffuse_match_v2",
+    "harmony_bus_polish",
+})
+
+# Every switch added after v11.1 (all off in the dataclass default)
 V11_2_FLAG_NAMES: tuple[str, ...] = (
+    *V11_3_FLAG_NAMES,
     "harmony_level_budget",
     "harmony_role_staging",
     "harmony_lanes",
@@ -110,6 +137,15 @@ class V11FeatureFlags:
         fold-down allows (<= 1 JND loss). Won the 2026-12-20 blind test. See docs/V11_2_HARMONY_LANES.md.
       harmony_level_budget (needs harmony_lanes): the common harmony level is the one at which the lead's
         vowel audibility drops by HARMONY_LEAD_LOSS_DB (the REL constants only balance the lanes).
+    v11.3 switches (all off by default; the graph switches need graph_first_parity):
+      smart_intake: off-vocal found by sound when its name does not say so, one copy of every recording, one
+        coherent lead take (v11_2/intake.py).
+      non_destructive_ride_s1: the pre-comp ride is the volume lane of a "Vocal Raw" track feeding a "Vocal Lead"
+        bus instead of being printed into the WAV.
+      parallel_mid_sat: the planned saturator leaves the lead inserts and runs band-limited on an "FX Mid Sat" channel.
+      parallel_mid_body: "FX Mid Body" channel (band-pass, fast compressor, the planned saturator if any, low-pass).
+      opus_local_ride / carbon_backing_ride: which v11.3 ride planner replaces the M5 one (stage 2 / stage 3).
+      light_serial_comp, lowmid_snr_excess_eq, space_diffuse_match_v2, harmony_bus_polish: stage 2 / stage 3.
     """
 
     f0_adaptive_hpf: bool = True
@@ -126,6 +162,16 @@ class V11FeatureFlags:
     harmony_lanes: bool = False
     harmony_role_staging: bool = False
     harmony_level_budget: bool = False
+    smart_intake: bool = False
+    non_destructive_ride_s1: bool = False
+    opus_local_ride: bool = False
+    carbon_backing_ride: bool = False
+    parallel_mid_sat: bool = False
+    parallel_mid_body: bool = False
+    light_serial_comp: bool = False
+    lowmid_snr_excess_eq: bool = False
+    space_diffuse_match_v2: bool = False
+    harmony_bus_polish: bool = False
 
     @classmethod
     def legacy_v11_0(cls) -> V11FeatureFlags:
@@ -162,6 +208,23 @@ class V11FeatureFlags:
     @property
     def is_v11_2(self) -> bool:
         return any(getattr(self, name) for name in V11_2_FLAG_NAMES)
+
+    @property
+    def is_v11_3(self) -> bool:
+        return any(getattr(self, name) for name in V11_3_FLAG_NAMES)
+
+    @property
+    def pending(self) -> tuple[str, ...]:
+        """Switches that are on although their processing does not exist yet."""
+        return tuple(n for n in V11_3_FLAG_NAMES if n in V11_3_PENDING_FLAGS and getattr(self, n))
+
+    @property
+    def ignored_without_graph_first(self) -> tuple[str, ...]:
+        """Graph switches that are on but have no effect because graph_first_parity is off."""
+        if self.graph_first_parity:
+            return ()
+        names = ("non_destructive_ride_s1", "parallel_mid_sat", "parallel_mid_body")
+        return tuple(n for n in names if getattr(self, n))
 
     def to_dict(self) -> dict[str, bool]:
         return {f.name: bool(getattr(self, f.name)) for f in fields(self)}
@@ -363,6 +426,7 @@ class ChainPlan:
     space_baseline_version: int = SPACE_BASELINE_VERSION
     feature_flags: V11FeatureFlags = field(default_factory=V11FeatureFlags)
     ride_strength: float = 0.0          # v11.2 M5: share of syllable deviation removed before the comps
+    extra_params: dict[str, Any] = field(default_factory=dict)  # v11.3 recipe overrides, e.g. {"parallel_mid": {...}}
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

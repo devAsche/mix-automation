@@ -1,0 +1,31 @@
+# Track O of the v11.3 comparison: docs/V11_3_PLAN.md
+# Every switch is listed; one that is missing counts as off.
+name = "opus_v11_3"
+description = "Opus 5.6 plan (docs/V11_3_PLAN.md): deep serial compression kept, local ride, mid-only saturation."
+ride_strength = 1.0
+
+[flags]
+f0_adaptive_hpf = false
+dynamic_onset_tamer = false
+dynamic_lowmid_tamer = true
+onset_based_comp1_attack = true
+space_anchor_version_align = true
+graph_first_parity = true
+formant_aware_resonance = true
+deesser_target_calibration = true
+mid_occupancy_v2 = false
+hpf_jnd_rule = true
+syllable_ride = true
+harmony_lanes = true
+harmony_role_staging = true
+harmony_level_budget = true
+smart_intake = true
+non_destructive_ride_s1 = true
+opus_local_ride = true
+carbon_backing_ride = false
+parallel_mid_sat = true
+parallel_mid_body = false
+light_serial_comp = false
+lowmid_snr_excess_eq = true
+space_diffuse_match_v2 = true
+harmony_bus_polish = false

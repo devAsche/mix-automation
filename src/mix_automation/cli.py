@@ -628,6 +628,7 @@ def _v11_feature_flags(
     v11_1: bool = False,
     no_harmony_lanes: bool = False,
     no_harmony_staging: bool = False,
+    base=None,
 ):
     """Build V11FeatureFlags from reversible CLI switches (default = v11.2-base; --v11-1 / --legacy-v11 go back)."""
     from dataclasses import replace
@@ -638,6 +639,8 @@ def _v11_feature_flags(
         raise typer.BadParameter("--v11-2-base, --v11-1 and --legacy-v11 are mutually exclusive")
     if legacy_v11:
         flags = V11FeatureFlags.legacy_v11_0()
+    elif base is not None:
+        flags = base
     elif v11_1:
         flags = V11FeatureFlags()
     else:
@@ -655,6 +658,24 @@ def _v11_feature_flags(
         overrides["harmony_role_staging"] = False
         overrides["harmony_level_budget"] = False
     return replace(flags, **overrides) if overrides else flags
+
+
+def _v11_recipe(recipe: str | None, *presets: bool):
+    """Load --recipe; it names a complete version, so it excludes the preset switches."""
+    if recipe is None:
+        return None
+    from mix_automation.v11_2.recipes import load_recipe
+
+    if any(presets):
+        raise typer.BadParameter("--recipe cannot be combined with --v11-2-base, --v11-1 or --legacy-v11")
+    try:
+        spec = load_recipe(recipe)
+    except (ValueError, FileNotFoundError) as e:
+        raise typer.BadParameter(str(e)) from e
+    console.print(f"[bold]recipe:[/bold] {spec.name} - {spec.description}")
+    if spec.feature_flags.pending:
+        console.print(f"[yellow]Not implemented yet, no effect: {', '.join(spec.feature_flags.pending)}[/yellow]")
+    return spec
 
 
 @app.command("harmony-check")
@@ -691,6 +712,13 @@ def harmony_check(
         console.print(f"fixed input: {res.fixed_input_dir}")
 
 
+def _print_intake_warnings(report: dict) -> None:
+    from rich.markup import escape
+
+    for w in report["warnings"]:
+        console.print(f"[yellow]intake:[/yellow] {escape(w)}")
+
+
 @app.command("v11-diagnose")
 def v11_diagnose(
     song_dir: Path = typer.Argument(..., help="Song directory containing main vocal and off-vocal stems."),
@@ -701,17 +729,33 @@ def v11_diagnose(
     no_dyn_lowmid: bool = typer.Option(False, "--no-dyn-lowmid", help="Disable dynamic low-mid tamer."),
     v11_2_base: bool = typer.Option(False, "--v11-2-base", help="v11.2-base preset (the default since 2026-12-19)."),
     v11_1: bool = typer.Option(False, "--v11-1", help="Previous default: v11.1 behaviour."),
+    recipe: Annotated[
+        str | None,
+        typer.Option("--recipe", help="Render a saved version: a name from recipes/ (e.g. v11_2_m5) or a .toml path."),
+    ] = None,
 ) -> None:
     """Run v11 acoustic + diffuse-field diagnosis and display dynamic plugin selection plan (no VST load)."""
     from mix_automation.v11.analyzer import diagnose_song
-    from mix_automation.v11.engine import load_song_audio_pair, load_user_preferences
+    from mix_automation.v11.engine import load_user_preferences
     from mix_automation.v11.planner import build_chain_plan, format_plan_markdown
+    from mix_automation.v11_2.cache import diagnose_song_cached
+    from mix_automation.v11_2.intake import resolve_song_intake
 
-    lead, inst, sr, name = load_song_audio_pair(song_dir)
-    diag = diagnose_song(lead, inst, sr, song_name=name)
-    flags = _v11_feature_flags(legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base, v11_1)
+    spec = _v11_recipe(recipe, legacy_v11, v11_2_base, v11_1)
+    flags = _v11_feature_flags(
+        legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base, v11_1, base=spec and spec.feature_flags
+    )
+    song = resolve_song_intake(song_dir, smart=flags.smart_intake, with_harmony=False)
+    _print_intake_warnings(song.intake_report)
+    diag = diagnose_song_cached(diagnose_song, song.lead_mono, song.inst_stereo, song.sr, song.song_name)
     intent, _w = load_user_preferences(diag=diag, feature_flags=flags)
-    plan = build_chain_plan(diag, intent, feature_flags=flags)
+    plan = build_chain_plan(
+        diag,
+        intent,
+        feature_flags=flags,
+        ride_strength=spec.ride_strength if spec else None,
+        extra_params=spec.extra_params if spec else None,
+    )
     md = format_plan_markdown(diag, plan)
     console.print(md)
     if out_md is not None:
@@ -743,11 +787,18 @@ def v11_mix(
         "--no-harmony-staging",
         help="Harmony lanes as plain faders on one bus at fixed levels (before the 2026-12-20 blind test).",
     ),
+    recipe: Annotated[
+        str | None,
+        typer.Option("--recipe", help="Render a saved version: a name from recipes/ (e.g. v11_2_m5) or a .toml path."),
+    ] = None,
 ) -> None:
     """Run MIX Automation v11 Dynamic Clean Core render + Studio One 5.5 live export."""
     from mix_automation.v11.engine import run_v11_song
 
-    target_out = out_dir / (f"{song_dir.name}_slice" if slice_mode else song_dir.name)
+    spec = _v11_recipe(recipe, legacy_v11, v11_2_base, v11_1)
+    # A recipe gets its own folder, so versions of one song never overwrite each other
+    root = out_dir / spec.name if spec else out_dir
+    target_out = root / (f"{song_dir.name}_slice" if slice_mode else song_dir.name)
     res = run_v11_song(
         song_dir,
         target_out,
@@ -758,9 +809,15 @@ def v11_mix(
         export_s1=not no_s1,
         feature_flags=_v11_feature_flags(
             legacy_v11, no_f0_hpf, no_dyn_onset, no_dyn_lowmid, v11_2_base, v11_1, no_harmony_lanes,
-            no_harmony_staging,
+            no_harmony_staging, base=spec and spec.feature_flags,
         ),
+        ride_strength=spec.ride_strength if spec else None,
+        extra_params=spec.extra_params if spec else None,
+        recipe_name=spec.name if spec else None,
     )
+    for entry in res.stage_log:
+        if entry.get("stage") == "smart_intake":
+            _print_intake_warnings(entry["intake_report"])
     console.print(f"[bold green]v11 complete in {res.elapsed_s:.1f}s -> {res.out_dir}[/bold green]")
     console.print(f"  Comp stages: {res.plan.comp_stage_count} | Saturation: {res.plan.saturation_enabled} | S1 issues: {len(res.s1_issues)}")
     console.print(f"  Distance telemetry: {res.distance.to_dict()}")

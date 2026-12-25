@@ -165,6 +165,51 @@ def ride_curve_db(plan: RidePlan, n: int, sr: int) -> np.ndarray:
     return np.interp(ts, plan.times_s, plan.gains_db, left=0.0, right=0.0)
 
 
+def ride_automation_points(times_s: np.ndarray, gains_db: np.ndarray) -> list[tuple[float, float]]:
+    """Ride breakpoints as Studio One volume points: the same curve, but playable exactly as drawn.
+
+    Times start at 0 and strictly increase (a jump becomes a ramp of ENV_POINT_MIN_DT_S), points that change nothing
+    (RIDE_SIMPLIFY_TOL_DB) are removed, and steep ramps are split into steps of at most ENV_MAX_STEP_DB. The render
+    evaluates these rounded points, so it and the exported lane are one curve.
+    """
+    from mix_automation.v9.s1_automation import _rdp_indices
+
+    t = np.asarray(times_s, dtype=np.float64)
+    g = np.asarray(gains_db, dtype=np.float64)
+    if t.size == 0:
+        return []
+    if t[0] < 0.0:
+        g0 = float(np.interp(0.0, t, g))
+        g, t = np.concatenate([[g0], g[t > 0.0]]), np.concatenate([[0.0], t[t > 0.0]])
+    t = t.copy()
+    for i in range(1, t.size):
+        t[i] = max(t[i], t[i - 1] + K.ENV_POINT_MIN_DT_S)
+    keep = _rdp_indices(t, g, K.RIDE_SIMPLIFY_TOL_DB)
+    t, g = t[keep], g[keep]
+    pts = [(float(t[0]), float(g[0]))]
+    for i in range(1, t.size):
+        n = max(1, int(np.ceil(abs(g[i] - g[i - 1]) / K.ENV_MAX_STEP_DB)))
+        for k in range(1, n + 1):
+            share = k / n
+            pts.append((float(t[i - 1] + share * (t[i] - t[i - 1])), float(g[i - 1] + share * (g[i] - g[i - 1]))))
+    return [(round(a, K.ENV_TIME_DECIMALS), round(b, K.ENV_GAIN_DECIMALS)) for a, b in pts]
+
+
+def raw_track_trim_db(points: list[tuple[float, float]]) -> float:
+    """Gain (dB, >= 0) that has to sit in the Vocal Raw WAV instead of its fader lane.
+
+    The lane carries ride + the pan-law compensation of a mono track feeding the stereo Vocal Lead bus, and a Studio
+    One fader ends at S1_FADER_MAX_DB.
+    """
+    top = max((g for _t, g in points), default=0.0)
+    return max(0.0, top - K.S1_MONO_TO_STEREO_PAN_DB - K.S1_FADER_MAX_DB)
+
+
+def raw_track_lane_db(points: list[tuple[float, float]], trim_db: float) -> list[tuple[float, float]]:
+    """Volume lane of the Vocal Raw track: ride + pan-law compensation - the trim already in the WAV."""
+    return [(t, g - K.S1_MONO_TO_STEREO_PAN_DB - trim_db) for t, g in points]
+
+
 def apply_ride(x: np.ndarray, sr: int, plan: RidePlan) -> np.ndarray:
     xs = np.asarray(x, dtype=np.float64)
     return (xs * 10.0 ** (ride_curve_db(plan, xs.size, sr) / 20.0)).astype(np.float32)
