@@ -960,6 +960,16 @@ def diagnose_song(
             f"onset_bb={v_diag.onset_ratio_bb_db:+.1f}dB (p80 {v_diag.onset_ratio_bb_p80_db:+.1f})"
         ),
     ]
+    # v11.3 measurements, read only by lowmid_snr_excess_eq and space_diffuse_match_v2 (imported here: they import this module)
+    from mix_automation.v11_2.ride import syllable_voicing
+    from mix_automation.v11_2.space import recorded_decay_db_per_s
+    from mix_automation.v11_2.syllables import segment_syllables_local
+    from mix_automation.v11_2.tonal import measure_lowmid_snr
+
+    v_mono = _to_mono(vocal_mono)
+    syllables = segment_syllables_local(v_mono, sr)
+    voicing = syllable_voicing(v_mono, sr, syllables.syllables)
+    lowmid_snr = measure_lowmid_snr(v_mono, _to_mono(inst_stereo), sr, v_diag.f0_p10_hz, syllables, voicing)
     return SongDiagnosis(
         song_name=song_name,
         sr=sr,
@@ -969,6 +979,8 @@ def diagnose_song(
         backing=b_diag,
         tonal_target_delta_db=tonal_deltas,
         notes=tuple(notes),
+        lowmid_snr=lowmid_snr,
+        recorded_decay_db_per_s=recorded_decay_db_per_s(syllables, voicing),
     )
 
 

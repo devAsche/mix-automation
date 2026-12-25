@@ -18,10 +18,15 @@ from typing import Any
 
 import numpy as np
 
-from mix_automation.v11.models import BackingDiagnosis, SongDiagnosis, VocalDiagnosis
+from mix_automation.v11.models import (
+    BackingDiagnosis,
+    LowmidSnrDiagnosis,
+    SongDiagnosis,
+    VocalDiagnosis,
+)
 
 DIAG_CACHE_DIR = Path("data/cache/v11_diag")
-DIAG_CACHE_VERSION = "v11.3-1"  # raise when the stored format changes
+DIAG_CACHE_VERSION = "v11.3-2"  # raise when the stored format changes
 # Code that decides the diagnosis values
 _DIAG_MODULES = (
     "mix_automation.v11.analyzer",
@@ -31,6 +36,10 @@ _DIAG_MODULES = (
     "mix_automation.v11_2.resonance",
     "mix_automation.v11_2.perceptual",
     "mix_automation.v11_2.auditory",
+    "mix_automation.v11_2.syllables",
+    "mix_automation.v11_2.ride",
+    "mix_automation.v11_2.tonal",
+    "mix_automation.v11_2.space",
     "mix_automation.v8.dsp",
     "mix_automation.v8.engine",
 )
@@ -67,6 +76,8 @@ def diagnosis_from_json(text: str) -> SongDiagnosis:
     for k in ("resonance_peaks_hz", "fixed_resonance_peaks_hz"):
         voc[k] = _tuples(voc[k])
     d["notes"] = tuple(d["notes"])
+    if d["lowmid_snr"] is not None:
+        d["lowmid_snr"] = LowmidSnrDiagnosis(**d["lowmid_snr"])
     return SongDiagnosis(vocal=VocalDiagnosis(**voc), backing=BackingDiagnosis(**d.pop("backing")), **d)
 
 

@@ -86,14 +86,11 @@ V11_3_FLAG_NAMES: tuple[str, ...] = (
     "space_diffuse_match_v2",
     "harmony_bus_polish",
 )
-# Switches whose processing is not written yet (stages 2 and 3). Turning one on changes nothing except that the
+# Switches whose processing is not written yet (stage 3, Carbon). Turning one on changes nothing except that the
 # render log and the CLI say so; remove a name here when its processing lands.
 V11_3_PENDING_FLAGS: frozenset[str] = frozenset({
-    "opus_local_ride",
     "carbon_backing_ride",
     "light_serial_comp",
-    "lowmid_snr_excess_eq",
-    "space_diffuse_match_v2",
     "harmony_bus_polish",
 })
 
@@ -144,8 +141,13 @@ class V11FeatureFlags:
         bus instead of being printed into the WAV.
       parallel_mid_sat: the planned saturator leaves the lead inserts and runs band-limited on an "FX Mid Sat" channel.
       parallel_mid_body: "FX Mid Body" channel (band-pass, fast compressor, the planned saturator if any, low-pass).
-      opus_local_ride / carbon_backing_ride: which v11.3 ride planner replaces the M5 one (stage 2 / stage 3).
-      light_serial_comp, lowmid_snr_excess_eq, space_diffuse_match_v2, harmony_bus_polish: stage 2 / stage 3.
+      opus_local_ride (needs syllable_ride): the M5 ride decided from the audio around each syllable only, so an excerpt
+        and the whole song get the same gains, with every syllable at the gain planned for it (v11_2/ride.py).
+      lowmid_snr_excess_eq: low-mid cuts and presence lift from the voice against its own backing, above the singer's body
+        floor, instead of the fixed 185 / 440 Hz rules (v11_2/tonal.py).
+      space_diffuse_match_v2: send levels corrected for tail brightness, recorded room and depth; the lead's distance lane
+        follows whole bars, takes the main arrangement as reference and has a soft limit (v11_2/space.py).
+      carbon_backing_ride, light_serial_comp, harmony_bus_polish: stage 3 (Carbon).
     """
 
     f0_adaptive_hpf: bool = True
@@ -347,6 +349,22 @@ class BackingDiagnosis:
 
 
 @dataclass(frozen=True)
+class LowmidSnrDiagnosis:
+    """Voice against backing on the sung vowels, per ERB band (v11_2/tonal.py). Independent of both levels."""
+
+    n_syllables: int
+    f0_p10_hz: float
+    f_floor_hz: float                    # voice body floor: 2 * F0_p10 - ERB / 2; no cut reaches below it
+    f_cross_hz: float                    # low-mid / intelligibility core
+    f_sib_lo_hz: float                   # upper end of the core: where sibilants begin
+    x_excess_db: float                   # how much more the low-mids stand over the backing than the core does
+    x_persistent_db: float               # the part of it that most syllables have
+    x_center_hz: float
+    x_width_oct: float
+    presence_pocket_hz: float            # least crowded backing band for a presence lift (0 = none)
+
+
+@dataclass(frozen=True)
 class SongDiagnosis:
     """Combined vocal + backing diagnosis used by the Dynamic Chain Planner."""
 
@@ -359,6 +377,9 @@ class SongDiagnosis:
     # Derived bidirectional tonal deltas (dB) requested to reconcile vocal physiology & backing tilt
     tonal_target_delta_db: dict[str, float]
     notes: tuple[str, ...] = ()
+    # --- v11.3 extensions (used only by lowmid_snr_excess_eq / space_diffuse_match_v2) ---
+    lowmid_snr: LowmidSnrDiagnosis | None = None  # None = not measured
+    recorded_decay_db_per_s: float = 0.0          # release rate of the take, 60 / RT60 of its room (0 = not measured)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -66,11 +66,13 @@ from mix_automation.v11_2.parallel import (
 from mix_automation.v11_2.perceptual import audibility_loss_fn, hf_reduction_db, sibilance_frames
 from mix_automation.v11_2.ride import (
     apply_ride,
+    plan_local_syllable_ride,
     plan_syllable_ride,
     raw_track_lane_db,
     raw_track_trim_db,
     ride_automation_points,
 )
+from mix_automation.v11_2.space import distance_automation_db
 from mix_automation.v11_2.twins import calibrate_duck_threshold, s1_compressor_twin
 
 LEAD_WORK_LEVEL_DB = -18.0
@@ -501,14 +503,21 @@ def _calibrate_post_eq_dynamic_bands(
                 return float(np.percentile(b_db[:mm][sel] - c_db[:mm][sel], 25))
 
             guard_bands = (("chest_prox", 110.0, 280.0), ("box_lowmid", 280.0, 750.0))
+            body_hz = spec.get("voice_body_hz")
+            if body_hz is not None:
+                # v11.3: the fundamentals of this singer's low register must not get audibly weaker on vowels
+                guard_bands = (("voice_body", float(body_hz[0]), float(body_hz[1])),)
             rel_static = {name: _vowel_p25_rel(y_static, lo_hz, hi_hz) for name, lo_hz, hi_hz in guard_bands}
             while rng >= 0.2:
                 y_c, att_boom, att_quiet = _eval(thr_best, rng)
                 rel_now = {name: _vowel_p25_rel(y_c, lo_hz, hi_hz) for name, lo_hz, hi_hz in guard_bands}
-                thin = any(
-                    rel_now[name] < VOCAL_LTASS_REF_DB[name] - 1.5 and (rel_static[name] - rel_now[name]) > 0.3
-                    for name, _lo_hz, _hi_hz in guard_bands
-                )
+                if body_hz is not None:
+                    thin = rel_static["voice_body"] - rel_now["voice_body"] > K2.JND_LEVEL_DB
+                else:
+                    thin = any(
+                        rel_now[name] < VOCAL_LTASS_REF_DB[name] - 1.5 and (rel_static[name] - rel_now[name]) > 0.3
+                        for name, _lo_hz, _hi_hz in guard_bands
+                    )
                 if not thin or guard_steps >= 3:
                     break
                 rng = round(rng - 1.0, 2)
@@ -1568,8 +1577,11 @@ def execute_v11_chain(
     if plan.ride_strength > 0.0:
         # v11.2 M5: pre-compression syllable ride (uniform gain per syllable keeps the consonant balance)
         t_r = time.perf_counter()
-        # v11.3 stages 2 / 3: opus_local_ride and carbon_backing_ride choose their own RidePlan here
-        ride = plan_syllable_ride(x, sr, plan.ride_strength)
+        # v11.3 stage 3: carbon_backing_ride chooses its own RidePlan here
+        if plan.feature_flags.opus_local_ride:
+            ride = plan_local_syllable_ride(x, sr, plan.ride_strength, diag.tempo_bpm)
+        else:
+            ride = plan_syllable_ride(x, sr, plan.ride_strength)
         ride_info = ride.to_dict()
         ride_points: list[tuple[float, float]] = []
         if gf and plan.feature_flags.non_destructive_ride_s1:
@@ -2013,6 +2025,19 @@ def execute_v11_chain(
         max_slew_db_per_s=plan.max_slew_db_per_s,
         max_abs_db=plan.max_automation_db,
     )
+    if plan.feature_flags.space_diffuse_match_v2:
+        # v11.3: per bar, against the main arrangement, no lifts in breakdowns, no flat tops
+        lane = distance_automation_db(
+            np.mean(vocal_placed, axis=0),
+            _to_mono(inst_work),
+            sr,
+            tempo_bpm=diag.tempo_bpm,
+            follow=float(plan.macro_intent.distance_lock_strength) * K2.DISTANCE_FOLLOW_SCALE,
+            max_abs_db=plan.max_automation_db,
+            max_slew_db_per_s=plan.max_slew_db_per_s,
+        )
+        auto_frames_db, hop_s = lane.values_db, lane.hop_s
+        stage_log.append({"stage": "distance_automation_v2", **lane.stats})
 
     # Upsample frame automation smoothly to sample rate and apply to vocal_placed
     t_frames = np.arange(auto_frames_db.size, dtype=np.float64) * hop_s

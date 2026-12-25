@@ -276,6 +276,163 @@ ENV_MAX_STEP_DB = _reg(
 ENV_TIME_DECIMALS = _reg("ENV_TIME_DECIMALS", 6, "E", "-", "rounding of exported automation times (1 us)")
 ENV_GAIN_DECIMALS = _reg("ENV_GAIN_DECIMALS", 4, "E", "-", "rounding of exported automation gains")
 
+# v11.3 local syllable ride (opus_local_ride: syllables.segment_syllables_local, ride.plan_local_syllable_ride).
+# Every statistic is taken within a fixed time around the syllable, so 36 s and the whole song give the same gains.
+LOCAL_ENV_HOP_S = _reg(
+    "LOCAL_ENV_HOP_S", 0.001, "E", "s",
+    "grid of the local ride's level curves; the 5.8 / 11.6 ms STFT grids moved syllable borders with the start sample "
+    "of an excerpt (3-14 % of sung time more than 1.5 dB apart; at 1 ms: 0.1-0.7 %)",
+)
+LOCAL_WIN_S = _reg(
+    "LOCAL_WIN_S", 15.0, "E", "s", "half width of the window for the local loudness and noise floor (about a verse or chorus)"
+)
+LOCAL_STEP_S = _reg("LOCAL_STEP_S", 0.5, "E", "s", "spacing of the local percentiles (interpolated in between)")
+LOCAL_STAT_HOP_S = _reg("LOCAL_STAT_HOP_S", 0.010, "E", "s", "frame spacing used inside the local percentiles (speed only)")
+LOCAL_LOUD_PERCENTILE = _reg("LOCAL_LOUD_PERCENTILE", 95.0, "E", "%", "local loudness = this percentile of the level curve")
+LOCAL_FLOOR_PERCENTILE = _reg(
+    "LOCAL_FLOOR_PERCENTILE", 5.0, "E", "%", "local noise floor = this percentile of the level curve (digital silence left out)"
+)
+LOCAL_GATE_RANGE_DB = _reg(
+    "LOCAL_GATE_RANGE_DB", 40.0, "E", "dB",
+    "singing is searched down to this far under the local loudness: with it 92-99 % of the quietest quarter of the voiced "
+    "frames lie inside a syllable on 6 local songs (M5: 68-98 %)",
+)
+LOCAL_GATE_MARGIN_DB = _reg("LOCAL_GATE_MARGIN_DB", 6.0, "E", "dB", "...but not closer than this to the local noise floor")
+ONSET_BAND_HZ = _reg("ONSET_BAND_HZ", (280.0, 4500.0), "E", "Hz", "band of the onset novelty (the validated v11 onset detector)")
+ONSET_ENV_WIN_S = _reg("ONSET_ENV_WIN_S", 0.0464, "E", "s", "window of the onset novelty (2048 @ 44.1 kHz, as the v11 detector)")
+ONSET_LAG_S = _reg("ONSET_LAG_S", 0.0116, "E", "s", "rise time of the onset novelty (one hop of the v11 detector)")
+ONSET_MIN_GAP_S = _reg("ONSET_MIN_GAP_S", 0.110, "E", "s", "shortest distance between two syllable onsets (as the v11 detector)")
+MS_PER_S = _reg("MS_PER_S", 1000.0, "P", "ms/s", "unit conversion")
+SECONDS_PER_MINUTE = _reg("SECONDS_PER_MINUTE", 60.0, "P", "s/min", "unit conversion (tempo in beats per minute)")
+BEATS_PER_BAR = _reg("BEATS_PER_BAR", 4.0, "P", "beats", "4/4 time")
+TEMPO_MIN_BPM = _reg("TEMPO_MIN_BPM", 55.0, "E", "bpm", "lower bound for tempo-derived times (as the v11 space planner)")
+OPUS_MIN_BREATH_GAP_S = _reg(
+    "OPUS_MIN_BREATH_GAP_S", 0.35, "E", "s",
+    "a pause between sung syllables of at least this length is a rest: room for a breath, longer than a stop consonant "
+    "or a geminate (up to about 0.25 s)",
+)
+OPUS_BREATH_BEATS = _reg("OPUS_BREATH_BEATS", 0.5, "E", "beats", "...or this many beats in slow songs, if that is longer")
+OPUS_REF_SPAN_BARS = _reg(
+    "OPUS_REF_SPAN_BARS", 2.0, "E", "bars",
+    "whole width of the Hann-weighted median a syllable is compared with (half weight: one bar, the phrase length of the "
+    "judged M5 renders). Whole phrases cut at their longest pause changed with the excerpt: about 40 % of 84 windows of 36 s "
+    "missed the 2 % drift limit, against 17 % here (none without the bar next to each cut; scripts/analysis/v11_3/ride_drift.py)",
+)
+OPUS_RAMP_S = _reg(
+    "OPUS_RAMP_S", 0.015, "E", "s", "gain change between two syllables: short enough to miss the vowels, long enough not to click"
+)
+OPUS_RELEASE_S = _reg("OPUS_RELEASE_S", 0.050, "E", "s", "return to 0 dB after the last syllable before a rest")
+OPUS_MAX_RIDE_LIFT_DB = _reg(
+    "OPUS_MAX_RIDE_LIFT_DB", 10.0 - 3.0103, "P", "dB",
+    "S1_FADER_MAX_DB + S1_MONO_TO_STEREO_PAN_DB: the room a Studio One fader has left above the pan compensation, so the WAV "
+    "needs no static offset. 87-98 % of the voiced syllables of 6 local songs deviate less than this",
+)
+OPUS_MAX_RIDE_CUT_DB = _reg(
+    "OPUS_MAX_RIDE_CUT_DB", 10.0, "E", "dB",
+    "largest cut: the loudest 1 % of the voiced syllables stand 6-11 dB above their surroundings (6 local songs)",
+)
+OPUS_SOFT_LIMIT_KNEE = _reg(
+    "OPUS_SOFT_LIMIT_KNEE", 0.5, "E", "-", "ride gains are exact up to this share of their limit, then bend smoothly into it"
+)
+
+# v11.3 low-mid excess against the backing (v11_2/tonal.py, lowmid_snr_excess_eq)
+FWHM_PER_SIGMA = _reg("FWHM_PER_SIGMA", 2.3548, "P", "-", "full width at half maximum of a Gaussian, 2 sqrt(2 ln 2)")
+LOWMID_MIN_CENTER_HZ = _reg(
+    "LOWMID_MIN_CENTER_HZ", 200.0, "E", "Hz", "no low-mid cut is centred lower, however deep the voice (the range below is chest weight)"
+)
+LOWMID_CENTER_OVER_FLOOR = _reg(
+    "LOWMID_CENTER_OVER_FLOOR", 1.15, "E", "-", "a low-mid cut is centred at least this far (ratio) above the voice floor"
+)
+LOWMID_EDGE_OVER_FLOOR = _reg(
+    "LOWMID_EDGE_OVER_FLOOR", 0.9, "E", "-", "lower half-gain edge of a low-mid cut, as a share of the voice floor: Q rises until it holds"
+)
+LOWMID_Q_RANGE = _reg(
+    "LOWMID_Q_RANGE", (0.9, 2.2), "E", "-", "Q of the low-mid cut: at most the whole low-mid range, at least about two ERB (no notch)"
+)
+LOWMID_PERSISTENT_PERCENTILE = _reg(
+    "LOWMID_PERSISTENT_PERCENTILE", 25.0, "E", "%", "persistent excess = what three quarters of the sung syllables reach"
+)
+LOWMID_STATIC_MIN_DB = _reg(
+    "LOWMID_STATIC_MIN_DB", 2.5, "A", "dB",
+    "persistent excess that earns a static cut before the compressors; starting point, not yet set by a blind test "
+    "(6 local songs: 7.5 dB in one, 0-2.2 dB in five)",
+)
+LOWMID_STATIC_SHARE = _reg(
+    "LOWMID_STATIC_SHARE", 0.35, "A", "-",
+    "share of the persistent excess removed before the compressors, so that boom does not drive their detectors; starting point",
+)
+LOWMID_STATIC_MAX_DB = _reg("LOWMID_STATIC_MAX_DB", 3.5, "A", "dB", "largest static low-mid cut (as the v11 pre-EQ cuts)")
+LOWMID_DYNAMIC_SHARE = _reg(
+    "LOWMID_DYNAMIC_SHARE", 0.6, "A", "-", "share of the remaining excess the dynamic band takes from the boomiest fifth of the frames; starting point"
+)
+LOWMID_DYNAMIC_TARGET_DB = _reg(
+    "LOWMID_DYNAMIC_TARGET_DB", (1.2, 3.2), "A", "dB",
+    "smallest useful / largest attenuation target of the dynamic band; a smaller target means no band (about one ripple JND)",
+)
+LOWMID_DYNAMIC_HEADROOM_DB = _reg(
+    "LOWMID_DYNAMIC_HEADROOM_DB", 1.3, "E", "dB", "dynamic range of the band above its mean target (single frames need more than the mean)"
+)
+PRESENCE_MIN_EXCESS_DB = _reg(
+    "PRESENCE_MIN_EXCESS_DB", 3.0, "A", "dB",
+    "low-mid excess from which the core counts as lagging behind and gets a lift; starting point, not yet set by a blind test",
+)
+PRESENCE_LIFT_DB = _reg("PRESENCE_LIFT_DB", (0.6, 1.8), "A", "dB", "smallest / largest presence lift; starting point")
+PRESENCE_LIFT_PER_DB = _reg("PRESENCE_LIFT_PER_DB", 0.3, "A", "dB/dB", "lift per dB of excess above PRESENCE_MIN_EXCESS_DB; starting point")
+PRESENCE_Q = _reg("PRESENCE_Q", 0.85, "A", "-", "Q of the presence lift: a tilt over the core, not a peak")
+PRESENCE_POCKET_HZ = _reg(
+    "PRESENCE_POCKET_HZ", (1600.0, 3600.0), "E", "Hz", "range searched for the backing's least crowded band (upper core, above the first formant)"
+)
+PRESENCE_MAX_SIBILANT_SHARE = _reg(
+    "PRESENCE_MAX_SIBILANT_SHARE", 0.82, "E", "-", "the lift is centred no higher than this share of f_sib_lo_hz (about 1.5 ERB below it)"
+)
+
+# v11.3 space sends and section-following of the lead (v11_2/space.py, space_diffuse_match_v2)
+RT60_DECAY_DB = _reg("RT60_DECAY_DB", 60.0, "P", "dB", "RT60 = time for a 60 dB decay, so decay rate = 60 / RT60 (ISO 3382)")
+ROOM_RELEASE_RANGE_DB = _reg(
+    "ROOM_RELEASE_RANGE_DB", (10.0, 30.0), "E", "dB", "part of a syllable's release used for the recorded room (below its nucleus)"
+)
+ROOM_RELEASE_MIN_S = _reg("ROOM_RELEASE_MIN_S", 0.200, "E", "s", "shortest pause after a syllable for judging its release")
+ROOM_RELEASE_PERCENTILE = _reg(
+    "ROOM_RELEASE_PERCENTILE", 75.0, "E", "%",
+    "the fastest quarter of the releases shows the room, slower ones the singer (5 dry local takes: 292-1022 dB/s; "
+    "with an RT60 = 0.6 s room added: 104-145)",
+)
+ROOM_BUDGET_RT60_S = _reg(
+    "ROOM_BUDGET_RT60_S", (0.3, 0.8), "P", "s", "recorded RT60 of a treated booth (nothing deducted) / a bare living room (all of it)"
+)
+ROOM_BUDGET_MAX_DB = _reg(
+    "ROOM_BUDGET_MAX_DB", 2.0, "A", "dB", "largest cut of the room and plate sends for a roomy take; starting point, not yet set by a blind test"
+)
+SPACE_REF_LPF_HZ = _reg("SPACE_REF_LPF_HZ", 4400.0, "A", "Hz", "plate low-pass at which the planned send levels are left alone; starting point")
+SPACE_BRIGHT_COMP_DB_PER_OCT = _reg(
+    "SPACE_BRIGHT_COMP_DB_PER_OCT", 1.15, "A", "dB/oct",
+    "a brighter tail is heard as wetter at the same level (notes: warm snow mile and Eva slightly dry, bright demon's shot "
+    "slightly wet); starting point",
+)
+SPACE_EARLY_LEAN_DB = _reg(
+    "SPACE_EARLY_LEAN_DB", 0.8, "A", "dB", "extra early-reflection level for a tucked voice: distance without a longer tail; starting point"
+)
+SPACE_TUCK_FULL_DB = _reg("SPACE_TUCK_FULL_DB", 1.5, "A", "dB", "depth offset (behind neutral) that earns the whole early-reflection lean")
+SPACE_MODERATE_DENSITY = _reg(
+    "SPACE_MODERATE_DENSITY", (0.55, 0.25), "A", "-", "centre / half width of the moderate packing densities that also earn it"
+)
+DISTANCE_CORE_HZ = _reg(
+    "DISTANCE_CORE_HZ", (350.0, 4000.0), "A", "Hz", "band in which voice and backing are compared for the lead's volume lane (no bass, no cymbals)"
+)
+DISTANCE_HOP_S = _reg("DISTANCE_HOP_S", 0.050, "E", "s", "spacing of the lead's volume lane (as v11)")
+DISTANCE_WIN_S = _reg("DISTANCE_WIN_S", (1.2, 3.0), "E", "s", "bounds of the one-bar averaging window")
+DISTANCE_MIN_SUNG_SHARE = _reg(
+    "DISTANCE_MIN_SUNG_SHARE", 0.25, "E", "-", "a bar with less singing than this has no level of its own (the lane runs straight through it)"
+)
+DISTANCE_SLEW_DB_PER_BEAT = _reg("DISTANCE_SLEW_DB_PER_BEAT", 1.0, "A", "dB/beat", "fastest movement of the lane; starting point")
+DISTANCE_FOLLOW_SCALE = _reg("DISTANCE_FOLLOW_SCALE", 0.70, "A", "-", "corrected share of a deviation at distance_lock_strength 1 (as v11)")
+MAIN_ARRANGEMENT_PERCENTILE = _reg("MAIN_ARRANGEMENT_PERCENTILE", 75.0, "E", "%", "backing level of the main arrangement (chorus) while singing")
+BREAKDOWN_DROP_DB = _reg("BREAKDOWN_DROP_DB", 8.0, "A", "dB", "a backing this far under the main arrangement is a breakdown; starting point")
+BREAKDOWN_FADE_DB = _reg("BREAKDOWN_FADE_DB", 4.0, "E", "dB", "further drop over which the breakdown rule fades in (no switch at the border)")
+BREAKDOWN_FOLLOW = _reg(
+    "BREAKDOWN_FOLLOW", 0.8, "A", "-", "corrected share of a voice that stands out in a breakdown: it follows the quiet arrangement down; starting point"
+)
+
 # v11.3 parallel mid buses (v11_2/parallel.py)
 PARALLEL_FADER_RANGE_DB = _reg(
     "PARALLEL_FADER_RANGE_DB", (-48.0, 10.0), "E", "dB", "search range of a parallel return fader (up to the S1 maximum)"
@@ -391,6 +548,11 @@ DERIVATIONS: dict[str, str] = {
     "harmony_common_gain_db": "gain on all harmony faders at which the lead's vowel audibility A drops by "
     "HARMONY_LEAD_LOSS_DB when the harmony bus joins the backing (perceptual.audibility_loss_fn, "
     "harmony.solve_level_for_loss)",
+    "local syllable spans": "peaks of the band level rise (>= JND_LEVEL_DB within ONSET_LAG_S) to the next onset, to the local "
+    "gate, or to 2 * SII_AUDIBILITY_RANGE_DB under the syllable's own peak (syllables.segment_syllables_local)",
+    "breath_gap_s": "max(OPUS_MIN_BREATH_GAP_S, OPUS_BREATH_BEATS beats) (ride.breath_gap_s)",
+    "x_excess_db / x_center_hz": "SNR(voice / backing) of the ERB bands between f_floor_hz and f_cross_hz minus the SNR of the core, "
+    "in the strongest connected region above JND_LEVEL_DB (tonal.measure_lowmid_snr)",
     "raw_track_trim_db": "static gain moved from the Vocal Raw fader lane into its WAV so that ride + pan compensation "
     "stays under S1_FADER_MAX_DB (ride.raw_track_trim_db)",
     "parallel_fader_db": "return fader that puts the parallel band at its return level under the lead's own band, lowered "

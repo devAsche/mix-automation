@@ -27,13 +27,15 @@ from mix_automation.v11.models import (
 )
 from mix_automation.v11_2 import constants as K2
 from mix_automation.v11_2.parallel import CH_FX_MID_BODY, CH_FX_MID_SAT
+from mix_automation.v11_2.space import distance_slew_db_per_s, space_send_corrections
+from mix_automation.v11_2.tonal import peaking_edges_hz, plan_lowmid_eq
 
 CH_LEAD = "Vocal_Lead"
 CH_VOCAL_BUS = "Vocal_Bus"
 CH_MASTER = "Master"
 
 
-def _plan_space(diag: SongDiagnosis, intent: V11MacroIntent) -> SpacePlan:
+def _plan_space(diag: SongDiagnosis, intent: V11MacroIntent, *, diffuse_match_v2: bool = False) -> SpacePlan:
     """Derive Room / Plate / Delay plan from backing diffuse-field analysis + lyric density.
 
     Zero hardcoded 'always dark/short' rule:
@@ -102,6 +104,23 @@ def _plan_space(diag: SongDiagnosis, intent: V11MacroIntent) -> SpacePlan:
         delay_plugin = "khs_dual_delay" if bk_bright_idx >= 0.15 else "waves_h_delay"
         delay_send_db = round(float(np.clip(-21.5 + 0.7 * amt_shift_db, -28.0, -14.0)), 2)
 
+    v2_note = ""
+    if diffuse_match_v2:
+        fix = space_send_corrections(
+            plate_lpf_hz=plate_lpf_hz,
+            decay_db_per_s=diag.recorded_decay_db_per_s,
+            depth_offset_db=intent.depth_offset_db,
+            packing_density=b.packing_density,
+        )
+        room_send_db = round(float(np.clip(room_send_db + fix.room_db, -20.0, -7.5)), 2)
+        plate_send_db = round(float(np.clip(plate_send_db + fix.plate_db, -22.0, -8.5)), 2)
+        if delay_plugin != "none":
+            delay_send_db = round(float(np.clip(delay_send_db + fix.delay_db, -28.0, -14.0)), 2)
+        v2_note = (
+            f" / 送り量の補正 v2: 残響の明るさ {fix.parts['brightness_db']:+.2f}dB, "
+            f"録音の部屋鳴り {fix.parts['recorded_room_db']:+.2f}dB, 初期反射 {fix.parts['early_reflections_db']:+.2f}dB"
+        )
+
     room_hpf_hz = 260.0
     plate_hpf_hz = round(float(np.clip(320.0 + 120.0 * b.mid_occupancy, 280.0, 480.0)), 0)
     delay_hpf_hz = 380.0
@@ -113,7 +132,7 @@ def _plan_space(diag: SongDiagnosis, intent: V11MacroIntent) -> SpacePlan:
         f"歌詞速度 ({v.syllable_rate_hz:.1f}/s) から決定: "
         f"Room={room_plugin} (LPF {room_lpf_hz:.0f}Hz, {room_decay_s}s, {room_send_db:+.1f}dB), "
         f"Plate={plate_plugin} (LPF {plate_lpf_hz:.0f}Hz, {plate_decay_s}s, {plate_send_db:+.1f}dB, duck {plate_duck_db}dB), "
-        f"Delay={delay_plugin}"
+        f"Delay={delay_plugin}{v2_note}"
     )
     return SpacePlan(
         room_plugin=room_plugin,
@@ -183,6 +202,11 @@ def build_chain_plan(
         hpf_note = ""
     needs_box_cut = v.ltass_dev_db.get("box_lowmid", 0.0) >= 1.6
     needs_prox_cut = v.ltass_dev_db.get("chest_prox", 0.0) >= 1.8
+    # v11.3: low-mids measured against this backing and kept above this singer's body floor replace the fixed
+    # 185 / 440 Hz rules (which stay the fallback for a diagnosis without the measurement)
+    lowmid_eq = plan_lowmid_eq(diag.lowmid_snr) if flags.lowmid_snr_excess_eq and diag.lowmid_snr is not None else None
+    if lowmid_eq is not None:
+        needs_box_cut = needs_prox_cut = False
     if flags.formant_aware_resonance:
         # v11.2 M4: only resonances also present in unvoiced fricatives (fixed mic / room colour)
         res_peaks = tuple(v.fixed_resonance_peaks_hz)
@@ -199,8 +223,16 @@ def build_chain_plan(
     if needs_box_cut:
         cut_db = round(float(np.clip(-0.55 * v.ltass_dev_db["box_lowmid"], -3.5, -1.0)), 2)
         pre_cuts.append({"freq_hz": 440.0, "gain_db": cut_db, "q": 1.6})
+    if lowmid_eq is not None and lowmid_eq.static_db < 0.0:
+        pre_cuts.append({
+            "freq_hz": round(lowmid_eq.center_hz, 1), "gain_db": round(lowmid_eq.static_db, 2), "q": round(lowmid_eq.q, 3),
+        })
     if needs_res_cuts:
         for f_hz, prom_db in res_peaks[:3]:
+            if diag.lowmid_snr is not None and lowmid_eq is not None:
+                floor_hz = K2.LOWMID_EDGE_OVER_FLOOR * diag.lowmid_snr.f_floor_hz
+                if peaking_edges_hz(f_hz, 4.8)[0] < floor_hz:
+                    continue  # a notch there would thin the fundamentals of the low notes
             if flags.formant_aware_resonance:
                 # prom_db is the fixed-resonance gain seen in fricatives; same partial-correction share as v11
                 cut_db = round(float(np.clip(-0.55 * prom_db, -4.5, 0.0)), 2)
@@ -229,6 +261,14 @@ def build_chain_plan(
         summary.append(f"[Pre-EQ] Persistent Q 採用: {reason}")
     else:
         summary.append("[Pre-EQ] 省略: 生ボーカルの低域・共振が十分クリーンなため不要")
+    if lowmid_eq is not None and diag.lowmid_snr is not None:
+        lm = diag.lowmid_snr
+        summary.append(
+            f"[Low-mid SNR] オケに対する低中域の余り {lm.x_excess_db:+.1f}dB (常時分 {lm.x_persistent_db:+.1f}dB, "
+            f"中心 {lm.x_center_hz:.0f}Hz, 声域の床 {lm.f_floor_hz:.0f}Hz) → コンプ前 {lowmid_eq.static_db:+.1f}dB, "
+            f"コンプ後 動的 {-lowmid_eq.dynamic_target_db:+.1f}dB @ {lowmid_eq.center_hz:.0f}Hz Q{lowmid_eq.q:.2f}, "
+            f"プレゼンス {lowmid_eq.presence_db:+.1f}dB @ {lowmid_eq.presence_hz:.0f}Hz"
+        )
 
     # Compressor topology is decided here (pure computation, identical values to before) so the
     # Stage 4 post-EQ dynamic-band decisions can shape Soothe2 before it is planned.
@@ -257,6 +297,8 @@ def build_chain_plan(
     prox_dev = float(v.ltass_dev_db.get("chest_prox", 0.0))
     box_dev = float(v.ltass_dev_db.get("box_lowmid", 0.0))
     needs_dyn_lowmid = flags.dynamic_lowmid_tamer and max(prox_dev, box_dev) >= 3.0
+    if lowmid_eq is not None:
+        needs_dyn_lowmid = lowmid_eq.dynamic_target_db > 0.0
     if comp_stages == 1:
         est_comp_gr = 5.5 if mi.compression_tightness >= 0.3 else 3.5
     elif comp_stages == 2:
@@ -284,7 +326,9 @@ def build_chain_plan(
         if needs_dyn_lowmid and soothe_focus_lo < 600.0:
             # The post-EQ dynamic low-mid band owns ~240-420 Hz; keep Soothe2 off it (no double control)
             soothe_focus_lo = 600.0
-            soothe_note += ", focus_lo→600Hz (動的低中域と分担)"
+            if lowmid_eq is not None:
+                soothe_focus_lo = max(600.0, round(peaking_edges_hz(lowmid_eq.center_hz, lowmid_eq.q)[1], 0))
+            soothe_note += f", focus_lo→{soothe_focus_lo:.0f}Hz (動的低中域と分担)"
         if needs_dyn_onset and soothe_focus_lo >= 1200.0:
             # The post-EQ dynamic HF-onset band already tames 3-4.4 kHz attacks; relax Soothe2 depth
             soothe_depth = round(soothe_depth * 0.80, 2)
@@ -472,6 +516,13 @@ def build_chain_plan(
         ),
         "air": round(float(np.clip(base_deltas.get("air", 0.0) - 1.2 * mi.tonal_warmth, -3.5, 2.5)), 2),
     }
+    if lowmid_eq is not None:
+        post_bands_map["chest_prox"] = post_bands_map["box_lowmid"] = 0.0
+        # The microphone correction and the lift share one band; the clarity / warmth taste is added on top of either
+        mic_gain = base_deltas.get("presence", 0.0)
+        taste = 1.5 * mi.presence_clarity - 0.4 * mi.tonal_warmth
+        top = max(K2.PRESENCE_LIFT_DB[1], mic_gain + taste)
+        post_bands_map["presence"] = round(float(np.clip(min(lowmid_eq.presence_with(mic_gain) + taste, top), -3.5, 3.8)), 2)
     # Subtract any pre-EQ chest/box cuts already applied so we never double-cut
     if needs_prox_cut and post_bands_map["chest_prox"] < 0.0:
         post_bands_map["chest_prox"] = round(post_bands_map["chest_prox"] * 0.35, 2)
@@ -486,10 +537,29 @@ def build_chain_plan(
         "air": (10500.0, 0.8),
     }
 
+    presence_lift = lowmid_eq is not None and lowmid_eq.presence_db > 0.0 and post_bands_map["presence"] > 0.0
+    if lowmid_eq is not None and presence_lift:
+        band_centers["presence"] = (round(lowmid_eq.presence_hz, 1), float(K2.PRESENCE_Q))
+
     dynamic_bands: list[dict[str, Any]] = []
     fallback_lowmid_static: list[dict[str, Any]] = []
     # Priority 2: dynamic low-mid boom (cuts only loud boomy moments, keeps quiet phrase tails full)
-    if needs_dyn_lowmid:
+    if needs_dyn_lowmid and lowmid_eq is not None:
+        dynamic_bands.append({
+            "kind": "lowmid_boom",
+            "freq_hz": round(lowmid_eq.center_hz, 1),
+            "q": round(lowmid_eq.q, 3),
+            "attack_ms": 12.0,
+            "release_ms": 110.0,
+            "ratio": 4.5,
+            "knee_db": 1.5,
+            "max_range_db": round(lowmid_eq.dynamic_range_db, 2),
+            "target_top20_atten_db": round(lowmid_eq.dynamic_target_db, 2),
+            "max_bottom50_atten_db": 0.5,
+            # Guard on this singer's fundamentals instead of the average spectrum (VOCAL_LTASS_REF_DB)
+            "voice_body_hz": [round(f, 1) for f in lowmid_eq.voice_body_hz],
+        })
+    elif needs_dyn_lowmid:
         lm_dev = max(prox_dev, box_dev)
         w_box = float(np.clip((box_dev - 1.5) / max(prox_dev + box_dev - 2.0, 1.0), 0.0, 1.0))
         dyn_fc = round(float(np.clip(240.0 + 180.0 * w_box, 240.0, 420.0)), 0)
@@ -553,6 +623,7 @@ def build_chain_plan(
         has_slick = any(s.plugin_key == "slick_eq" for s in lead_stages)
         if (
             not dynamic_bands
+            and not presence_lift
             and len(active_post_bands) <= 2
             and not has_slick
             and all(b_["band"] in ("chest_prox", "presence", "air") for b_ in active_post_bands)
@@ -612,7 +683,7 @@ def build_chain_plan(
     # ------------------------------------------------------------------
     # 6. Space Plan (Backing Diffuse-Field + Confidence + Lyric Speed)
     # ------------------------------------------------------------------
-    space = _plan_space(diag, mi)
+    space = _plan_space(diag, mi, diffuse_match_v2=flags.space_diffuse_match_v2)
     summary.append(f"[Space] {space.rationale}")
 
     # ------------------------------------------------------------------
@@ -660,7 +731,7 @@ def build_chain_plan(
         target_output_micro_dyn_db=target_micro_dyn,
         target_mid_margin_db=target_mid_margin,
         max_automation_db=3.0,
-        max_slew_db_per_s=1.2,
+        max_slew_db_per_s=round(distance_slew_db_per_s(diag.tempo_bpm), 3) if flags.space_diffuse_match_v2 else 1.2,
         lead_stages=tuple(lead_stages),
         bus_stages=tuple(bus_stages),
         master_stages=tuple(master_stages),
